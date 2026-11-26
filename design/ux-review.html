@@ -1,0 +1,407 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Rekesz UX Review</title>
+<style>
+body { background:#101318; color:#cdd3dc; font-family:-apple-system,'Segoe UI',Ubuntu,sans-serif;
+  max-width:1180px; margin:0 auto; padding:32px 40px; font-size:14px; line-height:1.55; }
+h1 { color:#eef2f8; font-size:26px; } h2 { color:#e8ecf2; font-size:20px; margin-top:34px;
+  border-top:1px solid #23262e; padding-top:18px; } h3 { color:#dbe1ea; font-size:16px; margin-top:22px; }
+a { color:#7aa2e3; } img { max-width:100%; border-radius:8px; border:1px solid #23262e;
+  display:block; margin:10px 0; } table { border-collapse:collapse; margin:12px 0; width:100%; }
+th,td { border:1px solid #23262e; padding:7px 10px; text-align:left; vertical-align:top; font-size:13px; }
+th { background:#171b22; color:#aeb6c2; } code { background:#1a1e26; border-radius:4px; padding:1px 6px;
+  font-size:12.5px; } em { color:#8b93a0; } hr { border:none; border-top:1px solid #23262e; margin:24px 0; }
+</style></head><body>
+<h1>Rekesz UX Review &amp; Redesign Proposals</h1>
+<p><em>Generated from an automated screenshot tour (2026-11-15). 43 captures: 31 real-library
+surfaces in <a href="screenshots/real/manifest.tsv"><code>screenshots/real/</code></a>, 12 scratch-library
+transient states in <a href="screenshots/scratch/manifest.tsv"><code>screenshots/scratch/</code></a>.
+Rendered redesign mockups live in <a href="mockups/"><code>mockups/</code></a> and are embedded below.</em></p>
+<p>The app is functionally deep; the issues below are almost all about <strong>visual hierarchy,
+consistency, density, and platform fit</strong> rather than missing functionality.</p>
+<hr />
+<h2>1. Cross-cutting findings</h2>
+<p>These repeat on nearly every capture and are the highest-leverage fixes:</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Finding</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C1</td>
+<td><strong>No typographic scale.</strong> Almost all text is the same ~14px gray; headers, captions, metadata, and button labels are visually equal, so nothing leads the eye.</td>
+<td><a href="screenshots/real/grid-demo.png">grid-demo</a>, <a href="screenshots/real/people-overview.png">people-overview</a></td>
+</tr>
+<tr>
+<td>C2</td>
+<td><strong>Panel/section chrome is inconsistent.</strong> The directory tree, sources rail, options rail, job queue, and develop inspector each use different background tints, paddings, and separators. Panels don&rsquo;t read as one system.</td>
+<td><a href="screenshots/real/import-sources.png">import-sources</a> vs <a href="screenshots/real/job-queue-panel.png">job-queue-panel</a> vs <a href="screenshots/real/scanner-panel.png">scanner-panel</a></td>
+</tr>
+<tr>
+<td>C3</td>
+<td><strong>Stale-context banners bleed across modes.</strong> The grid&rsquo;s &ldquo;Capture times are available…&rdquo; banner stays visible in Map, People, and Import modes where capture-time ordering is meaningless.</td>
+<td><a href="screenshots/real/map-view.png">map-view</a>, <a href="screenshots/real/people-overview.png">people-overview</a>, <a href="screenshots/real/scanner-panel.png">scanner-panel</a></td>
+</tr>
+<tr>
+<td>C4</td>
+<td><strong>Right panels overlap the header.</strong> The Job Queue panel&rsquo;s own header (&ldquo;Job queue · N analyzed…&rdquo;) renders at the same height as the app header, colliding with the mode switcher (&ldquo;Peopl&rdquo; truncated). The develop inspector&rsquo;s title overlaps its filename line.</td>
+<td><a href="screenshots/real/job-queue-panel.png">job-queue-panel</a>, <a href="screenshots/real/develop-inspector.png">develop-inspector</a></td>
+</tr>
+<tr>
+<td>C5</td>
+<td><strong>Path-as-title.</strong> The header shows a full filesystem path (&ldquo;/mnt/pictures/Pictures/2026/Ázsia 2026/2026-02-01 — 4 selected&rdquo;), costing ~700px of the most valuable row for information the tree already shows.</td>
+<td><a href="screenshots/real/grid-demo.png">grid-demo</a></td>
+</tr>
+<tr>
+<td>C6</td>
+<td><strong>Huge, low-information tiles.</strong> Grid/import tiles are ~300px with a filename caption only; 2 columns + ~800px of dead space at 1440px width. Import tiles add size (&ldquo;2.2 MiB&rdquo;) but no capture time or duplicates state.</td>
+<td><a href="screenshots/real/import-listing.png">import-listing</a></td>
+</tr>
+<tr>
+<td>C7</td>
+<td><strong>Primary actions aren&rsquo;t visually ranked.</strong> &ldquo;Baseline (no adjustments)&rdquo;, &ldquo;Quick +&rdquo;, &ldquo;Apply capture-time order&rdquo;, &ldquo;Resume analysis&rdquo; all share one button style; destructive/primary/secondary are hard to tell apart at a glance.</td>
+<td><a href="screenshots/real/grid-demo.png">grid-demo</a>, <a href="screenshots/real/people-overview.png">people-overview</a></td>
+</tr>
+<tr>
+<td>C8</td>
+<td><strong>Dense telemetry shown to end users.</strong> People header shows &ldquo;Schema 7 · detector yunet-2023mar+sface-2021dec · policy v1 active (718eb9adee17) · 108132 indexed assets…&rdquo; — truncated at the window edge. Face tiles repeat &ldquo;Suggested: bofii · RekeszDetected · rekesz · 87%&rdquo; on every card.</td>
+<td><a href="screenshots/real/people-overview.png">people-overview</a>, <a href="screenshots/real/people-detail.png">people-detail</a></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Area-by-area critique</h2>
+<h3>2.1 Window frame, menu bar, mode switcher</h3>
+<p><img alt="grid-demo" src="screenshots/real/grid-demo.png" /></p>
+<ul>
+<li>Linux-only in-window menu bar (File/View) with 7 items total; fine, but it visually merges with the header below it (same background, no separator).</li>
+<li>Mode switcher (Grid/Map/People) sits far right next to &ldquo;Quick +&rdquo; and &ldquo;Baseline (no adjustments)&rdquo; — three unrelated groups of controls in one row, no grouping separators.</li>
+<li>The floating switcher variant (<a href="screenshots/scratch/switcher-floating.png">switcher-floating</a>) is a reasonable mobile-style pattern but overlaps content with no scrim and lacks keyboard hints.</li>
+</ul>
+<h3>2.2 Directory tree sidebar</h3>
+<ul>
+<li>Rows are comfortable but the selected row uses the same blue as tiles/switcher, and hover/selected/expanded states are only subtly different.</li>
+<li>The special &ldquo;Hidden&rdquo; pseudo-node and the <code>!</code>/<code>…</code>/<code>▸</code> text glyphs are functional but look unpolished next to the rest (text-as-icon).</li>
+<li>No scroll shadow/edge when the tree overflows; the custom scrollbar is thin and easy to miss.</li>
+</ul>
+<h3>2.3 Library grid + banners</h3>
+<p><img alt="grid-selection" src="screenshots/real/grid-selection.png" /></p>
+<ul>
+<li>C5/C6 dominate: path title + oversized tiles + filename-only captions.</li>
+<li>Selection highlight (blue tile bg + border) is good; the &ldquo;N selected&rdquo; count is buried mid-title.</li>
+<li>Four different banners (capture-time, recursive, editor, viewer) can stack with the header — on <a href="screenshots/real/people-overview.png">people-overview</a> two of them are visible simultaneously in a People view where neither applies (C3).</li>
+<li>Tooltip (<a href="screenshots/real/grid-tooltip.png">grid-tooltip</a>) is informative (resolution, capture time, format, developed) — the best-designed micro-surface in the app; its density should become the norm, not the exception.</li>
+</ul>
+<h3>2.4 Image viewer + develop inspector</h3>
+<p><img alt="viewer-fit" src="screenshots/real/viewer-fit.png" />
+<img alt="develop-inspector" src="screenshots/real/develop-inspector.png" /></p>
+<ul>
+<li>The viewer itself is clean (image-first, dark surround). &ldquo;← Back&rdquo; is the only affordance; zoom state (&ldquo;Fit&rdquo;/&rdquo;1:1&rdquo;) is invisible.</li>
+<li>Develop inspector (C4): title overlaps filename; rows are label-over-value in a cramped 320px column with no section grouping (Lightroom groups: Light/Color/Effects/Detail); numeric-only values (&ldquo;-62.00&rdquo;) without units or slider context.</li>
+<li>&ldquo;Developed&rdquo; / &ldquo;Baseline (no adjustments)&rdquo; toggle sits in the header, far from the inspector it controls.</li>
+</ul>
+<h3>2.5 Import module</h3>
+<p><img alt="import-listing" src="screenshots/real/import-listing.png" /></p>
+<ul>
+<li>Strong 3-pane structure (sources / listing / options) — the app&rsquo;s best layout bones.</li>
+<li>Sources rail mixes System volumes, scanner, and folders with identical rows; free-space text (&ldquo;140.66 GiB free of 1863.02 GiB&rdquo;) on every row is noise.</li>
+<li>Options rail: &ldquo;No destination picked&rdquo; is the only state carrying urgency (red) — good — but the Import button&rsquo;s disabled variants (&ldquo;Import 0 photos&rdquo;, &ldquo;Pick a destination folder&rdquo;) are gray-on-gray.</li>
+<li>The whole-directory thumbnail footer&rsquo;s progress bar is ~40px wide inside a 1900px footer (<a href="screenshots/real/import-listing.png">import-listing</a> bottom) — reads as a glitch.</li>
+<li>Import progress footer (scratch: <a href="screenshots/scratch/import-progress.png">import-progress</a>) is well-structured (N/M, bytes, current file, Cancel).</li>
+<li>The report dialog (<a href="screenshots/scratch/import-report.png">import-report</a>) is a small centered card; success/error share the same visual weight and the dialog lacks the imported-photos summary grid.</li>
+</ul>
+<h3>2.6 Scanner panel</h3>
+<p><img alt="scanner-panel" src="screenshots/real/scanner-panel.png" /></p>
+<ul>
+<li>The preview box + draggable region with handles is a genuinely good custom control.</li>
+<li>&ldquo;Select all / Select new / None&rdquo; header buttons render in scanner mode where they do nothing; &ldquo;Ready · 300 dpi · Color&rdquo;, &ldquo;region 147×199 mm&rdquo;, &ldquo;Full area&rdquo;, both comboboxes, &ldquo;Preview/Scan&rdquo;, &ldquo;Batch: 0 scans&rdquo; form an unstructured button pile (7 controls, 5 styles).</li>
+<li>The capture-time banner (C3) sits above all of this.</li>
+</ul>
+<h3>2.7 People</h3>
+<p><img alt="people-overview" src="screenshots/real/people-overview.png" />
+<img alt="people-detail" src="screenshots/real/people-detail.png" /></p>
+<ul>
+<li>Overview: special cards (Review queue / Unnamed faces) look identical to person cards but behave differently; skeleton &ldquo;Loading&hellip;&rdquo; cards have fixed height that doesn&rsquo;t match loaded cards; the diagnostics line (C8) truncates.</li>
+<li>Detail: every tile repeats the full suggestion provenance (C8); Accept/Reject buttons per tile are the right idea but low-contrast; keyboard review flow (this feature exists!) is invisible — no key hints.</li>
+<li>Page controls (&ldquo;Previous · Page 1 · Next&rdquo;) share a row with Rename/Merge/Undo — two different navigation layers merged.</li>
+</ul>
+<h3>2.8 Map</h3>
+<p><img alt="map-view" src="screenshots/real/map-view.png" /></p>
+<ul>
+<li>Clean canvas; markers are readable; the status chip (&ldquo;Located 103 of 517 images · Bundled map · online detail disabled&rdquo;) is honest but jargon-y (&ldquo;online detail&rdquo;).</li>
+<li>Bundled-map land color (olive) clashes with the app&rsquo;s blue-gray palette.</li>
+<li>Permission overlay (<a href="screenshots/real/map-permission-overlay.png">map-permission-overlay</a>) is a centered card over an empty map — fine, but its two buttons are same-weight.</li>
+</ul>
+<h3>2.9 Dialogs</h3>
+<p><img alt="dialog-settings" src="screenshots/real/dialog-settings.png" /></p>
+<ul>
+<li>Settings is one flat 14-row list mixing library, workers, faces, map, pairs — no grouping, no search; the two &ldquo;Browse…&rdquo; rows look like buttons but act on text paths beside them.</li>
+<li>Cache statistics (<a href="screenshots/real/dialog-cache-statistics.png">dialog-cache-statistics</a>) is a wall of label:value rows with one bar; numbers without trends or context.</li>
+<li>Lightroom import (<a href="screenshots/real/dialog-lightroom-import.png">dialog-lightroom-import</a>) and selection dialogs are minimal — acceptable, but the selection dialog&rsquo;s hand-rolled caret renders as a text glyph.</li>
+</ul>
+<h3>2.10 Job queue panel</h3>
+<p><img alt="job-queue-panel" src="screenshots/real/job-queue-panel.png" /></p>
+<ul>
+<li>C4 overlap aside, rows are informative (rank, activity, cancel). The durable face summary line is C8-grade telemetry. The panel is a debug surface wearing a production costume.</li>
+</ul>
+<hr />
+<h2>3. Platform conventions audit (the &ldquo;native&rdquo; ask)</h2>
+<table>
+<thead>
+<tr>
+<th>Concern</th>
+<th>Today</th>
+<th>Linux (KDE/GNOME)</th>
+<th>macOS</th>
+<th>Windows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Menu bar</td>
+<td>In-window on Linux only; native <code>set_menus</code> data exists</td>
+<td>OK-ish; GNOME users expect app menu in the shell, KDE in-window — current is fine</td>
+<td><strong>Should use the real macOS menu bar</strong> (gpui supports it); in-window bar reads as non-native</td>
+<td>Native <code>set_menus</code> already wires Win32 menus — keep</td>
+</tr>
+<tr>
+<td>Window chrome</td>
+<td>Server-side decorations</td>
+<td>Good</td>
+<td>Good</td>
+<td>Good; consider <code>window_min_size</code></td>
+</tr>
+<tr>
+<td>Dialogs</td>
+<td>All hand-rolled centered cards</td>
+<td>Acceptable</td>
+<td>macOS users expect sheet-style modals sliding from the titlebar; centered floating cards read Windows-y</td>
+<td>Centered dialogs are the Windows norm — current is right</td>
+</tr>
+<tr>
+<td>File pickers</td>
+<td>Native (<code>prompt_for_paths</code>)</td>
+<td>✓</td>
+<td>✓</td>
+<td>✓</td>
+</tr>
+<tr>
+<td>Scrollbars</td>
+<td>Custom thin overlays</td>
+<td>Acceptable (web-style)</td>
+<td>macOS expects overlay auto-hiding scrollbars — current is close</td>
+<td>Windows users expect always-visible compact scrollbars; consider wider thumb</td>
+</tr>
+<tr>
+<td>Fonts</td>
+<td>GPUI default stack</td>
+<td>✓</td>
+<td>Should confirm SF Pro via system font resolution</td>
+<td>Segoe UI via font stack — verify</td>
+</tr>
+<tr>
+<td>Theme</td>
+<td>Fixed dark palette</td>
+<td>Fine for photo apps (Lightroom-style)</td>
+<td>Should follow system dark/light at least for chrome; photo canvas stays dark</td>
+<td>Same</td>
+</tr>
+<tr>
+<td>Keybindings</td>
+<td>Arrow/Enter/Space/Esc/Ctrl-Shift-J</td>
+<td>Fine</td>
+<td>Cmd-based equivalents needed (Cmd-, for settings etc.)</td>
+<td>Ctrl-based — matches current</td>
+</tr>
+<tr>
+<td>Tricky items</td>
+<td>Hand-rolled comboboxes, context menus, tooltips</td>
+<td>OK</td>
+<td>Context menus should use NSMenu look (already similar); comboboxes should look like NSPopUpButton on macOS</td>
+<td>Combobox should look like a Windows combo (affordance arrow already present)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Bottom line:</strong> the widget set is hand-drawn, so it looks <em>identical</em> on all three platforms —
+which is cross-platform consistent but native nowhere. The pragmatic native-feel strategy is:
+(a) real per-platform menus (already half-done), (b) platform-default fonts + a design-token
+system so palette/spacing can adapt per OS, (c) keep the dark photo canvas everywhere,
+(d) light chrome surfaces follow the platform theme.</p>
+<hr />
+<h2>4. Design-direction alternatives (rendered mockups)</h2>
+<p>Each area has two alternatives; the intent is a <em>direction pick per area</em>, not a final design.
+All mockups are hand-built HTML at 1440×900 (2× PNG) in <a href="mockups/"><code>mockups/</code></a>.</p>
+<h3>A. Header + library grid</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Pro ledger&rdquo;</th>
+<th>Alternative B — &ldquo;Photo-first&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/grid-demo.png">grid-demo</a></td>
+<td><a href="mockups/grid-a.png">mockups/grid-a.png</a></td>
+<td><a href="mockups/grid-b.png">mockups/grid-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>Compact 24px breadcrumb header (folder name + count, path in tooltip), 200px adaptive tiles with capture-time captions, banner collapsed into a single inline chip, strict 4px spacing grid, two-tone type scale</td>
+<td>Chrome-free canvas: header auto-hides on scroll, tiles edge-to-edge with captions only on hover, filmstrip-style selection counter overlay, softer neutral background so photos dominate. <strong>The persistent tree is deliberately dropped</strong> — navigation moves to clickable breadcrumbs plus an <em>on-demand translucent folder drawer</em> (shown open in the mockup, opened from the &ldquo;▤ Folders&rdquo; button); trade-off: you lose the always-visible tree, free-space info, and the Hidden-node workflow</td>
+</tr>
+</tbody>
+</table>
+<h3>B. Import module</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Structured console&rdquo;</th>
+<th>Alternative B — &ldquo;Guided flow&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/import-listing.png">import-listing</a></td>
+<td><a href="mockups/import-a.png">mockups/import-a.png</a></td>
+<td><a href="mockups/import-b.png">mockups/import-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>One 48px module toolbar (Back · source breadcrumb · selection tools · Import N), source rail with type icons and space bars instead of GiB text, options rail with grouped sections and a real destination card, sticky bottom action bar with progress</td>
+<td>Wizard stages (1 Choose source → 2 Review → 3 Destination → 4 Done) with the grid as stage 2; fewer simultaneous controls, big Import CTA, progress becomes a full stage</td>
+</tr>
+</tbody>
+</table>
+<h3>C. People review</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Calm review&rdquo;</th>
+<th>Alternative B — &ldquo;Keyboard triage&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/people-detail.png">people-detail</a></td>
+<td><a href="mockups/people-a.png">mockups/people-a.png</a></td>
+<td><a href="mockups/people-b.png">mockups/people-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>Strip provenance to &ldquo;87% · IMG_3226.JPG&rdquo;, one hover action bar per card, person header with avatar + counts + segmented page control, diagnostics moved into an ⓘ popover</td>
+<td>Full-bleed one-face-at-a-time triage view with Y/N/E keys and progress rail, grid only as an overview; designed for the 58k-suggestion backlog</td>
+</tr>
+</tbody>
+</table>
+<h3>D. Settings dialog</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Grouped pages&rdquo;</th>
+<th>Alternative B — &ldquo;Single scroll, sections&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/dialog-settings.png">dialog-settings</a></td>
+<td><a href="mockups/settings-a.png">mockups/settings-a.png</a></td>
+<td><a href="mockups/settings-b.png">mockups/settings-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>Sidebar categories (Library · Performance · Faces · Map · Import) with search, restart-required badges inline</td>
+<td>Same flat list but with section headers, descriptions, and aligned control column</td>
+</tr>
+</tbody>
+</table>
+<h3>E. Job queue / background strip</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Status dock&rdquo;</th>
+<th>Alternative B — &ldquo;Activity drawer&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/job-queue-panel.png">job-queue-panel</a></td>
+<td><a href="mockups/queue-a.png">mockups/queue-a.png</a></td>
+<td><a href="mockups/queue-b.png">mockups/queue-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>Replace the bottom strip + panel with a single bottom dock: one-line summary, expandable drawer with grouped rows, header overlap fixed by construction</td>
+<td>Keep the right panel but give it a proper header row, section tabs (Render / Faces / Map), and a sparkline</td>
+</tr>
+</tbody>
+</table>
+<h3>F. Develop inspector</h3>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Current</th>
+<th>Alternative A — &ldquo;Sectioned edits&rdquo;</th>
+<th>Alternative B — &ldquo;Compare sheet&rdquo;</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mockup</td>
+<td><a href="screenshots/real/develop-inspector.png">develop-inspector</a></td>
+<td><a href="mockups/develop-a.png">mockups/develop-a.png</a></td>
+<td><a href="mockups/develop-b.png">mockups/develop-b.png</a></td>
+</tr>
+<tr>
+<td>Idea</td>
+<td>—</td>
+<td>Lightroom-style grouped sections with mini-histogram bars per value, header fused with the Developed toggle, monospace values right-aligned</td>
+<td>Two-column compare (RAW baseline vs developed render) with the edit list as annotations between them</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>5. Recommended priority (if you pick one alternative per area)</h2>
+<ol>
+<li>C1+C7 (type scale + button ranking) — touches every surface, cheapest via a shared token/style module.</li>
+<li>C3 (banner scoping) — small code change, large calm gain.</li>
+<li>C4 (panel/header overlap) — actual layout bug.</li>
+<li>Area A (grid/header) — the surface every session starts in.</li>
+<li>Area C (people review) — the surface with the most pending work (58k suggestions).</li>
+<li>Area B (import), D (settings), E (queue), F (develop) — follow.</li>
+</ol>
+<h2>6. Method notes</h2>
+<ul>
+<li>Harness: <code>scripts/screenshot-tour.sh [real|scratch]</code> + <code>src/main/screenshot_tour.rs</code>
+  (env-gated: <code>REKESZ_SHOT_TOUR=1</code>). The real suite redirects the catalog via
+  <code>REKESZ_CATALOG_DIR</code> to a scratch copy, refuses import/folder-creation actions, and
+  sha256-verifies the real catalog before/after — it never touched the real library.</li>
+<li>The <code>import-progress</code> scratch capture uses a seeded progress state (a real 46 MiB copy
+  finishes in &lt;1s, faster than any screenshot); everything else is live app state.</li>
+<li>Skipped on the real run: <code>people-merge-dialog</code> (merge preview did not settle within the
+  step budget), <code>selection-context-menu</code> (the demo album has no saved selections).</li>
+</ul>
+</body></html>

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod album_move;
 pub(crate) mod people;
 pub(crate) mod recognition;
 mod recognition_policy;
@@ -455,13 +456,46 @@ pub fn load_hidden_subtrees(root: &Path) -> Result<HashSet<PathBuf>> {
 /// Validate and migrate an existing owned catalog before runtime readers or
 /// maintenance workers are started. An unopened library without a catalog is
 /// left untouched; the first operation that needs persistence may create it.
-pub(crate) fn prepare_existing_catalog(root: &Path) -> Result<()> {
+///
+/// Also finishes (or discards) a folder move an earlier run left between the
+/// rename and the catalog commit, before any inventory scan can see the
+/// half-moved state. The result says what became of the journal: a move that
+/// could not be resolved stays journaled, with the reason, and the caller
+/// must hold inventory scans back and tell the user.
+pub(crate) fn prepare_existing_catalog(root: &Path) -> Result<album_move::AlbumMoveRecovery> {
     let path = catalog_path(root);
     if !path.is_file() {
-        return Ok(());
+        return Ok(album_move::AlbumMoveRecovery::default());
     }
     let mut connection = Connection::open(path)?;
-    initialize_schema(&mut connection)
+    initialize_schema(&mut connection)?;
+    // Repair work. It failing must not cost the session its recipes, hidden
+    // folders and selections — but nothing may then inventory the library.
+    let recovery = match album_move::recover_album_moves(root) {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            // The journal keeps whatever it held; the caller reads it and
+            // holds inventory back for as long as it is not empty.
+            crate::trace::slow_event(&format!("album move recovery failed: {error:#}"));
+            return Ok(album_move::AlbumMoveRecovery::default());
+        }
+    };
+    for (pending, rewrite) in &recovery.committed {
+        crate::trace::slow_event(&format!(
+            "album move recovery: finished {} -> {} ({} assets)",
+            pending.from.display(),
+            pending.to.display(),
+            rewrite.assets
+        ));
+    }
+    for pending in &recovery.discarded {
+        crate::trace::slow_event(&format!(
+            "album move recovery: discarded {} -> {} (the rename never completed)",
+            pending.from.display(),
+            pending.to.display()
+        ));
+    }
+    Ok(recovery)
 }
 
 pub fn save_hidden_subtrees(root: &Path, hidden_subtrees: &HashSet<PathBuf>) -> Result<()> {
@@ -924,6 +958,14 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         }
         connection.execute_batch(asset_inventory_schema())?;
         ensure_analysis_decoder_columns(connection)?;
+        // A catalog that predates the journal, on media that cannot be
+        // written, stays usable for everything that only reads. Moving
+        // folders needs the journal and says so when it is missing.
+        if let Err(error) = album_move::ensure_album_move_journal(connection) {
+            crate::trace::slow_event(&format!(
+                "could not add the album move journal to the catalog: {error:#}"
+            ));
+        }
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
         return validate_schema(connection);
     }
@@ -967,6 +1009,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         asset_inventory_schema = asset_inventory_schema(),
         selections_schema = selections_schema()
     ))?;
+    album_move::ensure_album_move_journal(connection)?;
     validate_schema(connection)
 }
 

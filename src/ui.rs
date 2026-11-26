@@ -18,6 +18,8 @@ pub const CANVAS_DEEP: u32 = 0x0b0d10;
 pub const CANVAS: u32 = 0x101318;
 /// Raised panel background (sidebars, rails, inspector).
 pub const PANEL: u32 = 0x171b22;
+/// Dialog card background: the one surface every dialog in the app uses.
+pub const DIALOG: u32 = 0x252932;
 /// Inset panel background (headers, docks).
 pub const PANEL_SUNK: u32 = 0x14171d;
 pub const BORDER: u32 = 0x23262e;
@@ -44,6 +46,15 @@ pub const DANGER_BORDER: u32 = 0x7c3f36;
 pub const DANGER_TEXT: u32 = 0xf2d7d3;
 /// Neutral chip/button label color.
 pub const CHIP_TEXT: u32 = 0xaeb6c2;
+/// The translucent scrim behind a modal card.
+pub const SCRIM: u32 = 0x000000aa;
+/// The scrollbar thumb, and its hover color.
+pub const SCROLL_THUMB: u32 = 0x596273;
+pub const SCROLL_THUMB_HOVER: u32 = 0x788397;
+/// Menu-item hover surface (legacy menus; new menus use tokens).
+pub const MENU_HOVER: u32 = 0x3b4658;
+/// A quiet button that is not on offer right now.
+pub const TEXT_INACTIVE: u32 = 0x5c6470;
 
 /// Visual weight of a [`button`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

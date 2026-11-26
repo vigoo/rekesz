@@ -26,6 +26,9 @@ use gpui::{
 };
 
 mod accessibility;
+mod album_move;
+#[path = "main/album_move/mod.rs"]
+mod album_move_view;
 mod catalog;
 mod config;
 mod discovery;
@@ -109,7 +112,14 @@ actions!(
 
 actions!(
     directory_tree,
-    [TreeUp, TreeDown, TreeLeft, TreeRight, TreeConfirm]
+    [
+        TreeUp,
+        TreeDown,
+        TreeLeft,
+        TreeRight,
+        TreeConfirm,
+        TreeRename
+    ]
 );
 actions!(
     main_view,
@@ -904,6 +914,13 @@ fn people_merge_preview_text(preview: &catalog::people::MergePeoplePreview) -> S
     )
 }
 
+/// Whether the selection is moving away from the folder a recursive grid
+/// is waiting on.
+fn this_selected_leaves_recursive_wait(this: &PictureBrowser) -> bool {
+    this.album_move.restart_recursive_grid_after_load.is_some()
+        && this.album_move.restart_recursive_grid_after_load != Some(this.selected)
+}
+
 fn should_start_automatic_face_inventory(settings: &AppSettings) -> bool {
     settings.automatic_face_analysis && settings.face_workers > 0
 }
@@ -1308,6 +1325,8 @@ struct PictureBrowser {
     selection_context_menu: Option<SelectionContextMenu>,
     grid_selection_mode: GridSelectionMode,
     viewer_paths: Option<Vec<PathBuf>>,
+    /// Drag-and-drop, the "Move to…" picker and the cards of a folder move.
+    album_move: album_move_view::AlbumMoveState,
     /// Screenshot tour (REKESZ_SHOT_TOUR): starts the tour on the first
     /// render pass, where a `&Window` is available for `spawn_in`.
     tour_start_pending: bool,
@@ -2268,6 +2287,7 @@ impl PictureBrowser {
             selection_context_menu: None,
             grid_selection_mode: GridSelectionMode::Default,
             viewer_paths: None,
+            album_move: album_move_view::AlbumMoveState::new(cx.focus_handle()),
             tour_start_pending: screenshot_tour::tour_enabled(),
             tour_tooltip_index: None,
             person_grid: None,
@@ -2283,18 +2303,18 @@ impl PictureBrowser {
         let catalog_work = this.work.start("Loading develop catalog…");
         let catalog_root = settings.root.clone();
         let catalog_loading = cx.background_executor().spawn(async move {
-            catalog::prepare_existing_catalog(&catalog_root)?;
+            let recovery = catalog::prepare_existing_catalog(&catalog_root)?;
             let recipes = catalog::load_recipes(&catalog_root)?;
             let hidden = catalog::load_hidden_subtrees(&catalog_root)?;
             let selections = catalog::selections::load_album_selections(&catalog_root)?;
-            Ok::<_, anyhow::Error>((recipes, hidden, selections))
+            Ok::<_, anyhow::Error>((recipes, hidden, selections, recovery))
         });
         cx.spawn(async move |this, cx| {
             let catalog = catalog_loading.await;
             this.update(cx, |this, cx| {
                 this.work.finish(catalog_work);
                 match catalog {
-                    Ok((recipes, hidden, selections)) => {
+                    Ok((recipes, hidden, selections, recovery)) => {
                         this.recipes = Some(Arc::new(recipes));
                         this.selections = selections;
                         this.selections_loaded = true;
@@ -2317,6 +2337,19 @@ impl PictureBrowser {
                                 }
                             }
                         }
+                        // A move an earlier run could not finish: nothing
+                        // may inventory the library until it is repaired —
+                        // and the user has to know why it is quiet, where
+                        // they look, not only in Settings.
+                        let unfinished = recovery
+                            .unresolved
+                            .iter()
+                            .map(|(pending, reason)| album_move_view::UnfinishedMove {
+                                pending: pending.clone(),
+                                reason: Some(reason.clone()),
+                            })
+                            .collect::<Vec<_>>();
+                        this.announce_unfinished_moves(&unfinished, cx);
                         this.hidden_subtrees_loaded = true;
                         if this.directory_view_mode == DirectoryViewMode::People {
                             this.refresh_people_page(cx);
@@ -2411,7 +2444,13 @@ impl PictureBrowser {
                         }
                         loaded
                     }
-                    Err(error) => this.model.finish_load(node, request, Err(error)),
+                    Err(error) => {
+                        // A grid waiting for this listing would wait forever.
+                        if this.album_move.restart_recursive_grid_after_load == Some(node) {
+                            this.album_move.restart_recursive_grid_after_load = None;
+                        }
+                        this.model.finish_load(node, request, Err(error))
+                    }
                 };
                 if loaded {
                     if this
@@ -2424,6 +2463,14 @@ impl PictureBrowser {
                     this.rebuild_visible();
                     if node == this.selected {
                         this.start_metadata_enrichment(node, cx);
+                    }
+                    // A recursive grid that waited for this listing (a
+                    // folder moved into or out of it) starts now.
+                    if this.album_move.restart_recursive_grid_after_load == Some(node) {
+                        this.album_move.restart_recursive_grid_after_load = None;
+                        if node == this.selected {
+                            this.start_recursive_grid(cx);
+                        }
                     }
                     if should_start_automatic_face_inventory(&this.settings)
                         && !this.face_analysis_paused
@@ -3178,6 +3225,11 @@ impl PictureBrowser {
             cx.notify();
             return;
         }
+        // A grid waiting on the previous folder's listing would restart on
+        // an unrelated load once this folder is the selection.
+        if this_selected_leaves_recursive_wait(self) {
+            self.album_move.restart_recursive_grid_after_load = None;
+        }
         self.grid_selection_mode = GridSelectionMode::Default;
         self.viewer_paths = None;
         // Picking a directory leaves the person-filtered listing (Stage 4b):
@@ -3302,6 +3354,25 @@ impl PictureBrowser {
 
     fn tree_confirm(&mut self, _: &TreeConfirm, _: &mut Window, cx: &mut Context<Self>) {
         self.select(self.selected, cx);
+    }
+
+    /// F2 in the tree: rename the selected folder, when it is one a rename
+    /// can apply to (not the library root, not shown under "Hidden").
+    fn tree_rename(&mut self, _: &TreeRename, window: &mut Window, cx: &mut Context<Self>) {
+        // A card is up (reachable for one frame at startup, before the
+        // overlay takes focus): F2 must not replace it.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
+        let album = self.model.node(self.selected).path.to_path_buf();
+        let movable = self.selected != self.model.root()
+            && !self
+                .hidden_subtrees
+                .iter()
+                .any(|hidden| album.starts_with(hidden));
+        if movable {
+            self.request_album_rename(album, window, cx);
+        }
     }
 
     fn resize_sidebar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -3982,6 +4053,13 @@ impl PictureBrowser {
     }
 
     fn refresh_face_inventory(&mut self, cx: &mut Context<Self>) {
+        // No pass may walk the library while a folder is between its rename
+        // and its catalog commit, or while such a move is unresolved: the
+        // album's photos would be seen neither here nor there, and their
+        // analysis retired. Every caller funnels through here.
+        if self.album_move.holds_inventory() {
+            return;
+        }
         if !claim_inventory_run(&mut self.face_inventory_active) {
             return;
         }
@@ -7990,9 +8068,14 @@ impl PictureBrowser {
                 let name: SharedString = node.name.to_string().into();
                 let select_node = row.node;
                 let toggle_node = row.node;
-                div()
+                // A row spans the sidebar, as rows do in every native tree:
+                // the expander is not under the row's middle, and the space
+                // beside a name is part of the row — to click, and to drop
+                // a folder on.
+                let row_element = div()
                     .id(("directory", row_ix))
                     .debug_selector(move || format!("#directory-{row_ix}"))
+                    .w_full()
                     .flex()
                     .items_center()
                     .h(px(30.0))
@@ -8009,12 +8092,20 @@ impl PictureBrowser {
                             .flex_none()
                             .text_color(rgb(0x8d96a5))
                             .child(indicator)
+                            // On release, not on press: a press on the glyph
+                            // that turns into a drag must not also toggle
+                            // the folder (a drag suppresses the click, and
+                            // the drag puts it back if it was a shook press).
+                            .debug_selector(move || format!("#directory-toggle-{row_ix}"))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle(toggle_node, cx);
+                                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                                    this.album_expander_pressed(toggle_node, event.position);
                                 }),
-                            ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle(toggle_node, cx);
+                            })),
                     )
                     .child(div().min_w_0().truncate().child(name))
                     .on_mouse_down(
@@ -8039,13 +8130,46 @@ impl PictureBrowser {
                         if event.click_count() >= 2 {
                             this.open(select_node, cx);
                         }
-                    }))
-                    .into_any_element()
+                    }));
+                // The row a folder is dragged over is the one it would move
+                // into; drawn beneath the row's own content.
+                let drop_target = self.is_album_drop_target(row.node);
+                let row_element = row_element.relative().when(drop_target, |row| {
+                    // The row itself is the highlight, so the expander and
+                    // the name stay readable on top of it. The marker is an
+                    // invisible overlay for the tests.
+                    row.bg(rgb(ui::ACCENT_SURFACE))
+                        .border_1()
+                        .border_color(rgb(ui::ACCENT_BORDER))
+                        .rounded_sm()
+                        .child(
+                            div()
+                                .debug_selector(|| "#album-drop-target".to_owned())
+                                .absolute()
+                                .inset_0(),
+                        )
+                });
+                // Folders listed under "Hidden" are not part of the tree's
+                // structure as the user navigates it: not draggable, not a
+                // target. Show a folder to move it.
+                let under_hidden = self.visible[..row_ix]
+                    .iter()
+                    .any(|row| row.node == HIDDEN_NODE);
+                let row_element = if under_hidden {
+                    row_element
+                } else {
+                    self.album_drag_row(row_element, row.node, cx)
+                };
+                row_element.into_any_element()
             })
             .collect()
     }
 
     fn toggle_job_queue(&mut self, _: &ToggleJobQueue, _: &mut Window, cx: &mut Context<Self>) {
+        // A move card is modal: an accelerator behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         self.show_job_queue = !self.show_job_queue;
         self.show_view_menu = false;
         self.job_queue_snapshot = self.scheduler.snapshot();
@@ -8118,6 +8242,10 @@ impl PictureBrowser {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        // A move card is modal: an accelerator behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         self.settings_draft = Some(self.settings.clone());
         self.show_cache_statistics = false;
         self.settings_status = None;
@@ -8358,6 +8486,10 @@ impl PictureBrowser {
     }
 
     fn import_lightroom(&mut self, _: &ImportLightroom, _: &mut Window, cx: &mut Context<Self>) {
+        // A move card is modal: an accelerator behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         self.show_file_menu = false;
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -8553,6 +8685,12 @@ impl PictureBrowser {
     /// set, which would starve the other queued directories).
     fn flush_selections_saves_excluding(&mut self, exclude: Option<&Path>, cx: &mut Context<Self>) {
         if self.selections_save_in_flight {
+            return;
+        }
+        // A save writes a directory's rows by path. While a move is pending
+        // or running that path may be about to change; the queue waits, and
+        // the move's completion (or the card closing) starts it again.
+        if self.album_move.holds_catalog_writers() {
             return;
         }
         let Some(directory) = self
@@ -9695,6 +9833,16 @@ impl PictureBrowser {
 
     fn set_subtree_hidden(&mut self, path: PathBuf, hidden: bool, cx: &mut Context<Self>) {
         self.path_context_menu = None;
+        // A save writes the whole hidden set from the UI's copy: while a
+        // move is pending or running that would write the album's old path
+        // back over it. The menu this comes from sits behind the card; this
+        // keeps it true if that ever changes.
+        if self.album_move.holds_catalog_writers() {
+            self.settings_status =
+                Some("A folder move is in progress; try hiding it again in a moment.".to_owned());
+            cx.notify();
+            return;
+        }
         if !self.hidden_subtrees_loaded {
             if !self.hidden_save_in_flight {
                 self.hidden_save_in_flight = true;
@@ -9863,6 +10011,10 @@ impl PictureBrowser {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A move card is modal: an accelerator behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         self.show_develop_inspector = !self.show_develop_inspector;
         self.show_view_menu = false;
         cx.notify();
@@ -9896,7 +10048,8 @@ impl PictureBrowser {
         // membership behind, e.g., the settings dialog. The focus check also
         // keeps Space from double-firing when a focusable toolbar control
         // holds keyboard focus (its own key-up handler activates it).
-        let modal_open = self.selection_dialog.is_some()
+        let modal_open = self.album_move.dialog.is_some()
+            || self.selection_dialog.is_some()
             || self.settings_draft.is_some()
             || self.lightroom_import_dialog.is_some()
             || self.show_cache_statistics
@@ -9949,6 +10102,10 @@ impl PictureBrowser {
     }
 
     fn toggle_developed(&mut self, _: &ToggleDeveloped, _: &mut Window, cx: &mut Context<Self>) {
+        // A move card is modal: a shortcut behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         if self.directory_view_mode == DirectoryViewMode::Import {
             return;
         }
@@ -11075,7 +11232,13 @@ impl PictureBrowser {
                                     .border_b_1()
                                     .border_color(rgb(0x30343d))
                                     .cursor_pointer()
-                                    .child("Face-analysis inventory")
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .truncate()
+                                            .text_color(rgb(0xe1e5ec))
+                                            .child("Face-analysis inventory"),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -11212,7 +11375,13 @@ impl PictureBrowser {
                             .border_b_1()
                             .border_color(rgb(0x30343d))
                             .cursor_pointer()
-                            .child("People summary rebuild")
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .text_color(rgb(0xe1e5ec))
+                                    .child("People summary rebuild"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -12647,6 +12816,12 @@ impl Render for PictureBrowser {
             self.tour_start_pending = false;
             screenshot_tour::maybe_start(window, cx);
         }
+        // A drag ends wherever the button is released. Inside the tree the
+        // drop handler clears it; everywhere else, this does.
+        if self.album_move.tree_drag.is_some() && !cx.has_active_drag() {
+            self.album_drag_ended(Some(window), cx);
+        }
+        self.album_move_refocus(window, cx);
         self.job_queue_snapshot = self.scheduler.snapshot();
         self.face_job_queue_snapshot = self.face_analysis.snapshot();
         self.recognition_job_queue_snapshot = self.recognition_refresh.snapshot();
@@ -12808,6 +12983,7 @@ impl Render for PictureBrowser {
         );
         let tree = div()
             .id("directory-tree")
+            .debug_selector(|| "#directory-tree".to_owned())
             .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
@@ -12818,6 +12994,7 @@ impl Render for PictureBrowser {
             .on_action(cx.listener(Self::tree_left))
             .on_action(cx.listener(Self::tree_right))
             .on_action(cx.listener(Self::tree_confirm))
+            .on_action(cx.listener(Self::tree_rename))
             .bg(rgb(0x181a20))
             .py_2()
             .relative()
@@ -12831,7 +13008,19 @@ impl Render for PictureBrowser {
                 .track_scroll(self.scroll.clone())
                 .with_sizing_behavior(ListSizingBehavior::Auto),
             )
-            .child(tree_scrollbar);
+            .on_drag_move(cx.listener(
+                |this, event: &gpui::DragMoveEvent<album_move_view::AlbumDrag>, _, cx| {
+                    this.album_drag_over_tree(event, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.album_drag_ended(None, cx)),
+            )
+            .child(tree_scrollbar)
+            .when(self.album_move.tree_drag.is_some(), |tree| {
+                tree.child(self.render_tree_drag_overlay())
+            });
 
         let has_active_recipe = self.developed
             && match &self.main_view {
@@ -13757,7 +13946,22 @@ impl Render for PictureBrowser {
                     .debug_selector(|| "#header-developed".to_owned())
                     .flex_none()
                     .ml_2(),
-                );
+                )
+                // A move an earlier run left unfinished pauses face analysis
+                // until it is repaired; the pause is on screen for as long
+                // as it lasts, not only in the startup card.
+                .when(self.album_move_unfinished(), |header| {
+                    header.child(
+                        ui::chip(
+                            "Folder move unfinished — face analysis paused",
+                            ui::ChipVariant::Info,
+                        )
+                        .id("header-album-move-unresolved")
+                        .debug_selector(|| "#header-album-move-unresolved".to_owned())
+                        .flex_none()
+                        .ml_2(),
+                    )
+                });
             header
         };
         let main_view =
@@ -13963,15 +14167,25 @@ impl Render for PictureBrowser {
             let viewport = window.viewport_size();
             let can_export = menu.exportable;
             let can_hide = menu.directory.is_some_and(|node| node != self.model.root());
+            // A folder listed under "Hidden" is shown, not navigated to:
+            // it is not part of the structure a move rearranges.
+            let can_move = can_hide
+                && !self
+                    .hidden_subtrees
+                    .iter()
+                    .any(|hidden| menu.path.starts_with(hidden));
             let left = menu
                 .position
                 .0
                 .min((f32::from(viewport.width) - 228.0).max(0.0));
             let top = menu.position.1.min(
+                // Copy Absolute Path + (Rename… and Move to… when the
+                // folder is movable) + Hide + Export, plus padding.
                 (f32::from(viewport.height)
                     - (38.0
-                        + if can_export { 28.0 } else { 0.0 }
-                        + if can_hide { 28.0 } else { 0.0 }))
+                        + if can_move { 56.0 } else { 0.0 }
+                        + if can_hide { 28.0 } else { 0.0 }
+                        + if can_export { 28.0 } else { 0.0 }))
                 .max(0.0),
             );
             let is_hidden_root = self.hidden_subtrees.contains(&menu.path);
@@ -13980,10 +14194,12 @@ impl Render for PictureBrowser {
                 left,
                 top,
                 can_export,
+                can_move,
                 can_hide,
                 is_hidden_root,
             )
         });
+        let album_move_dialog = self.render_album_move_dialog(cx);
         let settings_dialog = self
             .settings_draft
             .clone()
@@ -14444,9 +14660,11 @@ impl Render for PictureBrowser {
             })
             .when_some(
                 path_context_menu,
-                |this, (path, left, top, can_export, is_directory, is_hidden_root)| {
+                |this, (path, left, top, can_export, can_move, is_directory, is_hidden_root)| {
                     let export_path = path.clone();
                     let hidden_path = path.clone();
+                    let moving_path = path.clone();
+                    let renaming_path = path.clone();
                     this.child(
                         div()
                             .absolute()
@@ -14487,6 +14705,56 @@ impl Render for PictureBrowser {
                                         }),
                                     ),
                             )
+                            .when(can_move, |this| {
+                                this.child(
+                                    div()
+                                        .id("rename-album-menu-item")
+                                        .debug_selector(|| "#rename-album-menu-item".to_owned())
+                                        .h(px(28.0))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .text_sm()
+                                        .hover(|this| this.bg(rgb(0x3b4658)))
+                                        .child("Rename…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.request_album_rename(
+                                                    renaming_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("move-album-menu-item")
+                                        .debug_selector(|| "#move-album-menu-item".to_owned())
+                                        .h(px(28.0))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .text_sm()
+                                        .hover(|this| this.bg(rgb(0x3b4658)))
+                                        .child("Move to…")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_album_folder_picker(
+                                                    moving_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                )
+                            })
                             .when(is_directory, |this| {
                                 this.child(
                                     div()
@@ -14548,6 +14816,7 @@ impl Render for PictureBrowser {
             .when_some(cache_statistics_dialog, |this, dialog| this.child(dialog))
             .when_some(lightroom_import_dialog, |this, dialog| this.child(dialog))
             .when_some(selection_dialog, |this, dialog| this.child(dialog))
+            .children(album_move_dialog)
             .children(selection_context_menu)
             .when_some(selections_overflow_menu, |this, menu| this.child(menu))
     }
@@ -15847,6 +16116,7 @@ fn bind_picture_browser_keys(cx: &mut App) {
         KeyBinding::new("left", TreeLeft, Some("DirectoryTree")),
         KeyBinding::new("right", TreeRight, Some("DirectoryTree")),
         KeyBinding::new("enter", TreeConfirm, Some("DirectoryTree")),
+        KeyBinding::new("f2", TreeRename, Some("DirectoryTree")),
         KeyBinding::new("enter", OpenImage, Some("MainView")),
         KeyBinding::new("escape", CloseImage, Some("MainView")),
         KeyBinding::new("left", GridLeft, Some("MainView")),

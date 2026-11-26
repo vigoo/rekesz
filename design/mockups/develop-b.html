@@ -1,0 +1,101 @@
+<!doctype html><html><head><meta charset="utf-8"><title>develop-b</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:1440px; height:900px; overflow:hidden; }
+body {
+  font-family: -apple-system, 'Segoe UI', 'Inter', Ubuntu, sans-serif;
+  background:#101318; color:#cdd3dc; font-size:13px;
+  display:flex; flex-direction:column;
+}
+.dim { color:#8b93a0; }
+.faint { color:#5c6470; }
+.accent { color:#7aa2e3; }
+.mono { font-family: 'SF Mono', 'JetBrains Mono', Consolas, monospace; }
+.menubar {
+  height:28px; flex:none; display:flex; align-items:center; gap:18px;
+  padding:0 14px; background:#14171d; border-bottom:1px solid #23262e;
+  font-size:12.5px; color:#aeb6c2;
+}
+.header {
+  height:46px; flex:none; display:flex; align-items:center; gap:10px;
+  padding:0 14px; background:#171b22; border-bottom:1px solid #23262e;
+}
+.crumbs { display:flex; align-items:center; gap:6px; font-size:14px; }
+.crumbs .sep { color:#4a5160; }
+.crumbs .here { color:#e8ecf2; font-weight:600; }
+.chip {
+  padding:3px 9px; border-radius:6px; font-size:12px;
+  background:#1d222b; border:1px solid #2c3340; color:#aeb6c2;
+}
+.chip.info { border-color:#31456b; color:#8fb0e8; background:#1a2130; }
+.seg { display:flex; border:1px solid #2c3340; border-radius:7px; overflow:hidden; }
+.seg > div { padding:5px 14px; font-size:12.5px; color:#8b93a0; }
+.seg > div.on { background:#243045; color:#cfe0f8; }
+.btn {
+  padding:5px 12px; border-radius:7px; font-size:12.5px;
+  background:#1d222b; border:1px solid #2c3340; color:#cdd3dc;
+}
+.btn.primary { background:#2c4a7c; border-color:#3c5f9e; color:#eaf1fb; }
+.btn.danger { background:#5a2d28; border-color:#7c3f36; color:#f2d7d3; }
+.btn.subtle { border-color:transparent; background:transparent; color:#8b93a0; }
+.sidebar {
+  width:256px; flex:none; background:#14171d; border-right:1px solid #23262e;
+  padding:8px 0; overflow:hidden;
+}
+.trow { display:flex; align-items:center; gap:7px; padding:5px 12px; border-radius:6px; margin:0 6px; }
+.trow.sel { background:#243045; }
+.trow .gl { color:#565e6c; width:10px; text-align:center; }
+.spacer { flex:1; }
+.photo {
+  background:linear-gradient(160deg,#31527c 0%,#7ba3cf 45%,#d9c9a3 78%,#4c6b52 100%);
+  border-radius:6px; position:relative; overflow:hidden;
+}
+.photo.v { background:linear-gradient(200deg,#42354f 0%,#8f6d8a 50%,#2c3e55 100%); }
+.photo.w { background:linear-gradient(180deg,#26303e 0%,#a8b8c8 60%,#39516b 100%); }
+.badge {
+  position:absolute; top:6px; left:6px; width:20px; height:20px; border-radius:5px;
+  background:rgba(16,22,32,.78); border:1px solid #3c4456;
+}
+.tilecap { display:flex; align-items:baseline; gap:8px; padding:6px 2px 0; }
+.tilecap .nm { font-size:12.5px; color:#c6cdd8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tilecap .tm { font-size:11px; color:#78818f; margin-left:auto; white-space:nowrap; }
+.tag {
+  font-size:10.5px; padding:1px 6px; border-radius:4px;
+  background:#20293a; color:#8fb0e8; border:1px solid #31456b;
+}
+.sectionlbl { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#6c7684; padding:10px 14px 4px; }
+.row { display:flex; align-items:center; gap:10px; padding:7px 14px; }
+.hint { font-size:11px; color:#5c6470; }
+.face { border-radius:8px; position:relative; overflow:hidden;
+  background:radial-gradient(circle at 50% 38%, #d9a689 0 34%, transparent 35%),
+             linear-gradient(180deg,#5a4638 0 30%, #465a48 30% 100%); }
+
+.nrow { display:flex; padding:6px 16px; font-size:12.5px; border-bottom:1px solid #171b22; }
+.nrow b { color:#8fb0e8; font-weight:500; }
+</style></head><body>
+<div class="menubar"><span>File</span><span>View</span></div>
+<div class="header" style="height:42px">
+  <button class="btn subtle">←</button>
+  <div class="crumbs"><span class="here">DSC_0107.NEF</span></div>
+  <span class="spacer"></span>
+  <div class="seg"><div class="on">Split</div><div>Baseline</div><div>Developed</div></div>
+</div>
+<div style="flex:1;display:flex;min-height:0;background:#0b0d10;padding:18px;gap:18px">
+  <div style="flex:1;display:flex;flex-direction:column;gap:8px">
+    <div class="hint">BASELINE — camera original</div>
+    <div class="photo w" style="flex:1;filter:saturate(.7) brightness(.82)"></div>
+  </div>
+  <div style="width:300px;flex:none;display:flex;flex-direction:column;background:#14171d;border:1px solid #23262e;border-radius:12px;overflow:hidden">
+    <div style="padding:12px 16px;border-bottom:1px solid #23262e">
+      <b>14 edits between</b><div class="hint">developed render vs baseline</div>
+    </div>
+    <div style="overflow:hidden"><div class="nrow"><span>Exposure</span><span class="spacer"></span><b class="mono">+0.39</b></div><div class="nrow"><span>Contrast</span><span class="spacer"></span><b class="mono">+7</b></div><div class="nrow"><span>Highlights</span><span class="spacer"></span><b class="mono">−62</b></div><div class="nrow"><span>Shadows</span><span class="spacer"></span><b class="mono">+47</b></div><div class="nrow"><span>Whites</span><span class="spacer"></span><b class="mono">+45</b></div><div class="nrow"><span>Blacks</span><span class="spacer"></span><b class="mono">−13</b></div><div class="nrow"><span>Saturation</span><span class="spacer"></span><b class="mono">+2</b></div><div class="nrow"><span>Vibrance</span><span class="spacer"></span><b class="mono">+15</b></div><div class="nrow"><span>Clarity</span><span class="spacer"></span><b class="mono">+43</b></div></div>
+    <div style="margin-top:auto;padding:12px 16px;border-top:1px solid #23262e" class="hint">
+      imported from Lightroom · drag the split line
+    </div>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;gap:8px">
+    <div class="hint">DEVELOPED — recipe applied</div>
+    <div class="photo" style="flex:1;filter:saturate(1.1) brightness(1.05)"></div>
+  </div>
+</div></body></html>

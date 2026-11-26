@@ -1,0 +1,110 @@
+<!doctype html><html><head><meta charset="utf-8"><title>queue-a</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:1440px; height:900px; overflow:hidden; }
+body {
+  font-family: -apple-system, 'Segoe UI', 'Inter', Ubuntu, sans-serif;
+  background:#101318; color:#cdd3dc; font-size:13px;
+  display:flex; flex-direction:column;
+}
+.dim { color:#8b93a0; }
+.faint { color:#5c6470; }
+.accent { color:#7aa2e3; }
+.mono { font-family: 'SF Mono', 'JetBrains Mono', Consolas, monospace; }
+.menubar {
+  height:28px; flex:none; display:flex; align-items:center; gap:18px;
+  padding:0 14px; background:#14171d; border-bottom:1px solid #23262e;
+  font-size:12.5px; color:#aeb6c2;
+}
+.header {
+  height:46px; flex:none; display:flex; align-items:center; gap:10px;
+  padding:0 14px; background:#171b22; border-bottom:1px solid #23262e;
+}
+.crumbs { display:flex; align-items:center; gap:6px; font-size:14px; }
+.crumbs .sep { color:#4a5160; }
+.crumbs .here { color:#e8ecf2; font-weight:600; }
+.chip {
+  padding:3px 9px; border-radius:6px; font-size:12px;
+  background:#1d222b; border:1px solid #2c3340; color:#aeb6c2;
+}
+.chip.info { border-color:#31456b; color:#8fb0e8; background:#1a2130; }
+.seg { display:flex; border:1px solid #2c3340; border-radius:7px; overflow:hidden; }
+.seg > div { padding:5px 14px; font-size:12.5px; color:#8b93a0; }
+.seg > div.on { background:#243045; color:#cfe0f8; }
+.btn {
+  padding:5px 12px; border-radius:7px; font-size:12.5px;
+  background:#1d222b; border:1px solid #2c3340; color:#cdd3dc;
+}
+.btn.primary { background:#2c4a7c; border-color:#3c5f9e; color:#eaf1fb; }
+.btn.danger { background:#5a2d28; border-color:#7c3f36; color:#f2d7d3; }
+.btn.subtle { border-color:transparent; background:transparent; color:#8b93a0; }
+.sidebar {
+  width:256px; flex:none; background:#14171d; border-right:1px solid #23262e;
+  padding:8px 0; overflow:hidden;
+}
+.trow { display:flex; align-items:center; gap:7px; padding:5px 12px; border-radius:6px; margin:0 6px; }
+.trow.sel { background:#243045; }
+.trow .gl { color:#565e6c; width:10px; text-align:center; }
+.spacer { flex:1; }
+.photo {
+  background:linear-gradient(160deg,#31527c 0%,#7ba3cf 45%,#d9c9a3 78%,#4c6b52 100%);
+  border-radius:6px; position:relative; overflow:hidden;
+}
+.photo.v { background:linear-gradient(200deg,#42354f 0%,#8f6d8a 50%,#2c3e55 100%); }
+.photo.w { background:linear-gradient(180deg,#26303e 0%,#a8b8c8 60%,#39516b 100%); }
+.badge {
+  position:absolute; top:6px; left:6px; width:20px; height:20px; border-radius:5px;
+  background:rgba(16,22,32,.78); border:1px solid #3c4456;
+}
+.tilecap { display:flex; align-items:baseline; gap:8px; padding:6px 2px 0; }
+.tilecap .nm { font-size:12.5px; color:#c6cdd8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tilecap .tm { font-size:11px; color:#78818f; margin-left:auto; white-space:nowrap; }
+.tag {
+  font-size:10.5px; padding:1px 6px; border-radius:4px;
+  background:#20293a; color:#8fb0e8; border:1px solid #31456b;
+}
+.sectionlbl { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#6c7684; padding:10px 14px 4px; }
+.row { display:flex; align-items:center; gap:10px; padding:7px 14px; }
+.hint { font-size:11px; color:#5c6470; }
+.face { border-radius:8px; position:relative; overflow:hidden;
+  background:radial-gradient(circle at 50% 38%, #d9a689 0 34%, transparent 35%),
+             linear-gradient(180deg,#5a4638 0 30%, #465a48 30% 100%); }
+
+.drawer { position:absolute; right:14px; bottom:56px; width:460px; max-height:420px; overflow:hidden;
+  background:rgba(20,24,31,.97); border:1px solid #2c3340; border-radius:12px; box-shadow:0 12px 36px rgba(0,0,0,.55); }
+.qsec { padding:10px 14px 4px; font-size:12px; color:#8fb0e8; font-weight:600; }
+.qrow { display:flex; align-items:center; gap:9px; padding:6px 14px; font-size:12.5px; }
+.dotg { width:8px; height:8px; border-radius:4px; background:#3e7d4f; flex:none; }
+.dotb { width:8px; height:8px; border-radius:4px; background:#4f7cd9; flex:none; }
+.dimo { width:8px; height:8px; border-radius:4px; background:#4a5160; flex:none; }
+.x { color:#5c6470; padding:0 4px; }
+.dockbar { position:absolute; left:14px; right:14px; bottom:12px; display:flex; align-items:center; gap:10px;
+  padding:8px 14px; border-radius:9px; background:rgba(20,24,31,.96); border:1px solid #2c3340; font-size:12.5px; }
+</style></head><body>
+<div class="menubar"><span>File</span><span>View</span></div>
+<div class="header">
+  <div class="crumbs"><span class="here">2026-02-01</span></div><span class="chip">517 photos</span>
+  <span class="spacer"></span>
+  <div class="seg"><div class="on">Grid</div><div>Map</div><div>People</div></div>
+  <span class="chip">Developed</span>
+</div>
+<div style="flex:1;position:relative;background:#0e1116">
+  <div style="display:flex;flex-wrap:wrap;gap:10px;padding:14px"><div style="width:216px;flex:none;position:relative"><div class="photo" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">DSC_0107.NEF</span><span class="tm">10:19</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo v" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">IMG_3226.JPG</span><span class="tm">10:58</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo w" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">DSC_0285.JPG</span><span class="tm">11:12</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">IMG_20180331_134600_1.jpg</span><span class="tm">13:12</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo v" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">DSC_0109.NEF</span><span class="tm">13:45</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo w" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">IMG_20180331_134604.jpg</span><span class="tm">13:46</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">DSC_0290.NEF</span><span class="tm">14:02</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo v" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">IMG_20180331_131225.jpg</span><span class="tm">14:31</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo w" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">DSC_0292.NEF</span><span class="tm">15:05</span></div></div><div style="width:216px;flex:none;position:relative"><div class="photo" style="width:216px;height:144px"></div><div class="tilecap"><span class="nm">IMG_20180331_131212.jpg</span><span class="tm">15:21</span></div></div></div>
+  <div class="drawer">
+    <div style="display:flex;align-items:center;padding:10px 14px;border-bottom:1px solid #23262e">
+      <b>Activity</b><span class="spacer"></span><span class="hint">paused until 4 active</span><span class="x" style="margin-left:12px">✕</span>
+    </div>
+    
+<div class="qsec">Rendering <span class="dim">· 3 running · 14 queued</span></div>
+<div class="qrow"><span class="dotg"></span><span class="mono">DSC_0292.NEF</span><span class="spacer"></span><span class="hint">decoding</span><span class="x">✕</span></div>
+<div class="qrow"><span class="dotg"></span><span class="mono">IMG_3226.JPG</span><span class="spacer"></span><span class="hint">decoding</span><span class="x">✕</span></div>
+<div class="qsec">Face analysis <span class="dim">· 1 running · 24 queued</span></div>
+<div class="qrow"><span class="dotb"></span><span class="mono">Imported/2026/2026-11-15/Scan-001.jpg</span><span class="spacer"></span><span class="hint">initializing · rank 0</span><span class="x">✕</span></div>
+<div class="qrow"><span class="dimo"></span><span class="mono">Scan-002.jpg … Scan-024.jpg</span><span class="spacer"></span><span class="hint">queued · click to cancel</span></div>
+
+  </div>
+  <div class="dockbar">
+    <span class="dotg"></span><span>3 rendering · 25 face-analysis jobs · 0 errors</span>
+    <span class="spacer"></span><span class="hint">details ▴</span>
+  </div>
+</div></body></html>

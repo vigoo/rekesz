@@ -495,6 +495,10 @@ impl PictureBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A move card is modal: an accelerator behind it does nothing.
+        if self.album_move.dialog.is_some() {
+            return;
+        }
         self.show_file_menu = false;
         self.open_import_view(window, cx);
     }

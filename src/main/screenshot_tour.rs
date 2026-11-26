@@ -326,6 +326,22 @@ fn real_steps() -> Vec<TourStep> {
         ),
         TourStep::settle("selections-overflow-menu", apply_selections_overflow, 500),
         TourStep::settle("selection-context-menu", apply_selection_context_menu, 500),
+        TourStep::settle("context-menu-folder", apply_folder_context_menu, 500),
+        TourStep::settle("dialog-album-move-confirm", apply_album_move_confirm, 500),
+        TourStep::settle("dialog-album-move-refused", apply_album_move_refused, 500),
+        TourStep::waiting(
+            "dialog-album-move-picker",
+            apply_album_move_picker,
+            ready_album_move_picker,
+            800,
+            Duration::from_secs(15),
+        ),
+        TourStep::settle(
+            "dialog-album-move-picker-new-folder",
+            apply_album_move_picker_new_folder,
+            500,
+        ),
+        TourStep::settle("dialog-album-rename", apply_album_rename, 500),
         TourStep::settle("job-queue-panel", apply_job_queue, 800),
         TourStep::settle("grid-final", apply_final_cleanup, 800),
     ]
@@ -960,7 +976,7 @@ fn apply_job_queue(
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
-    this.selection_context_menu = None;
+    dismiss_overlays(this);
     this.show_job_queue = true;
     cx.notify();
     true
@@ -979,7 +995,115 @@ fn apply_final_cleanup(
     true
 }
 
+// Album move (album-move-plan.md): the folder's context menu and the cards
+// a drag or a "Move to…" leaves on screen. The states are set directly;
+// nothing is moved, made or written.
+
+/// The first regular folder listed in the tree, as the album being moved.
+fn movable_album(this: &PictureBrowser) -> Option<(NodeId, PathBuf)> {
+    let root = this.model.root();
+    this.visible
+        .iter()
+        .find(|row| row.node != HIDDEN_NODE && row.node != root)
+        .map(|row| (row.node, this.model.node(row.node).path.to_path_buf()))
+}
+
+fn show_album_move_card(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    card: album_move_view::TourMoveCard,
+) -> bool {
+    dismiss_overlays(this);
+    if this.directory_view_mode != DirectoryViewMode::Grid {
+        this.set_directory_view_mode(DirectoryViewMode::Grid, cx);
+    }
+    let Some((_, album)) = movable_album(this) else {
+        return false;
+    };
+    this.tour_show_album_move_card(card, album, window, cx);
+    true
+}
+
+fn apply_folder_context_menu(
+    this: &mut PictureBrowser,
+    _: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    dismiss_overlays(this);
+    if this.directory_view_mode != DirectoryViewMode::Grid {
+        this.set_directory_view_mode(DirectoryViewMode::Grid, cx);
+    }
+    let Some((node, album)) = movable_album(this) else {
+        return false;
+    };
+    this.path_context_menu = Some(PathContextMenu {
+        path: album,
+        position: (44.0, 150.0),
+        exportable: false,
+        directory: Some(node),
+    });
+    cx.notify();
+    true
+}
+
+fn apply_album_move_confirm(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    show_album_move_card(this, window, cx, album_move_view::TourMoveCard::Confirm)
+}
+
+fn apply_album_move_refused(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    show_album_move_card(this, window, cx, album_move_view::TourMoveCard::Refused)
+}
+
+fn apply_album_move_picker(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    show_album_move_card(this, window, cx, album_move_view::TourMoveCard::Picker)
+}
+
+fn ready_album_move_picker(this: &PictureBrowser, _: &TourContext) -> bool {
+    this.tour_album_move_card_ready()
+}
+
+fn apply_album_move_picker_new_folder(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    show_album_move_card(
+        this,
+        window,
+        cx,
+        album_move_view::TourMoveCard::PickerNewFolder,
+    )
+}
+
+fn apply_album_rename(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    show_album_move_card(this, window, cx, album_move_view::TourMoveCard::Rename)
+}
+
 fn dismiss_overlays(this: &mut PictureBrowser) {
+    this.album_move.dialog = None;
     this.show_file_menu = false;
     this.show_view_menu = false;
     this.path_context_menu = None;
@@ -1040,6 +1164,34 @@ fn scratch_steps() -> Vec<TourStep> {
         TourStep::settle("thumbnail-progress-footer", apply_close_import_report, 400),
         TourStep::settle("switcher-floating", apply_switcher_floating, 800),
         TourStep::settle("map-permission-empty", apply_map_permission_empty, 1800),
+        TourStep::settle(
+            "context-menu-folder-scratch",
+            apply_folder_context_menu,
+            500,
+        ),
+        TourStep::settle(
+            "dialog-album-move-confirm-scratch",
+            apply_album_move_confirm,
+            500,
+        ),
+        TourStep::settle(
+            "dialog-album-move-refused-scratch",
+            apply_album_move_refused,
+            500,
+        ),
+        TourStep::waiting(
+            "dialog-album-move-picker-scratch",
+            apply_album_move_picker,
+            ready_album_move_picker,
+            800,
+            Duration::from_secs(15),
+        ),
+        TourStep::settle(
+            "dialog-album-move-picker-new-folder-scratch",
+            apply_album_move_picker_new_folder,
+            500,
+        ),
+        TourStep::settle("dialog-album-rename-scratch", apply_album_rename, 500),
         TourStep::waiting(
             "job-queue-active",
             apply_enable_face_analysis,

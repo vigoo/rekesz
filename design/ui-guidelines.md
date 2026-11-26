@@ -134,8 +134,11 @@ none fits.
 - Menus: macOS gets the real menu bar (the `set_menus` data), Linux keeps
   the in-window bar, Windows uses native menus; accelerators use Cmd/Ctrl
   per platform.
-- Native file pickers everywhere; dialogs stay centered cards on
-  Windows/Linux, sheet-style is optional on macOS.
+- Native file pickers everywhere, with one exception: pickers that must
+  stay inside the catalog (the "Move to…" album destination) are in-app
+  cards, so they cannot reach outside the library and are fully testable;
+  dialogs stay centered cards on Windows/Linux, sheet-style is optional on
+  macOS.
 - Fonts resolve per platform (SF Pro / Segoe UI / system sans on Linux);
   never ship a bundled font as the default.
 

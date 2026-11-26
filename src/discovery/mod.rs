@@ -264,6 +264,64 @@ impl DirectoryModel {
         self.nodes[id.0].contents = DirectoryContents::Unloaded;
     }
 
+    /// Move a folder and everything the model knows below it to a new path,
+    /// keeping node ids: the selection, the expanded set and every other
+    /// holder of a node goes on referring to the same folders. Listings
+    /// below the folder have their paths rewritten rather than rescanned,
+    /// so an open album keeps its place, and the render metadata kept by
+    /// path moves with it. Returns the nodes that moved, so the caller can
+    /// restart any whose listing was still being read from the old path.
+    pub fn relocate_subtree(&mut self, from: &Path, to: &Path) -> Vec<NodeId> {
+        let mut moved: Vec<(NodeId, PathBuf)> = self
+            .by_path
+            .iter()
+            .filter_map(|(path, id)| relocated_path(path, from, to).map(|path| (*id, path)))
+            .collect();
+        // In node order, the album before what lies below it, whatever
+        // order the map yields.
+        moved.sort_by_key(|(id, _)| id.0);
+        for (id, path) in &moved {
+            let name: Arc<str> = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+                .into();
+            let node = &mut self.nodes[id.0];
+            let previous = std::mem::replace(&mut node.path, Arc::from(path.as_path()));
+            node.name = name;
+            if let DirectoryContents::Loaded(contents) = &mut node.contents {
+                contents
+                    .images
+                    .iter_mut()
+                    .for_each(|image| relocate_in_place(image, from, to));
+                contents
+                    .metadata_pending
+                    .iter_mut()
+                    .for_each(|image| relocate_in_place(image, from, to));
+                contents
+                    .pending_capture_order
+                    .iter_mut()
+                    .flatten()
+                    .for_each(|image| relocate_in_place(image, from, to));
+                contents.ordering_metadata = std::mem::take(&mut contents.ordering_metadata)
+                    .into_iter()
+                    .map(|(image, metadata)| {
+                        (relocated_path(&image, from, to).unwrap_or(image), metadata)
+                    })
+                    .collect();
+            }
+            self.by_path.remove(previous.as_ref());
+            self.by_path.insert(node.path.clone(), *id);
+        }
+        // Render metadata is kept by path: it moves with the album too.
+        self.image_metadata = std::mem::take(&mut self.image_metadata)
+            .into_iter()
+            .map(|(image, metadata)| (relocated_path(&image, from, to).unwrap_or(image), metadata))
+            .collect();
+        moved.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub fn begin_load(&mut self, id: NodeId) -> Option<(RequestId, Arc<Path>)> {
         if !matches!(self.node(id).contents, DirectoryContents::Unloaded) {
             return None;
@@ -634,6 +692,25 @@ fn deduplicate_cr3_jpeg_pairs(
         })
         .collect::<Vec<_>>();
     (retained, companions)
+}
+
+/// `path` with everything below `from` moved below `to`; `None` when the
+/// path is not inside `from`. `from` itself maps onto `to` exactly — a
+/// join with an empty rest would append a separator and split the folder
+/// into two nodes.
+fn relocated_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+fn relocate_in_place(path: &mut PathBuf, from: &Path, to: &Path) {
+    if let Some(next) = relocated_path(path, from, to) {
+        *path = next;
+    }
 }
 
 fn has_extension(path: &Path, expected: &[&str]) -> bool {

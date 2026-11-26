@@ -705,7 +705,7 @@ use test_r::test;
 // CI runners are slower and more contended than dev machines;
 // REKESZ_TEST_TIMING_SCALE stretches the timing guards without weakening
 // them locally.
-fn scaled_budget(budget: Duration) -> Duration {
+pub(super) fn scaled_budget(budget: Duration) -> Duration {
     let scale = std::env::var("REKESZ_TEST_TIMING_SCALE")
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
@@ -714,7 +714,7 @@ fn scaled_budget(budget: Duration) -> Duration {
     budget.mul_f64(scale)
 }
 
-fn gpui_test_config(root: &Path, cache: &Path) -> Config {
+pub(super) fn gpui_test_config(root: &Path, cache: &Path) -> Config {
     Config {
         settings: AppSettings {
             root: root.to_path_buf(),
@@ -1121,7 +1121,7 @@ fn context_overlay_uses_clean_aperture_and_orientation_transform() {
     }
 }
 
-fn write_photo_stub(root: &Path, name: &str, latitude: f64, longitude: f64) -> PathBuf {
+pub(super) fn write_photo_stub(root: &Path, name: &str, latitude: f64, longitude: f64) -> PathBuf {
     let path = root.join(format!("{name}.jpg"));
     image::RgbImage::from_pixel(8, 8, image::Rgb([32, 96, 160]))
         .save(&path)
@@ -1192,7 +1192,7 @@ fn insert_exif_orientation(jpeg: &mut Vec<u8>, orientation: u16) {
     jpeg.splice(2..2, segment);
 }
 
-fn double_click(cx: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+pub(super) fn double_click(cx: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
     let modifiers = gpui::Modifiers::none();
     cx.simulate_event(MouseDownEvent {
         position,

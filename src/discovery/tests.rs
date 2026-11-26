@@ -485,3 +485,217 @@ fn capture_time_prefers_exif_time_and_falls_back_to_file_time() {
         None
     );
 }
+
+/// Load `node` from a canned listing, the way a finished scan would.
+fn load(model: &mut DirectoryModel, node: NodeId, directories: Vec<PathBuf>, images: Vec<PathBuf>) {
+    let (request, _) = model.begin_load(node).unwrap();
+    assert!(model.finish_load(
+        node,
+        request,
+        Ok(DirectoryScan {
+            directories,
+            images,
+            companions: HashMap::new(),
+        })
+    ));
+}
+
+/// `/pictures` holds `trips` (photo `a.jpg`, subfolder `italy` with
+/// `c.jpg`), `archive` (empty) and `trips-2024` (photo `d.jpg`), all loaded.
+fn loaded_library() -> (DirectoryModel, NodeId, NodeId, NodeId) {
+    let pictures = PathBuf::from("/pictures");
+    let mut model = DirectoryModel::new(pictures.clone());
+    let root = model.root();
+    load(
+        &mut model,
+        root,
+        vec![
+            pictures.join("archive"),
+            pictures.join("trips"),
+            pictures.join("trips-2024"),
+        ],
+        Vec::new(),
+    );
+    let trips = model.node_id(&pictures.join("trips")).unwrap();
+    load(
+        &mut model,
+        trips,
+        vec![pictures.join("trips/italy")],
+        vec![pictures.join("trips/a.jpg")],
+    );
+    let italy = model.node_id(&pictures.join("trips/italy")).unwrap();
+    load(
+        &mut model,
+        italy,
+        Vec::new(),
+        vec![pictures.join("trips/italy/c.jpg")],
+    );
+    let prefix_sibling = model.node_id(&pictures.join("trips-2024")).unwrap();
+    load(
+        &mut model,
+        prefix_sibling,
+        Vec::new(),
+        vec![pictures.join("trips-2024/d.jpg")],
+    );
+    let capture = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert!(model.apply_cached_metadata(
+        trips,
+        vec![crate::metadata::ImageOrderingMetadata {
+            path: pictures.join("trips/a.jpg"),
+            capture_time: Some(capture),
+            fallback_time: None,
+            coordinate: None,
+        }],
+        Vec::new()
+    ));
+    // Metadata kept per path: one entry inside the album, one beside it.
+    let per_path = [
+        pictures.join("trips/a.jpg"),
+        pictures.join("trips-2024/d.jpg"),
+    ];
+    for path in per_path {
+        model.record_render_metadata(
+            path,
+            crate::rendering::RenderMetadata {
+                source_pipeline: crate::rendering::SourcePipeline::Standard,
+                photographic: None,
+                source_dimensions: (4, 8),
+                output_dimensions: (4, 8),
+                variant: crate::rendering::RenderVariant::Preview {
+                    max_width: 1920,
+                    max_height: 1080,
+                },
+                orientation_applied: None,
+                face_transform: None,
+                develop: None,
+            },
+        );
+    }
+    (model, trips, italy, prefix_sibling)
+}
+
+#[test]
+fn relocating_a_subtree_keeps_node_ids_and_rewrites_listings() {
+    let (mut model, trips, italy, prefix_sibling) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+    let root = model.root();
+    let archive = model.node_id(&pictures.join("archive")).unwrap();
+
+    // The nodes that moved come back, the album before what lies below it.
+    assert_eq!(
+        model.relocate_subtree(&pictures.join("trips"), &pictures.join("archive/trips")),
+        vec![trips, italy]
+    );
+
+    // The same nodes, found under their new paths.
+    assert_eq!(model.node_id(&pictures.join("archive/trips")), Some(trips));
+    assert_eq!(
+        model.node_id(&pictures.join("archive/trips/italy")),
+        Some(italy)
+    );
+    assert_eq!(model.node_id(&pictures.join("trips")), None);
+    assert_eq!(
+        model.node(trips).path.as_ref(),
+        pictures.join("archive/trips").as_path()
+    );
+    assert_eq!(model.node(trips).name.as_ref(), "trips");
+    // Listings moved with their folder, so nothing has to be rescanned.
+    let loaded = model.loaded(trips).unwrap();
+    assert_eq!(loaded.images, vec![pictures.join("archive/trips/a.jpg")]);
+    assert!(loaded.metadata_pending.is_empty());
+    assert_eq!(loaded.children, vec![italy]);
+    let italy = model.loaded(italy).unwrap();
+    assert_eq!(
+        italy.images,
+        vec![pictures.join("archive/trips/italy/c.jpg")]
+    );
+    // What still awaits its metadata is looked up under the new path too.
+    assert_eq!(italy.metadata_pending, italy.images);
+    // Metadata kept per path follows.
+    assert_eq!(
+        model.capture_time(trips, &pictures.join("archive/trips/a.jpg")),
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+    );
+    assert!(
+        model
+            .image_metadata(&pictures.join("archive/trips/a.jpg"))
+            .is_some()
+    );
+    assert!(
+        model
+            .image_metadata(&pictures.join("trips/a.jpg"))
+            .is_none()
+    );
+
+    // The parent's listing still points at the same node ids.
+    let children = model.loaded(root).unwrap().children.clone();
+    assert_eq!(children, vec![archive, trips, prefix_sibling]);
+    // And what was never inside the folder is untouched — including the
+    // folder whose name starts with the same letters.
+    assert_eq!(
+        model.node(prefix_sibling).path.as_ref(),
+        pictures.join("trips-2024").as_path()
+    );
+    assert_eq!(
+        model.loaded(prefix_sibling).unwrap().images,
+        vec![pictures.join("trips-2024/d.jpg")]
+    );
+    assert!(
+        model
+            .image_metadata(&pictures.join("trips-2024/d.jpg"))
+            .is_some()
+    );
+}
+
+#[test]
+fn relocating_a_subtree_inside_a_moved_one_moves_on() {
+    let (mut model, trips, italy, _) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+    model.relocate_subtree(&pictures.join("trips"), &pictures.join("archive/trips"));
+    assert_eq!(model.node_id(&pictures.join("archive/trips")), Some(trips));
+
+    // The album is moved on from where it is now.
+    assert_eq!(
+        model.relocate_subtree(
+            &pictures.join("archive/trips"),
+            &pictures.join("elsewhere/trips")
+        ),
+        vec![trips, italy]
+    );
+
+    assert_eq!(
+        model.node_id(&pictures.join("elsewhere/trips")),
+        Some(trips)
+    );
+    assert_eq!(
+        model.node_id(&pictures.join("elsewhere/trips/italy")),
+        Some(italy)
+    );
+    assert_eq!(model.node_id(&pictures.join("archive/trips")), None);
+    assert_eq!(
+        model.loaded(italy).unwrap().images,
+        vec![pictures.join("elsewhere/trips/italy/c.jpg")]
+    );
+    // Nothing below the old location, at either level, still resolves.
+    assert_eq!(
+        model.relocate_subtree(&pictures.join("archive/trips"), pictures.as_path()),
+        Vec::new()
+    );
+}
+
+#[test]
+fn relocating_what_the_model_does_not_know_is_a_no_op() {
+    let (mut model, trips, italy, prefix_sibling) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+
+    assert_eq!(
+        model.relocate_subtree(&pictures.join("elsewhere"), pictures.as_path()),
+        Vec::new()
+    );
+
+    let _ = (trips, italy, prefix_sibling);
+    assert_eq!(
+        model.node(trips).path.as_ref(),
+        pictures.join("trips").as_path()
+    );
+}
