@@ -77,14 +77,38 @@ pub(crate) type RecordedRequests = Arc<Mutex<Vec<(String, String, String)>>>;
 /// test was denied 80/80 attempts across 20 s while other tests bound fine
 /// in the same seconds), so each retry runs on a freshly spawned thread in
 /// case the state is per-task, with growing pauses in case it is a
-/// time-window. The panic carries process diagnostics for the next hit.
+/// time-window. The budget scales with `REKESZ_TEST_TIMING_SCALE` like
+/// every other CI timing budget: a storm on a loaded runner has been seen
+/// to outlast the unscaled ladder. The panic carries process diagnostics
+/// for the next hit.
 pub(crate) fn bind_listener() -> TcpListener {
-    const PAUSES_MS: [u64; 12] = [
-        0, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000, 16_000, 16_000, 16_000,
-    ];
+    /// Growing pauses, repeating until the budget is spent.
+    const LADDER_MS: [u64; 8] = [0, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
+    /// The unscaled ladder's total (~95 s), the base for the scale factor.
+    const LADDER_TOTAL_MS: u64 = 95_750;
+
+    let scale = std::env::var("REKESZ_TEST_TIMING_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .max(1.0);
+    let budget_ms = (LADDER_TOTAL_MS as f64 * scale).ceil() as u64;
+
     let mut last = None;
-    for pause_ms in PAUSES_MS {
+    let mut waited_ms = 0_u64;
+    let mut attempt = 0_usize;
+    loop {
+        let pause_ms = if attempt < LADDER_MS.len() {
+            LADDER_MS[attempt]
+        } else {
+            16_000
+        };
+        if waited_ms >= budget_ms {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(pause_ms));
+        waited_ms += pause_ms;
+        attempt += 1;
         let outcome = if pause_ms == 0 {
             TcpListener::bind("127.0.0.1:0")
         } else {
@@ -106,8 +130,10 @@ pub(crate) fn bind_listener() -> TcpListener {
         .unwrap_or(0);
     panic!(
         "cannot bind the mock listener to 127.0.0.1:0: {} \
-         (process holds {descriptors} fds and {threads} threads)",
-        last.expect("at least one bind attempt")
+         (process holds {descriptors} fds and {threads} threads; \
+         retried for {} ms)",
+        last.expect("at least one bind attempt"),
+        waited_ms
     );
 }
 
