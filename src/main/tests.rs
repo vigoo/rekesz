@@ -1393,13 +1393,9 @@ fn gpui_header_shows_photo_and_selection_chips(cx: &mut gpui::TestAppContext) {
     let first = cx.debug_bounds("#thumbnail-0").unwrap();
     cx.simulate_click(first.center(), gpui::Modifiers::none());
     let second = cx.debug_bounds("#thumbnail-1").unwrap();
-    cx.simulate_click(
-        second.center(),
-        gpui::Modifiers {
-            control: true,
-            ..Default::default()
-        },
-    );
+    // Toggle selection with the platform's secondary modifier (Cmd on
+    // macOS, Ctrl elsewhere) — matching what `select_thumbnail` reads.
+    cx.simulate_click(second.center(), gpui::Modifiers::secondary_key());
     assert!(cx.debug_bounds("#header-selected-chip").is_some());
     assert_eq!(
         view.read_with(&*cx, |view, _| match &view.main_view {

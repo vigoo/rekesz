@@ -487,7 +487,9 @@ fn path_pair(from: &str, to: &str) -> (PathBuf, PathBuf) {
     (PathBuf::from(from), PathBuf::from(to))
 }
 
-#[cfg(unix)]
+// APFS (macOS) enforces UTF-8 filenames at the syscall level, so a
+// non-UTF-8 album can only exist on Linux filesystems.
+#[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_album_names_are_kept_as_they_are() {
     use std::ffi::OsStr;

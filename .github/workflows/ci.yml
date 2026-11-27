@@ -14,7 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ubuntu-latest rolled to 25.10 ("resolute"), whose libaom-dev
+        # cmake config errors out inside libheif-sys's build (it references
+        # /usr/bin/aomdec from the separate aom-tools package). Pin until
+        # the packaging is fixed or the deps are revisited.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
