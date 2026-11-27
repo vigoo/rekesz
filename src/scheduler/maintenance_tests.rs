@@ -448,7 +448,9 @@ fn multiworker_prefetch_cannot_hide_new_high_rank_job() {
     });
     scheduler.submit(1, 0);
     scheduler.submit(2, 1);
-    assert!(admission.wait_until_waiters(3, scaled_budget(Duration::from_secs(2))));
+    // All three lanes must queue as waiters; a loaded macOS runner has been
+    // seen to take longer than 2 scaled seconds for the pool to settle.
+    assert!(admission.wait_until_waiters(3, scaled_budget(Duration::from_secs(5))));
     scheduler.submit(9, 100);
     admission.set_foreground_blocked(false);
     assert!(scheduler.wait_until_settled(scaled_budget(Duration::from_secs(2))));
