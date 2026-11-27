@@ -448,8 +448,13 @@ fn multiworker_prefetch_cannot_hide_new_high_rank_job() {
     });
     scheduler.submit(1, 0);
     scheduler.submit(2, 1);
-    // All three lanes must queue as waiters; a loaded macOS runner has been
-    // seen to take longer than 2 scaled seconds for the pool to settle.
+    scheduler.submit(3, 2);
+    // All three lanes must queue as waiters. One job per lane, so every
+    // worker is woken by its own submit — a queued entry is only removed
+    // once a permit is granted, so any worker that wakes would find a job,
+    // but with only two submits the third worker is left waiting on the
+    // condvar for a wakeup that never fires (Linux pthreads spuriously
+    // wake often enough to pass; macOS does not).
     assert!(admission.wait_until_waiters(3, scaled_budget(Duration::from_secs(5))));
     scheduler.submit(9, 100);
     admission.set_foreground_blocked(false);

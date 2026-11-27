@@ -1838,20 +1838,33 @@ fn actual_size_pan_reaches_every_image_edge(cx: &mut gpui::TestAppContext) {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    let viewport = cx.debug_bounds("#image-viewport").unwrap();
     // Window 1400x900: tree 300 + splitter 5 on the left; in-window menu
     // (Linux only, ~29px) + header 44 + 1px border stacked on top.
     let menu_height = if USE_IN_WINDOW_MENU { 29.0 } else { 0.0 };
-    assert!(
-        (viewport.size.width - px(1400.0 - 300.0 - 5.0)).abs() < px(2.0),
-        "viewport width {} does not match window minus tree and splitter",
-        viewport.size.width
-    );
-    assert!(
-        (viewport.size.height - px(900.0 - menu_height - 45.0)).abs() < px(2.0),
-        "viewport height {} does not match window minus menu and header",
-        viewport.size.height
-    );
+    // The activity dock (26px strip below the workspace) is open while
+    // renders are in flight — under a loaded runner the grid's thumbnail
+    // burst outlasts the preview wait above, so the bounds are read only
+    // once the layout has settled back to the dock-closed height.
+    let expected = size(px(1400.0 - 300.0 - 5.0), px(900.0 - menu_height - 45.0));
+    let bounds_deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    let viewport = loop {
+        let viewport = cx.debug_bounds("#image-viewport").unwrap();
+        if (viewport.size.width - expected.width).abs() < px(2.0)
+            && (viewport.size.height - expected.height).abs() < px(2.0)
+        {
+            break viewport;
+        }
+        assert!(
+            Instant::now() < bounds_deadline,
+            "image viewport {}x{} did not settle to {}x{} (activity dock still open?)",
+            viewport.size.width,
+            viewport.size.height,
+            expected.width,
+            expected.height
+        );
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    };
 
     double_click(cx, viewport.center());
     assert!(view.read_with(&*cx, |view, _| matches!(
