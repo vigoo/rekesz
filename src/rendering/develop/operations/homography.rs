@@ -46,7 +46,7 @@ impl DevelopAction for Homography {
 fn invert(m: [f32; 9]) -> Option<[f32; 9]> {
     let determinant = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
         + m[2] * (m[3] * m[7] - m[4] * m[6]);
-    if determinant.abs() < 1e-8 {
+    if !determinant.is_finite() || determinant.abs() < 1e-8 {
         return None;
     }
     Some([

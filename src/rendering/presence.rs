@@ -290,7 +290,8 @@ fn remove_haze(
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
-        let mapped = haziness[index] / (haziness[index] + 0.2);
+        let h = haziness[index].max(0.0);
+        let mapped = h / (h + 0.2);
         let transmission = (1.0 - strength * DEHAZE_STRENGTH * mapped).max(DEHAZE_MIN_TRANSMISSION);
         let mut recovered = [0.0_f32; 3];
         for channel in 0..3 {
@@ -311,14 +312,18 @@ fn remove_haze(
         let protect = DEHAZE_SHADOW_PROTECT_FLOOR
             + (1.0 - DEHAZE_SHADOW_PROTECT_FLOOR)
                 * smoothstep(0.0, DEHAZE_SHADOW_PROTECT_HIGH, recovered_luma);
-        let original_luma = luminance(*pixel);
+        let mut blended = [0.0_f32; 3];
         for channel in 0..3 {
             let target = recovered[channel].max(0.0);
-            let blended = pixel[channel] + (target - pixel[channel]) * protect;
-            // A chroma-preserving saturation lift on top of the recovered
-            // color compensates for the desaturating veiling light.
-            let chroma = blended - original_luma;
-            pixel[channel] = original_luma + chroma * (1.0 + strength * DEHAZE_SATURATION_GAIN);
+            blended[channel] = (pixel[channel] + (target - pixel[channel]) * protect).max(0.0);
+        }
+        // Pivot the chroma lift around the recovered pixel's own luminance so
+        // neutral grays stay neutral and never go negative.
+        let blended_luma = luminance(blended).max(0.0);
+        for channel in 0..3 {
+            let chroma = blended[channel] - blended_luma;
+            pixel[channel] =
+                (blended_luma + chroma * (1.0 + strength * DEHAZE_SATURATION_GAIN)).max(0.0);
         }
     }
     Ok(())
@@ -335,7 +340,8 @@ fn add_haze(
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
-        let mapped = haziness[index] / (haziness[index] + 0.2);
+        let h = haziness[index].max(0.0);
+        let mapped = h / (h + 0.2);
         let depth = DEHAZE_ADD_MIN_DEPTH + (1.0 - DEHAZE_ADD_MIN_DEPTH) * mapped;
         let mix = (strength * DEHAZE_ADD_MAX_STRENGTH * depth).min(1.0);
         for channel in 0..3 {

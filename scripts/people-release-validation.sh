@@ -92,9 +92,11 @@ mapped_test_path() {
 }
 
 debug_lightroom="$(mapped_test_path "$debug_mapping" lightroom-inventory)"
+debug_rekesz_lib="$(mapped_test_path "$debug_mapping" rekesz-lib)"
 debug_rekesz="$(mapped_test_path "$debug_mapping" rekesz)"
+release_rekesz_lib="$(mapped_test_path "$release_mapping" rekesz-lib)"
 release_rekesz="$(mapped_test_path "$release_mapping" rekesz)"
-[[ -x "$debug_lightroom" && -x "$debug_rekesz" && -x "$release_rekesz" ]]
+[[ -x "$debug_lightroom" && -x "$debug_rekesz_lib" && -x "$debug_rekesz" && -x "$release_rekesz_lib" && -x "$release_rekesz" ]]
 
 test_artifact_manifest() {
     local output="$1"
@@ -124,23 +126,25 @@ run_exact_gate() {
     local suffix="$2"
     local include_ignored="${3:-false}"
     local profile_stages="${4:-false}"
+    local binary="${5:-$release_rekesz_lib}"
     if [[ "$profile_stages" == true ]]; then
         run_gate "$gate" env REKESZ_PEOPLE_PROFILE_STAGES=1 /bin/bash -c \
             'source "$1"; run_people_exact_test "$2" "$3" "$4"' \
             people-exact-test "$(dirname "$0")/people-resource-limit.sh" \
-            "$release_rekesz" "$suffix" "$include_ignored"
+            "$binary" "$suffix" "$include_ignored"
         return
     fi
     run_gate "$gate" /bin/bash -c \
         'source "$1"; run_people_exact_test "$2" "$3" "$4"' \
         people-exact-test "$(dirname "$0")/people-resource-limit.sh" \
-        "$release_rekesz" "$suffix" "$include_ignored"
+        "$binary" "$suffix" "$include_ignored"
 }
 
 # Direct prebuilt test-r binaries require --nocapture so they do not activate
 # the Cargo-coordinated IPC capture worker. Adversarial helper diagnostics are
 # operand-free, so the complete retained stream remains privacy-auditable.
 run_gate quality-tests-lightroom "$debug_lightroom" --test-threads=1 --nocapture
+run_gate quality-tests-rekesz-lib "$debug_rekesz_lib" --test-threads=1 --nocapture
 run_gate quality-tests-rekesz "$debug_rekesz" --test-threads=1 --nocapture
 run_gate recognition-calibration-report python3 scripts/verify-sface-policy-calibration.py
 run_exact_gate offline-inference real_detect_and_embed_run_with_socket_syscalls_denied
@@ -154,7 +158,7 @@ run_exact_gate recognition-ann-resource ann_resource_512d_cached_generation_over
 run_exact_gate recognition-ann-catalog-ceiling ann_release_100k_512d_cached_overlap_throughput_and_resources true
 run_exact_gate recognition-ann-cancellation index_waiter_cancels_within_one_hundred_ms_and_other_catalog_progresses
 run_exact_gate recognition-ann-contention-cancellation model_build_contention_cancels_within_one_hundred_ms_without_blocking_other_keys
-run_exact_gate gpui-people-performance people_gpui_reference_performance true
+run_exact_gate gpui-people-performance people_gpui_reference_performance true false "$release_rekesz"
 run_exact_gate reference-resource reference_people_resource_profile true
 run_exact_gate catalog-60k generated_people_catalog_profile_60k true true
 run_exact_gate catalog-250k generated_people_catalog_profile_250k true true

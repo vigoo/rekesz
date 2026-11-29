@@ -22,35 +22,54 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render,
     ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful,
     StatefulInteractiveElement, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
-    actions, canvas, div, img, point, prelude::*, px, relative, rgb, size, uniform_list,
+    actions, canvas, div, img, prelude::*, px, relative, rgb, size, uniform_list,
 };
 
 mod accessibility;
-mod album_move;
 #[path = "main/album_move/mod.rs"]
 mod album_move_view;
-mod catalog;
-mod config;
-mod discovery;
-mod face_engine;
-mod formats;
-mod import;
+#[path = "main/dialogs.rs"]
+mod dialogs;
 #[path = "main/import_view.rs"]
 mod import_view;
-mod jobs;
-mod map;
-mod metadata;
-mod preview;
-mod rendering;
-mod scheduler;
+#[path = "main/map_view.rs"]
+mod map_view;
+#[cfg(feature = "screenshot-tour")]
 #[path = "main/screenshot_tour.rs"]
 mod screenshot_tour;
-mod sources;
-mod trace;
-mod ui;
+#[path = "main/scrollbar.rs"]
+mod scrollbar;
+#[path = "main/selections_view.rs"]
+mod selections_view;
+#[path = "main/triage.rs"]
+mod triage;
+#[cfg(not(feature = "screenshot-tour"))]
+mod screenshot_tour {
+    use gpui::{Context, Window};
 
-static MAP_RENDER_BUSY: AtomicBool = AtomicBool::new(false);
-static MAP_CLUSTER_BUSY: AtomicBool = AtomicBool::new(false);
+    pub(crate) fn tour_enabled() -> bool {
+        false
+    }
+
+    pub(crate) fn real_suite_tour_active() -> bool {
+        false
+    }
+
+    pub(crate) fn maybe_start(_window: &mut Window, _cx: &mut Context<crate::PictureBrowser>) {}
+}
+
+use dialogs::render_lightroom_import_dialog;
+#[cfg(test)]
+use dialogs::{cache_capacity_fraction, compute_map_cache_usage};
+#[cfg(test)]
+use gpui::point;
+use map_view::photo_count_label;
+use rekesz::{
+    album_move, catalog, config, discovery, face_engine, formats, import, jobs, map, metadata,
+    preview, rendering, scheduler, sources, trace, ui,
+};
+use scrollbar::{ScrollbarDrag, ScrollbarTarget};
+
 const MAP_RENDER_OVERSCAN: u32 = 128;
 const FACE_OS_MEMORY_RESERVE: u64 = 512 * 1024 * 1024;
 
@@ -62,19 +81,11 @@ fn admitted_face_workers(available: u64, per_worker: u64, requested: usize) -> u
         .min(requested)
 }
 
-struct MapRenderGuard;
+struct AtomicFlagGuard(Arc<AtomicBool>);
 
-impl Drop for MapRenderGuard {
+impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
-        MAP_RENDER_BUSY.store(false, Ordering::Release);
-    }
-}
-
-struct MapClusterGuard;
-
-impl Drop for MapClusterGuard {
-    fn drop(&mut self) {
-        MAP_CLUSTER_BUSY.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -166,7 +177,7 @@ const IMAGE_PREFETCH_COUNT: usize = 4;
 const DEVELOP_PANEL_WIDTH: f32 = 320.0;
 const SCHEDULER_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 const FULL_IDENTITY_VERIFICATION_INTERVAL: u64 = 1_440;
-const USE_IN_WINDOW_MENU: bool = cfg!(target_os = "linux");
+const USE_IN_WINDOW_MENU: bool = cfg!(not(target_os = "macos"));
 /// Admission rank of the face-analysis inventory. It must outrank every
 /// analysis rank — base 0, recent-asset boost 100, preferred-subtree boost
 /// 200 — because admission's `is_best`/`beats_advertised` checks require
@@ -860,7 +871,11 @@ fn people_editor_replace(
     let mut chars = input.chars().collect::<Vec<_>>();
     let range = people_editor_range(*cursor, *anchor);
     let available = 200usize.saturating_sub(chars.len().saturating_sub(range.len()));
-    let replacement = replacement.chars().take(available).collect::<Vec<_>>();
+    let replacement = replacement
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(available)
+        .collect::<Vec<_>>();
     chars.splice(range.clone(), replacement.iter().copied());
     *cursor = range.start + replacement.len();
     *anchor = None;
@@ -1216,6 +1231,9 @@ struct PictureBrowser {
     show_file_menu: bool,
     show_cache_statistics: bool,
     disk_cache_usage: Option<Result<rendering::pipeline::DiskCacheUsage, Arc<str>>>,
+    cached_map_cache_usage: Option<u64>,
+    cache_usage_generation: u64,
+    cache_usage_loading: bool,
     settings: AppSettings,
     settings_path: PathBuf,
     settings_draft: Option<AppSettings>,
@@ -1223,6 +1241,7 @@ struct PictureBrowser {
     settings_search: String,
     settings_search_focus: FocusHandle,
     lightroom_import_dialog: Option<LightroomImportDialog>,
+    lightroom_import_in_flight: bool,
     import_view: import_view::ImportViewState,
     settings_status: Option<String>,
     job_queue_snapshot: SchedulerSnapshot,
@@ -1238,7 +1257,9 @@ struct PictureBrowser {
     metadata_load: Option<(NodeId, discovery::RequestId, Arc<AtomicBool>)>,
     scrollbar_drag: Option<ScrollbarDrag>,
     settings_scroll: ScrollHandle,
+    cache_stats_scroll: ScrollHandle,
     triage_switcher_scroll: ScrollHandle,
+    triage_filmstrip_scroll: ScrollHandle,
     pending_import_demand: Option<Range<usize>>,
     import_demand_scheduled: bool,
     recipes: Option<Arc<HashMap<PathBuf, catalog::RecipeEntry>>>,
@@ -1299,6 +1320,8 @@ struct PictureBrowser {
     map_render: MapRenderState,
     map_render_epoch: u64,
     map_render_generation: Arc<std::sync::atomic::AtomicU64>,
+    map_render_busy: Arc<AtomicBool>,
+    map_cluster_busy: Arc<AtomicBool>,
     map_render_size: (u32, u32),
     map_view_origin: (f32, f32),
     map_drag_last: Option<(f32, f32)>,
@@ -1332,6 +1355,7 @@ struct PictureBrowser {
     tour_start_pending: bool,
     /// Screenshot tour: index of the grid tile whose tooltip is force-rendered
     /// (the tour cannot hover, and real tooltips need a pointer).
+    #[cfg(feature = "screenshot-tour")]
     tour_tooltip_index: Option<usize>,
     /// Person-filtered grid (Stage 4b).
     person_grid: Option<VirtualGrid>,
@@ -1421,15 +1445,6 @@ impl MapCard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScrollbarTarget {
-    Tree,
-    Grid,
-    Settings,
-    SelectionsMenu,
-    ImportRows,
-}
-
 #[derive(Clone, Copy)]
 enum SettingsNumber {
     ImageCacheSize,
@@ -1438,12 +1453,6 @@ enum SettingsNumber {
     MapCacheGiB,
     FaceWorkers,
     FaceMemoryMiB,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ScrollbarDrag {
-    target: ScrollbarTarget,
-    pointer_offset: gpui::Pixels,
 }
 
 #[derive(Clone, Copy)]
@@ -2187,10 +2196,14 @@ impl PictureBrowser {
             show_file_menu: false,
             show_cache_statistics: false,
             disk_cache_usage: None,
+            cached_map_cache_usage: None,
+            cache_usage_generation: 0,
+            cache_usage_loading: false,
             settings: settings.clone(),
             settings_path: config.settings_path.clone(),
             settings_draft: None,
             lightroom_import_dialog: None,
+            lightroom_import_in_flight: false,
             import_view: import_view::ImportViewState::new(settings, cx),
             settings_status: (face_workers == 0).then(||
                 "Automatic face analysis is paused: insufficient memory after OS and foreground reserves."
@@ -2208,7 +2221,9 @@ impl PictureBrowser {
             metadata_load: None,
             scrollbar_drag: None,
             settings_scroll: ScrollHandle::new(),
+            cache_stats_scroll: ScrollHandle::new(),
             triage_switcher_scroll: ScrollHandle::new(),
+            triage_filmstrip_scroll: ScrollHandle::new(),
             pending_import_demand: None,
             import_demand_scheduled: false,
             recipes: None,
@@ -2261,6 +2276,8 @@ impl PictureBrowser {
             map_render: MapRenderState::Empty,
             map_render_epoch: 0,
             map_render_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            map_render_busy: Arc::new(AtomicBool::new(false)),
+            map_cluster_busy: Arc::new(AtomicBool::new(false)),
             map_render_size: (1280, 800),
             map_view_origin: (0.0, 0.0),
             map_drag_last: None,
@@ -2289,6 +2306,7 @@ impl PictureBrowser {
             viewer_paths: None,
             album_move: album_move_view::AlbumMoveState::new(cx.focus_handle()),
             tour_start_pending: screenshot_tour::tour_enabled(),
+            #[cfg(feature = "screenshot-tour")]
             tour_tooltip_index: None,
             person_grid: None,
             person_grid_generation: 0,
@@ -2598,102 +2616,6 @@ impl PictureBrowser {
         self.rebuild_viewer_paths(cx);
         self.reset_grid_prediction();
         cx.notify();
-    }
-
-    fn render_scrollbar(
-        &self,
-        id: &'static str,
-        target: ScrollbarTarget,
-        handle: &UniformListScrollHandle,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        const MIN_THUMB_HEIGHT: f32 = 28.0;
-        let base_handle = handle.0.borrow().base_handle.clone();
-        let viewport = base_handle.bounds();
-        let viewport_height = viewport.size.height;
-        let max_offset = base_handle.max_offset().height;
-        if viewport_height <= px(0.0) || max_offset <= px(0.0) {
-            return div().id(id).into_any_element();
-        }
-        let content_height = viewport_height + max_offset;
-        let thumb_height = (viewport_height * (viewport_height / content_height))
-            .clamp(px(MIN_THUMB_HEIGHT), viewport_height);
-        let travel = (viewport_height - thumb_height).max(px(0.0));
-        let scroll_offset = (-base_handle.offset().y).clamp(px(0.0), max_offset);
-        let thumb_top = if max_offset > px(0.0) {
-            travel * (scroll_offset / max_offset)
-        } else {
-            px(0.0)
-        };
-        let entity = cx.entity();
-        div()
-            .id(id)
-            .absolute()
-            .top(thumb_top)
-            .right_1()
-            .w(px(8.0))
-            .h(thumb_height)
-            .rounded_lg()
-            .bg(rgb(0x596273))
-            .hover(|this| this.bg(rgb(0x788397)))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |thumb_bounds, _, window, _| {
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |event: &MouseDownEvent, _, _, cx| {
-                                if !thumb_bounds.contains(&event.position) {
-                                    return;
-                                }
-                                entity.update(cx, |this, _| {
-                                    this.scrollbar_drag = Some(ScrollbarDrag {
-                                        target,
-                                        pointer_offset: event.position.y - thumb_bounds.origin.y,
-                                    });
-                                });
-                            }
-                        });
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |_: &MouseUpEvent, _, _, cx| {
-                                entity.update(cx, |this, _| {
-                                    if this
-                                        .scrollbar_drag
-                                        .is_some_and(|drag| drag.target == target)
-                                    {
-                                        this.scrollbar_drag = None;
-                                    }
-                                });
-                            }
-                        });
-                        window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                            if !event.dragging() {
-                                return;
-                            }
-                            let Some(drag) = entity
-                                .read(cx)
-                                .scrollbar_drag
-                                .filter(|drag| drag.target == target)
-                            else {
-                                return;
-                            };
-                            let thumb_top =
-                                (event.position.y - viewport.origin.y - drag.pointer_offset)
-                                    .clamp(px(0.0), travel);
-                            let offset = if travel > px(0.0) {
-                                max_offset * (thumb_top / travel)
-                            } else {
-                                px(0.0)
-                            };
-                            base_handle.set_offset(point(px(0.0), -offset));
-                            cx.notify(entity.entity_id());
-                        });
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element()
     }
 
     fn cache_for_variant(&self, variant: RenderVariant) -> &PreviewCache {
@@ -3517,7 +3439,79 @@ impl PictureBrowser {
         self.move_thumbnail_selection(self.grid_columns as isize, true, cx);
     }
 
+    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.show_file_menu || self.show_view_menu {
+            self.show_file_menu = false;
+            self.show_view_menu = false;
+            cx.notify();
+            return true;
+        }
+        if self.settings_draft.is_some() {
+            self.settings_draft = None;
+            self.settings_status = None;
+            self.settings_search.clear();
+            cx.notify();
+            return true;
+        }
+        if self.show_cache_statistics {
+            self.show_cache_statistics = false;
+            cx.notify();
+            return true;
+        }
+        if let Some(dialog) = &self.lightroom_import_dialog {
+            if !matches!(dialog.state, LightroomImportState::Running) {
+                self.lightroom_import_dialog = None;
+                cx.notify();
+            }
+            return true;
+        }
+        if self.import_view.report.is_some() {
+            self.import_view.report = None;
+            cx.notify();
+            return true;
+        }
+        if self.import_view.creating_folder {
+            self.import_view.creating_folder = false;
+            self.import_view.new_folder_name.clear();
+            cx.notify();
+            return true;
+        }
+        if self.import_view.destination_picker_open {
+            self.import_view.destination_picker_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.import_view.layout_menu_open {
+            self.import_view.layout_menu_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.import_view.scan_panel.dpi_menu_open || self.import_view.scan_panel.color_menu_open
+        {
+            self.import_view.scan_panel.dpi_menu_open = false;
+            self.import_view.scan_panel.color_menu_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.path_context_menu.is_some()
+            || self.selection_context_menu.is_some()
+            || self.selections_menu_open
+        {
+            self.path_context_menu = None;
+            self.selection_context_menu = None;
+            self.selections_menu_open = false;
+            cx.notify();
+            return true;
+        }
+        self.album_move.dialog.is_some()
+            || self.selection_dialog.is_some()
+            || self.people_operation_dialog.is_some()
+    }
+
     fn close_image(&mut self, _: &CloseImage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_top_overlay(cx) {
+            return;
+        }
         if matches!(self.main_view, MainView::Dir(..)) {
             // Escape in the grid leaves an active viewer/editor mode and
             // clears floating menus; in the large image view this handler
@@ -3873,6 +3867,7 @@ impl PictureBrowser {
         let generation = self.map_render_generation.clone();
         let debounce = cx.background_executor().timer(Duration::from_millis(90));
         let retry_executor = cx.background_executor().clone();
+        let render_busy = Arc::clone(&self.map_render_busy);
         let (running_sender, running_receiver) = futures::channel::oneshot::channel();
         let rendering = cx.background_executor().spawn(async move {
             debounce.await;
@@ -3883,11 +3878,11 @@ impl PictureBrowser {
                 if generation.load(Ordering::Acquire) != epoch {
                     return Ok(None);
                 }
-                if MAP_RENDER_BUSY
+                if render_busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    break MapRenderGuard;
+                    break AtomicFlagGuard(Arc::clone(&render_busy));
                 }
                 retry_executor.timer(Duration::from_millis(16)).await;
             };
@@ -4189,6 +4184,18 @@ impl PictureBrowser {
 
     #[cfg(not(test))]
     fn start_people_summary_maintenance(&mut self, cx: &mut Context<Self>) {
+        if self.face_analysis_paused || self.album_move.dialog.is_some() {
+            let timer = cx.background_executor().timer(Duration::from_secs(2));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                this.update(cx, |this, cx| {
+                    this.start_people_summary_maintenance(cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         let root = self.settings.root.clone();
         let status = cx
             .background_executor()
@@ -4196,14 +4203,16 @@ impl PictureBrowser {
         cx.spawn(async move |this, cx| {
             let result = status.await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok(status) if status.ready_to_enqueue() => {
-                        this.people_summary_rebuild
-                            .enqueue(this.settings.root.clone(), 0);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Could not refill People summary maintenance: {error:#}");
+                if !this.face_analysis_paused && this.album_move.dialog.is_none() {
+                    match result {
+                        Ok(status) if status.ready_to_enqueue() => {
+                            this.people_summary_rebuild
+                                .enqueue(this.settings.root.clone(), 0);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("Could not refill People summary maintenance: {error:#}");
+                        }
                     }
                 }
                 let timer = cx.background_executor().timer(Duration::from_secs(2));
@@ -5316,9 +5325,10 @@ impl PictureBrowser {
                         this.people_face_selection.clear();
                         cx.notify();
                     }
-                    accessibility::PeopleAccessibilityAction::CancelDialog => {
-                        this.people_operation_dialog = None;
-                        this.people_operation_pending = false;
+                    accessibility::PeopleAccessibilityAction::CancelDialog
+                        if !this.people_operation_pending =>
+                    {
+                        this.dismiss_people_operation();
                         cx.notify();
                     }
                     accessibility::PeopleAccessibilityAction::ConfirmDialog
@@ -5508,9 +5518,21 @@ impl PictureBrowser {
                             Some(PeopleOperationDialog::Target { .. })
                         ) && this.people_operation_target_generation == generation =>
                     {
+                        let excluded_source = match &this.people_operation_dialog {
+                            Some(PeopleOperationDialog::Target {
+                                operation:
+                                    PeopleTargetOperation::Merge { source_person_id }
+                                    | PeopleTargetOperation::Move {
+                                        source_person_id, ..
+                                    },
+                                ..
+                            }) => Some(*source_person_id),
+                            _ => None,
+                        };
                         this.people_operation_targets = result_page
                             .items
                             .into_iter()
+                            .filter(|person| Some(person.id) != excluded_source)
                             .map(|person| (person.id, person.name))
                             .collect();
                         this.people_operation_target_page = page;
@@ -5592,7 +5614,16 @@ impl PictureBrowser {
                 self.dismiss_people_operation();
             }
         } else if event.keystroke.key == "enter" {
-            self.submit_people_operation(cx);
+            let is_destructive_merge = matches!(
+                self.people_operation_dialog,
+                Some(PeopleOperationDialog::Target {
+                    operation: PeopleTargetOperation::Merge { .. },
+                    ..
+                })
+            );
+            if !is_destructive_merge {
+                self.submit_people_operation(cx);
+            }
         } else if let Some(PeopleOperationDialog::Name {
             input,
             cursor,
@@ -5646,6 +5677,7 @@ impl PictureBrowser {
                 people_editor_replace(input, cursor, selection_anchor, "");
             } else if !event.keystroke.modifiers.control
                 && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.alt
                 && let Some(text) = &event.keystroke.key_char
             {
                 people_editor_replace(input, cursor, selection_anchor, text);
@@ -5860,27 +5892,14 @@ impl PictureBrowser {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let (source, selected) = match &self.people_operation_dialog {
+        let selected = match &self.people_operation_dialog {
             Some(PeopleOperationDialog::Target {
-                operation,
-                target_person_id,
-            }) => {
-                let source = match operation {
-                    PeopleTargetOperation::Merge { source_person_id }
-                    | PeopleTargetOperation::Move {
-                        source_person_id, ..
-                    } => Some(*source_person_id),
-                    PeopleTargetOperation::Assign { .. } => None,
-                };
-                (source, *target_person_id)
-            }
+                target_person_id, ..
+            }) => *target_person_id,
             _ => return Vec::new(),
         };
         rows.filter_map(|row| self.people_operation_targets.get(row).cloned())
             .map(|(id, name)| {
-                if Some(id) == source {
-                    return div().h(px(0.0)).into_any_element();
-                }
                 div()
                     .id(("people-target", id as usize))
                     .tab_index(0)
@@ -6087,6 +6106,17 @@ impl PictureBrowser {
                 } else if failed.is_empty() {
                     this.people_decision_error = None;
                 } else {
+                    if let Some(triage) = &mut this.people_triage
+                        && let Some(earliest_failed) = triage.faces.iter().position(|face| {
+                            failed.iter().any(|decision| {
+                                people_decision_affects_row(decision, face.face_id, face.person_id)
+                            })
+                        })
+                        && earliest_failed < triage.cursor
+                    {
+                        triage.cursor = earliest_failed;
+                        this.refresh_triage_scope(cx);
+                    }
                     this.people_decision_error = Some(Arc::from(format!(
                         "Saved {} face decision(s); {} remain selected for retry across {} failed chunk(s): {}",
                         decisions.len().saturating_sub(failed.len()),
@@ -6131,6 +6161,16 @@ impl PictureBrowser {
                     Ok(Some(_)) => {
                         this.recognition_refresh
                             .enqueue(this.settings.root.clone(), 0);
+                        if let Some(triage) = &this.people_triage {
+                            let person_id = triage.person_id;
+                            let person_name = triage.person_name.clone();
+                            let source = if person_id.is_some() {
+                                TriageQueueSource::Person
+                            } else {
+                                TriageQueueSource::ReviewQueue
+                            };
+                            this.begin_people_triage(person_id, person_name, source, cx);
+                        }
                         this.refresh_people_page(cx);
                     }
                     Ok(None) => {
@@ -6943,753 +6983,6 @@ impl PictureBrowser {
             .into_any_element()
     }
 
-    fn set_online_map_permission(
-        &mut self,
-        permission: config::OnlineMapPermission,
-        cx: &mut Context<Self>,
-    ) {
-        let mut settings = self.settings.clone();
-        settings.online_map_permission = permission;
-        match config::save(&self.settings_path, &settings) {
-            Ok(()) => {
-                self.settings = settings;
-                if let Some(draft) = &mut self.settings_draft {
-                    draft.online_map_permission = permission;
-                }
-                self.settings_status = None;
-                if self.directory_view_mode == DirectoryViewMode::Map {
-                    self.request_map_render(cx);
-                }
-            }
-            Err(error) => {
-                self.settings_status =
-                    Some(format!("Could not save online map setting: {error:#}"));
-            }
-        }
-        cx.notify();
-    }
-
-    fn render_map_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected_images = self.selected_images();
-        let total = selected_images.len();
-        let can_show_recursively = self.recursive_grid.is_none()
-            && self
-                .model
-                .loaded(self.selected)
-                .is_some_and(|contents| !contents.children.is_empty());
-        let located_images = self.selected_located_images();
-        let coordinates = located_images
-            .iter()
-            .map(|(_, coordinate)| *coordinate)
-            .collect::<Vec<_>>();
-        let located = coordinates.len();
-        let mut cluster_hasher = std::collections::hash_map::DefaultHasher::new();
-        self.selected.hash(&mut cluster_hasher);
-        for (index, coordinate) in &located_images {
-            index.hash(&mut cluster_hasher);
-            coordinate.latitude().to_bits().hash(&mut cluster_hasher);
-            coordinate.longitude().to_bits().hash(&mut cluster_hasher);
-        }
-        let cluster_key = cluster_hasher.finish();
-        let rebuild_clusters = self
-            .map_clusters
-            .borrow()
-            .as_ref()
-            .is_none_or(|(cached_key, _)| *cached_key != cluster_key);
-        if rebuild_clusters && self.map_cluster_pending_key.get() != Some(cluster_key) {
-            self.map_cluster_pending_key.set(Some(cluster_key));
-            self.map_cluster_generation
-                .store(cluster_key, Ordering::Release);
-            let generation = Arc::clone(&self.map_cluster_generation);
-            let retry_executor = cx.background_executor().clone();
-            let clustering = cx.background_executor().spawn(async move {
-                loop {
-                    if generation.load(Ordering::Acquire) != cluster_key {
-                        return None;
-                    }
-                    if MAP_CLUSTER_BUSY
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                    retry_executor.timer(Duration::from_millis(16)).await;
-                }
-                let _guard = MapClusterGuard;
-                if generation.load(Ordering::Acquire) != cluster_key {
-                    return None;
-                }
-                Some(map::PhotoClusters::new(&coordinates))
-            });
-            cx.spawn(async move |this, cx| {
-                let result = clustering.await;
-                this.update(cx, |this, cx| {
-                    if this.map_cluster_pending_key.get() != Some(cluster_key)
-                        || this.map_cluster_generation.load(Ordering::Acquire) != cluster_key
-                    {
-                        return;
-                    }
-                    let Some(result) = result else {
-                        return;
-                    };
-                    this.map_cluster_pending_key.set(None);
-                    *this.map_clusters.borrow_mut() = Some((cluster_key, Some(result)));
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
-        let markers = self
-            .map_clusters
-            .borrow()
-            .as_ref()
-            .filter(|(cached_key, _)| *cached_key == cluster_key)
-            .and_then(|(_, clusters)| {
-                let clusters = clusters.as_ref()?;
-                let zoom = self.map_camera.zoom.floor().clamp(0.0, 20.0) as u8;
-                Some(
-                    self.map_camera
-                        .visible_bounds(self.map_render_size)
-                        .into_iter()
-                        .flat_map(|bounds| clusters.markers(bounds, zoom))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .unwrap_or_default();
-        let camera = self.map_camera;
-        let completed_detail = match &self.map_render {
-            MapRenderState::Loaded {
-                detail_tiles,
-                detail_error,
-                ..
-            } => Some((*detail_tiles, detail_error.as_deref())),
-            _ => None,
-        };
-        let status = map_detail_status(
-            camera.zoom,
-            self.settings.online_map_permission,
-            matches!(self.map_render, MapRenderState::Loading),
-            completed_detail,
-        );
-        div()
-            .id("map-view")
-            .debug_selector(|| "#map-view".to_owned())
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .bg(rgb(0x17242b))
-            .cursor(if self.map_drag_last.is_some() {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::OpenHand
-            })
-            .on_mouse_move(cx.listener(Self::map_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::map_mouse_up))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::map_mouse_down))
-            .on_scroll_wheel(cx.listener(Self::map_scroll_wheel))
-            .child(match &self.map_render {
-                MapRenderState::Loaded {
-                    image,
-                    camera: rendered_camera,
-                    size: rendered_size,
-                    ..
-                } => {
-                    let geometry = map_surface_geometry(
-                        *rendered_camera,
-                        camera,
-                        self.map_render_size,
-                        *rendered_size,
-                    );
-                    img(image.clone())
-                        .absolute()
-                        .left(px(geometry.left))
-                        .top(px(geometry.top))
-                        .w(px(geometry.width))
-                        .h(px(geometry.height))
-                        .into_any_element()
-                }
-                MapRenderState::Loading => div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child("Rendering bundled map…")
-                    .into_any_element(),
-                MapRenderState::Error(error) => div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(format!("Basic map renderer unavailable: {error}"))
-                    .into_any_element(),
-                MapRenderState::Empty => div().into_any_element(),
-            })
-            .children(markers.into_iter().enumerate().filter_map(|(marker_position, marker)| {
-                let (x, y) =
-                    map_screen_position(marker.coordinate, camera, self.map_render_size)?;
-                if !(-0.05..=1.05).contains(&x) || !(-0.05..=1.05).contains(&y) {
-                    return None;
-                }
-                let photo_indices = marker.photo_indices.clone();
-                let cluster_id = marker.cluster_id;
-                let expansion_zoom = marker.expansion_zoom;
-                let count = marker.count;
-                let coordinate = marker.coordinate;
-                let marker_id = cluster_id.map_or_else(
-                    || {
-                        photo_indices
-                            .iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join("-")
-                    },
-                    |id| format!("cluster-{id}"),
-                );
-                Some(
-                    div()
-                        .id(SharedString::from(format!("map-marker-{marker_id}")))
-                        .debug_selector(move || format!("#map-marker-{marker_position}"))
-                        .absolute()
-                        .left(relative(x))
-                        .top(relative(y))
-                        .min_w(px(28.0))
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded_full()
-                        .bg(rgb(0xd46a4c))
-                        .border_2()
-                        .border_color(rgb(0xffded4))
-                        .text_color(rgb(0xffffff))
-                        .text_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .block_mouse_except_scroll()
-                        .hover(|this| this.bg(rgb(0xf07b58)))
-                        .child(if count > 1 {
-                            count.to_string()
-                        } else {
-                            String::new()
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.activate_map_marker(
-                                    coordinate,
-                                    photo_indices.clone(),
-                                    cluster_id,
-                                    count,
-                                    expansion_zoom,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-            }))
-            .when(located == 0 && !can_show_recursively, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgb(0x7897a3))
-                        .child("No location data for this selection"),
-                )
-            })
-            .when(total == 0 && can_show_recursively, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .text_color(rgb(0x9fb0b8))
-                        .child("No images directly in this directory")
-                        .child(
-                            div()
-                                .id("map-show-images-recursively")
-                                .debug_selector(|| "#map-show-images-recursively".to_owned())
-                                .px_4()
-                                .py_2()
-                                .rounded_sm()
-                                .bg(rgb(0x315b8f))
-                                .text_color(rgb(0xffffff))
-                                .hover(|this| this.bg(rgb(0x3d6fa9)))
-                                .cursor_pointer()
-                                .child("Show images from all subdirectories")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_recursive_grid(cx);
-                                })),
-                        ),
-                )
-            })
-            .when(
-                self.settings.online_map_permission == config::OnlineMapPermission::Unknown,
-                |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(gpui::rgba(0x081015aa))
-                            .child(
-                                div()
-                                    .w(px(520.0))
-                                    .p_5()
-                                    .rounded_md()
-                                    .bg(rgb(0x1b252d))
-                                    .text_color(rgb(0xe3e8ec))
-                                    .child("Enable online map detail?")
-                                    .child(
-                                        div()
-                                            .mt_2()
-                                            .text_sm()
-                                            .text_color(rgb(0xaebbc3))
-                                            .child("OpenFreeMap receives tile coordinates for the area you view. Rekesz sends no photos, filenames, or photo metadata."),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt_4()
-                                            .flex()
-                                            .gap_2()
-                                            .child(map_control("enable-online-map", "Enable Online Detail").on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_online_map_permission(config::OnlineMapPermission::Enabled, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            ))
-                                            .child(map_control("keep-map-offline", "Keep Offline").on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_online_map_permission(config::OnlineMapPermission::Disabled, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )),
-                                    ),
-                            ),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(12.0))
-                    .top(px(12.0))
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .bg(gpui::rgba(0x101820dd))
-                    .text_sm()
-                    .text_color(rgb(0xc8d4db))
-                    .child(format!("Located {located} of {total} images"))
-                    .child(div().text_color(rgb(0x8fa3ad)).child(status)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(12.0))
-                    .top(px(12.0))
-                    .flex()
-                    .gap_1()
-                    .child(map_control("map-zoom-out", "−").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.map_camera.zoom_by(-1.0);
-                            this.map_fit_node = None;
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(map_control("map-zoom-in", "+").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.map_camera.zoom_by(1.0);
-                            this.map_fit_node = None;
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(map_control("map-fit", "Fit").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.fit_map_to_selected_images();
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(12.0))
-                    .bottom(px(10.0))
-                    .text_xs()
-                    .text_color(rgb(0x9fb0b8))
-                    .child(map::ATTRIBUTION),
-            )
-            .when_some(self.map_card.clone(), |this, card| {
-                let (anchor_x, anchor_y) =
-                    map_screen_position(card.coordinate, camera, self.map_render_size)
-                        .unwrap_or((0.5, 0.5));
-                let popup_left = (anchor_x * self.map_render_size.0 as f32 + 18.0)
-                    .clamp(8.0, (self.map_render_size.0 as f32 - 368.0).max(8.0));
-                let popup_top = (anchor_y * self.map_render_size.1 as f32 - 24.0)
-                    .clamp(8.0, (self.map_render_size.1 as f32 - 310.0).max(8.0));
-                let tiles = card.page_items().iter().enumerate().map(|(position, item)| {
-                    let path = self.thumbnail_display_path(&item.path);
-                    let identity = self.render_identity_for(&path);
-                    let thumbnail = match self.thumbnails.state_for(&path, identity) {
-                        PreviewState::Loaded(preview) => img(preview.image.clone())
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover)
-                            .into_any_element(),
-                        PreviewState::Error(_) => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .child("Unavailable")
-                            .into_any_element(),
-                        _ => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .child("Loading…")
-                            .into_any_element(),
-                    };
-                    div()
-                        .id(SharedString::from(format!(
-                            "map-gallery-{}",
-                            item.path.display()
-                        )))
-                        .debug_selector(move || format!("#map-gallery-item-{position}"))
-                        .w(px(104.0))
-                        .h(px(104.0))
-                        .flex_none()
-                        .overflow_hidden()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(0x495463))
-                        .hover(|this| this.border_color(rgb(0xffded4)))
-                        .cursor_pointer()
-                        .child(thumbnail)
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.show_image(path.clone(), cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                });
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(popup_left))
-                        .top(px(popup_top))
-                        .w(px(360.0))
-                        .p_3()
-                        .rounded_md()
-                        .bg(gpui::rgba(0x151b22f4))
-                        .text_color(rgb(0xe3e8ec))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(format!("{} photos here", card.total))
-                                .child(map_control("map-card-close", "×").on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.dismiss_map_card();
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                        .child(div().mt_2().flex().flex_wrap().gap_2().children(tiles))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .mt_2()
-                                .when(
-                                    card.expansion_zoom
-                                        .is_some_and(|zoom| f64::from(zoom) > camera.zoom),
-                                    |this| {
-                                        this.child(
-                                            map_control("map-card-zoom", "Zoom to cluster")
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.zoom_to_map_card(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
-                                        )
-                                    },
-                                )
-                                .when(card.page_count() > 1, |this| {
-                                    this.child(format!(
-                                        "Page {} of {}",
-                                        card.page + 1,
-                                        card.page_count()
-                                    ))
-                                    .child(map_control("map-card-previous", "←").on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.navigate_map_card(-1, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    ))
-                                    .child(map_control("map-card-next", "→").on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.navigate_map_card(1, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    ))
-                                }),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn activate_map_marker(
-        &mut self,
-        coordinate: metadata::GeoCoordinate,
-        photo_indices: Vec<usize>,
-        cluster_id: Option<usize>,
-        count: usize,
-        expansion_zoom: Option<u8>,
-        cx: &mut Context<Self>,
-    ) {
-        let direct_indices = cluster_id.is_none().then_some(photo_indices.clone());
-        let dense_indices = cluster_id
-            .and_then(|cluster_id| {
-                self.map_clusters
-                    .borrow()
-                    .as_ref()
-                    .and_then(|(_, clusters)| clusters.as_ref())
-                    .map(|clusters| {
-                        clusters.cluster_leaves_page(cluster_id, MAP_GALLERY_PAGE_SIZE, 0)
-                    })
-            })
-            .unwrap_or_else(|| {
-                photo_indices
-                    .into_iter()
-                    .take(MAP_GALLERY_PAGE_SIZE)
-                    .collect()
-            });
-        let items = self.map_card_items(dense_indices);
-        self.map_card = MapCard::new(coordinate, items, count, cluster_id, expansion_zoom);
-        if let Some(card) = &mut self.map_card {
-            card.direct_indices = direct_indices;
-        }
-        if self.map_card.is_some() {
-            self.request_map_card_thumbnail(cx);
-        }
-        cx.notify();
-    }
-
-    fn request_map_card_thumbnail(&mut self, cx: &mut Context<Self>) {
-        let Some(card) = self.map_card.as_ref() else {
-            self.scheduler.clear_scope(MAP_CARD_SCOPE);
-            return;
-        };
-        let requested = card
-            .page_items()
-            .iter()
-            .map(|item| {
-                (
-                    self.thumbnail_display_path(&item.path),
-                    RenderVariant::Thumbnail { width: 120 },
-                    JobPriority::INTERACTIVE,
-                )
-            })
-            .collect();
-        self.replace_render_scope(MAP_CARD_SCOPE, requested, cx);
-    }
-
-    fn navigate_map_card(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(card) = &mut self.map_card {
-            card.navigate(delta);
-        }
-        let page_request = self.map_card.as_ref().map(|card| {
-            (
-                card.cluster_id,
-                card.direct_indices.clone(),
-                card.page.saturating_mul(MAP_GALLERY_PAGE_SIZE),
-            )
-        });
-        if let Some((cluster_id, direct_indices, offset)) = page_request {
-            let dense_indices = if let Some(cluster_id) = cluster_id {
-                self.map_clusters
-                    .borrow()
-                    .as_ref()
-                    .and_then(|(_, clusters)| clusters.as_ref())
-                    .map(|clusters| {
-                        clusters.cluster_leaves_page(cluster_id, MAP_GALLERY_PAGE_SIZE, offset)
-                    })
-                    .unwrap_or_default()
-            } else {
-                direct_indices
-                    .unwrap_or_default()
-                    .into_iter()
-                    .skip(offset)
-                    .take(MAP_GALLERY_PAGE_SIZE)
-                    .collect()
-            };
-            let items = self.map_card_items(dense_indices);
-            if let Some(card) = &mut self.map_card {
-                card.items = items;
-            }
-        }
-        self.request_map_card_thumbnail(cx);
-        cx.notify();
-    }
-
-    fn map_card_items(&self, dense_indices: Vec<usize>) -> Vec<MapCardItem> {
-        let selected_images = self.selected_images();
-        let located_images = self.selected_located_images();
-        dense_indices
-            .into_iter()
-            .filter_map(|dense| located_images.get(dense))
-            .filter_map(|(index, _)| {
-                selected_images
-                    .get(*index)
-                    .cloned()
-                    .map(|path| MapCardItem { path })
-            })
-            .collect()
-    }
-
-    fn zoom_to_map_card(&mut self, cx: &mut Context<Self>) {
-        let Some(card) = &self.map_card else {
-            return;
-        };
-        let Some(expansion_zoom) = card.expansion_zoom else {
-            return;
-        };
-        self.map_camera.center = card.coordinate;
-        self.map_camera.zoom = f64::from(expansion_zoom)
-            .max(self.map_camera.zoom + 1.0)
-            .min(20.0);
-        self.map_fit_node = None;
-        self.map_pending_fit = None;
-        self.dismiss_map_card();
-        self.request_map_render(cx);
-        cx.notify();
-    }
-
-    fn dismiss_map_card(&mut self) {
-        self.map_card = None;
-        self.scheduler.clear_scope(MAP_CARD_SCOPE);
-    }
-
-    fn map_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_map_card();
-        self.map_drag_last = Some((f32::from(event.position.x), f32::from(event.position.y)));
-        self.map_drag_moved = false;
-        cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn map_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !event.dragging() {
-            return;
-        }
-        let position = (f32::from(event.position.x), f32::from(event.position.y));
-        let Some(previous) = self.map_drag_last.replace(position) else {
-            return;
-        };
-        let delta_x = position.0 - previous.0;
-        let delta_y = position.1 - previous.1;
-        if delta_x == 0.0 && delta_y == 0.0 {
-            return;
-        }
-        self.map_drag_moved = true;
-        let world_pixels = 256.0 * 2_f64.powf(self.map_camera.zoom);
-        let (center_x, center_y) = map::mercator_project(self.map_camera.center);
-        if let Some(center) = map::mercator_unproject(
-            center_x - f64::from(delta_x) / world_pixels,
-            center_y - f64::from(delta_y) / world_pixels,
-        ) {
-            self.map_camera.center = center;
-        }
-        self.map_fit_node = None;
-        self.map_pending_fit = None;
-        cx.notify();
-    }
-
-    fn map_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.finish_map_drag(cx);
-    }
-
-    fn finish_map_drag(&mut self, cx: &mut Context<Self>) {
-        if self.map_drag_last.take().is_some() {
-            if self.map_drag_moved {
-                self.request_map_render(cx);
-            }
-            self.map_drag_moved = false;
-            cx.notify();
-        }
-    }
-
-    fn map_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let delta = f32::from(event.delta.pixel_delta(px(20.0)).y);
-        if delta.abs() < 1.0 {
-            return;
-        }
-        cx.stop_propagation();
-        let zoom_delta = (-f64::from(delta) / 120.0).clamp(-1.0, 1.0);
-        let anchor = (
-            f64::from(event.position.x) - f64::from(self.map_view_origin.0),
-            f64::from(event.position.y) - f64::from(self.map_view_origin.1),
-        );
-        self.map_camera =
-            zoom_map_camera(self.map_camera, zoom_delta, anchor, self.map_render_size);
-        self.map_fit_node = None;
-        self.map_pending_fit = None;
-        self.request_map_render(cx);
-        cx.notify();
-    }
-
     fn start_recursive_grid(&mut self, cx: &mut Context<Self>) {
         self.grid_selection_mode = GridSelectionMode::Default;
         self.viewer_paths = None;
@@ -8241,339 +7534,6 @@ impl PictureBrowser {
         .detach();
     }
 
-    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        // A move card is modal: an accelerator behind it does nothing.
-        if self.album_move.dialog.is_some() {
-            return;
-        }
-        self.settings_draft = Some(self.settings.clone());
-        self.show_cache_statistics = false;
-        self.settings_status = None;
-        self.show_file_menu = false;
-        cx.notify();
-    }
-
-    fn open_cache_statistics(
-        &mut self,
-        _: &OpenCacheStatistics,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_cache_statistics(cx);
-    }
-
-    fn show_cache_statistics(&mut self, cx: &mut Context<Self>) {
-        self.show_cache_statistics = true;
-        self.disk_cache_usage = None;
-        self.settings_draft = None;
-        self.show_file_menu = false;
-        cx.notify();
-        let pipeline = self.render_pipeline.clone();
-        let usage = cx
-            .background_executor()
-            .spawn(async move { pipeline.disk_cache_usage().map_err(Arc::<str>::from) });
-        cx.spawn(async move |this, cx| {
-            let usage = usage.await;
-            this.update(cx, |this, cx| {
-                this.disk_cache_usage = Some(usage);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn map_cache_usage(&self) -> u64 {
-        let path = self.settings.cache_root.join("map/ambient.sqlite3");
-        [
-            path.clone(),
-            path.with_extension("sqlite3-wal"),
-            path.with_extension("sqlite3-shm"),
-        ]
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum()
-    }
-
-    fn clear_map_cache(&mut self, cx: &mut Context<Self>) {
-        let path = self.settings.cache_root.join("map/ambient.sqlite3");
-        let epoch = self.map_render_epoch.wrapping_add(1);
-        self.map_render_epoch = epoch;
-        self.map_render_generation.store(epoch, Ordering::Release);
-        self.map_network_stats = Default::default();
-        self.map_render = MapRenderState::Empty;
-        self.map_job = None;
-        self.map_cache_clearing = true;
-        self.settings_status = Some("Clearing downloaded map tiles…".to_owned());
-        let retry_executor = cx.background_executor().clone();
-        let clearing = cx.background_executor().spawn(async move {
-            let _render_guard = loop {
-                if MAP_RENDER_BUSY
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break MapRenderGuard;
-                }
-                retry_executor.timer(Duration::from_millis(16)).await;
-            };
-            for candidate in [
-                path.clone(),
-                path.with_extension("sqlite3-wal"),
-                path.with_extension("sqlite3-shm"),
-            ] {
-                match std::fs::remove_file(candidate) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(format!("Could not clear map cache: {error}")),
-                }
-            }
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = clearing.await;
-            this.update(cx, |this, cx| {
-                this.map_cache_clearing = false;
-                this.settings_status = Some(match result {
-                    Ok(()) => "Downloaded map tiles cleared.".to_owned(),
-                    Err(error) => error,
-                });
-                if this.directory_view_mode == DirectoryViewMode::Map {
-                    this.request_map_render(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn clear_render_disk_cache(&mut self, cx: &mut Context<Self>) {
-        let renderer = self.render_pipeline.clone();
-        self.settings_status = Some("Clearing persistent image cache…".to_owned());
-        let clearing = cx
-            .background_executor()
-            .spawn(async move { renderer.clear_disk_cache() });
-        cx.spawn(async move |this, cx| {
-            let result = clearing.await;
-            this.update(cx, |this, cx| {
-                this.settings_status = Some(match result {
-                    Ok(()) => "Persistent image cache cleared.".to_owned(),
-                    Err(error) => format!("Could not clear persistent image cache: {error}"),
-                });
-                this.show_cache_statistics(cx);
-                cx.notify();
-            })?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .detach();
-    }
-
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.settings_draft.clone() else {
-            return;
-        };
-        match config::save(&self.settings_path, &draft) {
-            Ok(()) => {
-                let purge_face_crops = self.settings.face_crop_disk_cache
-                    == config::FaceCropDiskCachePolicy::Disk
-                    && draft.face_crop_disk_cache == config::FaceCropDiskCachePolicy::MemoryOnly;
-                let cache_size_changed = draft.image_cache_size != self.settings.image_cache_size;
-                // Publish the stricter policy before starting the purge. Any
-                // scheduler work racing the clear immediately stops both disk
-                // reads and writes for face crops and cannot repopulate it.
-                self.face_crop_disk_cache_enabled.store(
-                    draft.face_crop_disk_cache == config::FaceCropDiskCachePolicy::Disk,
-                    Ordering::Release,
-                );
-                self.previews.set_capacity(draft.image_cache_size);
-                self.raw_previews.set_capacity(draft.image_cache_size);
-                self.thumbnails
-                    .set_capacity(draft.image_cache_size.saturating_mul(16).max(64));
-                self.render_pipeline
-                    .set_source_cache_capacity(draft.image_cache_size);
-                self.pair_preference = draft.pair_preference.into();
-                self.settings = draft;
-                self.settings_draft = None;
-                self.settings_status = Some(if cache_size_changed {
-                    "Settings saved. Image cache size applied immediately; restart Rekesz to apply service and library changes."
-                } else {
-                    "Settings saved. Restart Rekesz to apply service and library changes."
-                }.into());
-                if self.directory_view_mode == DirectoryViewMode::Map {
-                    self.request_map_render(cx);
-                }
-                // Face-crop cache keys deliberately contain no separate privacy-policy
-                // generation. Purge the shared derivative cache on the stricter
-                // transition so a crop written under Disk can never be read later.
-                if purge_face_crops {
-                    self.clear_render_disk_cache(cx);
-                }
-            }
-            Err(error) => {
-                self.settings_status = Some(format!("Could not save settings: {error:#}"))
-            }
-        }
-        cx.notify();
-    }
-
-    fn adjust_setting(&mut self, field: SettingsNumber, delta: isize, cx: &mut Context<Self>) {
-        let Some(draft) = &mut self.settings_draft else {
-            return;
-        };
-        let value = match field {
-            SettingsNumber::ImageCacheSize => &mut draft.image_cache_size,
-            SettingsNumber::JobParallelism => &mut draft.job_parallelism,
-            SettingsNumber::RawParallelism => &mut draft.raw_parallelism,
-            SettingsNumber::FaceWorkers => &mut draft.face_workers,
-            SettingsNumber::FaceMemoryMiB => {
-                let mib = 1024 * 1024;
-                let current = draft.face_worker_memory_bytes.div_ceil(mib).max(64);
-                draft.face_worker_memory_bytes =
-                    current.saturating_add_signed(delta as i64).max(64) * mib;
-                cx.notify();
-                return;
-            }
-            SettingsNumber::MapCacheGiB => {
-                let gib = 1024_u64.pow(3);
-                let current = draft.map_cache_bytes.div_ceil(gib).max(1);
-                draft.map_cache_bytes = current.saturating_add_signed(delta as i64).max(1) * gib;
-                cx.notify();
-                return;
-            }
-        };
-        *value = value.saturating_add_signed(delta).max(1);
-        if draft.raw_parallelism > draft.job_parallelism {
-            draft.raw_parallelism = draft.job_parallelism;
-        }
-        cx.notify();
-    }
-
-    fn choose_settings_directory(&mut self, choose_root: bool, cx: &mut Context<Self>) {
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                if choose_root {
-                    "Choose picture library"
-                } else {
-                    "Choose cache directory"
-                }
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            let path = match selection.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                _ => None,
-            };
-            if let Some(path) = path {
-                this.update(cx, |this, cx| {
-                    if let Some(draft) = &mut this.settings_draft {
-                        if choose_root {
-                            draft.root = path;
-                        } else {
-                            draft.cache_root = path;
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn import_lightroom(&mut self, _: &ImportLightroom, _: &mut Window, cx: &mut Context<Self>) {
-        // A move card is modal: an accelerator behind it does nothing.
-        if self.album_move.dialog.is_some() {
-            return;
-        }
-        self.show_file_menu = false;
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import Lightroom catalog".into()),
-        });
-        let root = self.model.node(self.model.root()).path.to_path_buf();
-        let background = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let catalog_path = match selection.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                _ => None,
-            };
-            let Some(catalog_path) = catalog_path else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                this.lightroom_import_dialog = Some(LightroomImportDialog {
-                    path: catalog_path.clone(),
-                    state: LightroomImportState::Running,
-                });
-                cx.notify();
-            })
-            .ok();
-            let work = this
-                .update(cx, |this, cx| {
-                    let id = this.work.start(format!(
-                        "Importing Lightroom catalog {}…",
-                        path_display_name(&catalog_path)
-                    ));
-                    cx.notify();
-                    id
-                })
-                .ok()
-                .unwrap_or_default();
-            let import_root = root.clone();
-            let import_catalog = catalog_path.clone();
-            let result = background
-                .spawn(async move {
-                    let report = catalog::import_lightroom(&import_root, &import_catalog)?;
-                    let recipes = catalog::load_recipes(&import_root)?;
-                    Ok::<_, anyhow::Error>((report, recipes))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.work.finish(work);
-                match result {
-                    Ok((report, recipes)) => {
-                        this.recipes = Some(Arc::new(recipes));
-                        this.lightroom_import_dialog = Some(LightroomImportDialog {
-                            path: catalog_path.clone(),
-                            state: LightroomImportState::Succeeded {
-                                images: report.matched_files,
-                                recipes: report.imported_recipes,
-                                faces: report.imported_faces,
-                            },
-                        });
-                        if this.directory_view_mode == DirectoryViewMode::People {
-                            this.refresh_people_page(cx);
-                        }
-                        this.previews.clear();
-                        this.raw_previews.clear();
-                        this.thumbnails.clear();
-                        if this.map_card.is_some() {
-                            this.request_map_card_thumbnail(cx);
-                        }
-                    }
-                    Err(error) => {
-                        let message: Arc<str> = Arc::from(format!("{error:#}"));
-                        eprintln!("cannot import Lightroom catalog: {message}");
-                        this.lightroom_import_dialog = Some(LightroomImportDialog {
-                            path: catalog_path.clone(),
-                            state: LightroomImportState::Failed(message),
-                        });
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     fn copy_absolute_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let text = path.to_string_lossy().into_owned();
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -8592,1243 +7552,6 @@ impl PictureBrowser {
         }
         self.path_context_menu = None;
         cx.notify();
-    }
-
-    /// The album (directory) whose selections the grid toolbar is showing.
-    fn selection_album(&self) -> PathBuf {
-        // The person-filtered grid keys its selections under a virtual album
-        // directory: below the library root so the selections storage's
-        // relative-path encoding works, but never present on disk.
-        if let Some(VirtualGrid::Person { person_id, .. }) = &self.person_grid {
-            return self.settings.root.join(format!("@person-{person_id}"));
-        }
-        self.model.node(self.selected).path.to_path_buf()
-    }
-
-    fn album_selections(&self, directory: &Path) -> Vec<catalog::selections::AlbumSelection> {
-        self.selections.get(directory).cloned().unwrap_or_default()
-    }
-
-    /// First free "Selection N" name for the album.
-    fn auto_selection_name(&self, directory: &Path) -> String {
-        let existing: HashSet<String> = self
-            .album_selections(directory)
-            .into_iter()
-            .map(|selection| selection.name)
-            .collect();
-        for ordinal in 1.. {
-            let name = format!("Selection {ordinal}");
-            if !existing.contains(&name) {
-                return name;
-            }
-        }
-        unreachable!("ordinal loop always returns")
-    }
-
-    /// Trimmed and validated, or a precise error message for the dialog.
-    fn validated_selection_name(
-        &self,
-        directory: &Path,
-        raw: &str,
-        ignore: Option<&str>,
-    ) -> Result<String, String> {
-        const NAME_MAX_CHARS: usize = 64;
-        let name = raw.trim();
-        if name.is_empty() {
-            return Err("Enter a selection name.".to_owned());
-        }
-        if name.chars().count() > NAME_MAX_CHARS {
-            return Err(format!(
-                "Selection names are limited to {NAME_MAX_CHARS} characters."
-            ));
-        }
-        if self
-            .album_selections(directory)
-            .iter()
-            .any(|selection| Some(selection.name.as_str()) != ignore && selection.name == name)
-        {
-            return Err(format!("A selection named “{name}” already exists."));
-        }
-        Ok(name.to_owned())
-    }
-
-    fn replace_album_selections(
-        &mut self,
-        directory: PathBuf,
-        selections: Vec<catalog::selections::AlbumSelection>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.selections_loaded {
-            self.settings_status = Some("Loading selections; try again shortly.".to_owned());
-            cx.notify();
-            return;
-        }
-        self.selections_save_retries.remove(&directory);
-        if selections.is_empty() {
-            self.selections.remove(&directory);
-        } else {
-            self.selections.insert(directory.clone(), selections);
-        }
-        self.selections_dirty.insert(directory);
-        self.flush_selections_saves(cx);
-        cx.notify();
-    }
-
-    /// Coalesced write pipeline: one per-directory snapshot-and-replace save
-    /// at a time; edits during a save queue via `selections_dirty`.
-    fn flush_selections_saves(&mut self, cx: &mut Context<Self>) {
-        self.flush_selections_saves_excluding(None, cx)
-    }
-
-    /// `exclude` keeps a just-failed directory queued for its timed retry
-    /// instead of being re-picked immediately (it sorts first in the dirty
-    /// set, which would starve the other queued directories).
-    fn flush_selections_saves_excluding(&mut self, exclude: Option<&Path>, cx: &mut Context<Self>) {
-        if self.selections_save_in_flight {
-            return;
-        }
-        // A save writes a directory's rows by path. While a move is pending
-        // or running that path may be about to change; the queue waits, and
-        // the move's completion (or the card closing) starts it again.
-        if self.album_move.holds_catalog_writers() {
-            return;
-        }
-        let Some(directory) = self
-            .selections_dirty
-            .iter()
-            .find(|queued| Some(queued.as_path()) != exclude)
-            .cloned()
-        else {
-            return;
-        };
-        self.selections_dirty.remove(&directory);
-        self.selections_save_in_flight = true;
-        let snapshot = self.selections.get(&directory).cloned().unwrap_or_default();
-        let root = self.model.node(self.model.root()).path.to_path_buf();
-        let directory_for_save = directory.clone();
-        let saving = cx.background_executor().spawn(async move {
-            catalog::selections::save_album_selections(&root, &directory_for_save, &snapshot)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = saving.await;
-            this.update(cx, |this, cx| {
-                this.selections_save_in_flight = false;
-                match result {
-                    Ok(()) => {
-                        this.selections_save_retries.remove(&directory);
-                        this.flush_selections_saves(cx);
-                    }
-                    Err(error) => {
-                        // Keep the failed directory queued for a timed retry
-                        // or the next edit; other queued directories keep
-                        // saving meanwhile. After the budget is exhausted the
-                        // directory is dropped until the next edit re-queues
-                        // it, so a persistent failure cannot spin.
-                        this.selections_dirty.insert(directory.clone());
-                        let retries = this
-                            .selections_save_retries
-                            .get(&directory)
-                            .copied()
-                            .unwrap_or(0)
-                            + 1;
-                        this.selections_save_retries
-                            .insert(directory.clone(), retries);
-                        if retries <= SELECTIONS_SAVE_MAX_RETRIES {
-                            let retry = cx.background_executor().timer(Duration::from_secs(2));
-                            cx.spawn(async move |this, cx| {
-                                retry.await;
-                                this.update(cx, |this, cx| this.flush_selections_saves(cx))
-                                    .ok();
-                            })
-                            .detach();
-                        } else {
-                            this.selections_dirty.remove(&directory);
-                            this.settings_status =
-                                Some(format!("Could not save selection changes: {error:#}"));
-                        }
-                        this.flush_selections_saves_excluding(Some(&directory), cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn open_selection_dialog(
-        &mut self,
-        dialog: SelectionDialog,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.selections_loaded {
-            self.settings_status = Some("Loading selections; try again shortly.".to_owned());
-            cx.notify();
-            return;
-        }
-        self.selection_dialog_error = None;
-        self.selection_dialog = Some(dialog);
-        self.selection_dialog_focus.focus(window);
-        cx.notify();
-    }
-
-    fn dismiss_selection_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selection_dialog = None;
-        self.selection_dialog_error = None;
-        window.focus(&self.main_focus);
-        cx.notify();
-    }
-
-    fn submit_selection_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.selection_dialog.clone() else {
-            return;
-        };
-        match dialog {
-            SelectionDialog::Create { input } => {
-                let directory = self.selection_album();
-                match self.validated_selection_name(&directory, &input, None) {
-                    Ok(name) => {
-                        self.dismiss_selection_dialog(window, cx);
-                        let mut selections = self.album_selections(&directory);
-                        selections.push(catalog::selections::AlbumSelection {
-                            name: name.clone(),
-                            members: Vec::new(),
-                            created_at: chrono_now_string(),
-                        });
-                        self.replace_album_selections(directory, selections, cx);
-                        self.enter_editor_mode(name, cx);
-                    }
-                    Err(message) => {
-                        self.selection_dialog_error = Some(message);
-                        cx.notify();
-                    }
-                }
-            }
-            SelectionDialog::Rename {
-                directory,
-                name,
-                input,
-            } => match self.validated_selection_name(&directory, &input, Some(&name)) {
-                Ok(new_name) => {
-                    self.dismiss_selection_dialog(window, cx);
-                    if new_name == name {
-                        return;
-                    }
-                    // A mode targeting the renamed selection must follow the
-                    // rename, or its rebuild lookup silently empties the grid.
-                    let renamed_active = self.selection_album() == directory
-                        && matches!(
-                            &self.grid_selection_mode,
-                            GridSelectionMode::Viewer { name: active }
-                                | GridSelectionMode::Editor { name: active }
-                                    if *active == name
-                        );
-                    let mut selections = self.album_selections(&directory);
-                    for selection in &mut selections {
-                        if selection.name == name {
-                            selection.name = new_name.clone();
-                        }
-                    }
-                    self.replace_album_selections(directory, selections, cx);
-                    if renamed_active {
-                        match &mut self.grid_selection_mode {
-                            GridSelectionMode::Viewer { name }
-                            | GridSelectionMode::Editor { name } => *name = new_name,
-                            _ => {}
-                        }
-                        self.rebuild_viewer_paths(cx);
-                    }
-                }
-                Err(message) => {
-                    self.selection_dialog_error = Some(message);
-                    cx.notify();
-                }
-            },
-            SelectionDialog::DeleteConfirm { directory, name } => {
-                self.dismiss_selection_dialog(window, cx);
-                if self.selection_album() == directory
-                    && matches!(
-                        &self.grid_selection_mode,
-                        GridSelectionMode::Viewer { name: active }
-                            | GridSelectionMode::Editor { name: active } if *active == name
-                    )
-                {
-                    self.exit_grid_selection_mode(cx);
-                }
-                let selections = self
-                    .album_selections(&directory)
-                    .into_iter()
-                    .filter(|selection| selection.name != name)
-                    .collect();
-                self.replace_album_selections(directory, selections, cx);
-            }
-        }
-    }
-
-    /// Key handling for the modal selection dialog: append/backspace editing
-    /// like the import new-folder input, Escape dismisses, Enter submits.
-    /// The overlay stops propagation for every key, so neither the root
-    /// plain-key listener nor the MainView keymap can react behind the dialog.
-    fn selection_dialog_key_down(
-        &mut self,
-        event: &gpui::KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "escape" => self.dismiss_selection_dialog(window, cx),
-            "enter" => self.submit_selection_dialog(window, cx),
-            "backspace" => {
-                if let Some(dialog) = self.mutable_selection_input() {
-                    dialog.pop();
-                    cx.notify();
-                }
-            }
-            _ => {
-                if let Some(text) = &event.keystroke.key_char {
-                    if text.contains('/') || text.contains('\\') {
-                        self.selection_dialog_error =
-                            Some("Selection names cannot contain “/” or “\\”.".to_owned());
-                        cx.notify();
-                    } else if !text.chars().any(|c| c.is_control())
-                        && let Some(dialog) = self.mutable_selection_input()
-                    {
-                        dialog.push_str(text);
-                        cx.notify();
-                    }
-                }
-            }
-        }
-    }
-
-    fn mutable_selection_input(&mut self) -> Option<&mut String> {
-        match &mut self.selection_dialog {
-            Some(SelectionDialog::Create { input }) => Some(input),
-            Some(SelectionDialog::Rename { input, .. }) => Some(input),
-            Some(SelectionDialog::DeleteConfirm { .. }) => None,
-            None => None,
-        }
-    }
-
-    fn viewer_selection_name(&self) -> Option<&str> {
-        match &self.grid_selection_mode {
-            GridSelectionMode::Viewer { name } => Some(name),
-            _ => None,
-        }
-    }
-
-    /// Distinct selection names across the merged listing whose per-leaf
-    /// selection has at least one member that still exists in the merged
-    /// listing, sorted.
-    fn merged_union_names(&self) -> Vec<String> {
-        let Some(RecursiveGridState {
-            root,
-            status: RecursiveGridStatus::Loaded(images),
-            ..
-        }) = &self.recursive_grid
-        else {
-            return Vec::new();
-        };
-        if *root != self.selected || self.selections.is_empty() {
-            return Vec::new();
-        }
-        let live: HashSet<&PathBuf> = images.paths.iter().collect();
-        let mut names = BTreeSet::new();
-        for path in &images.paths {
-            let Some(directory) = path.parent() else {
-                continue;
-            };
-            if let Some(selections) = self.selections.get(directory) {
-                for selection in selections {
-                    if selection.members.iter().any(|member| live.contains(member)) {
-                        names.insert(selection.name.as_str());
-                    }
-                }
-            }
-        }
-        names.into_iter().map(str::to_owned).collect()
-    }
-
-    /// `(name, shown, total, folders)` for the merged union viewer banner:
-    /// the union filter applied to the merged listing, and the number of
-    /// distinct folders the shown images come from.
-    fn merged_viewer_banner_state(&self) -> Option<(String, usize, usize, usize)> {
-        let name = self.viewer_selection_name()?.to_owned();
-        let shown = self.viewer_paths.as_ref().map(Vec::len).unwrap_or(0);
-        let total = self.selected_images_merged_total()?;
-        let folders = self
-            .viewer_paths
-            .as_ref()?
-            .iter()
-            .filter_map(|path| path.parent())
-            .collect::<HashSet<_>>()
-            .len();
-        Some((name, shown, total, folders))
-    }
-
-    fn selected_images_merged_total(&self) -> Option<usize> {
-        match &self.recursive_grid {
-            Some(RecursiveGridState {
-                root,
-                status: RecursiveGridStatus::Loaded(images),
-                ..
-            }) if *root == self.selected => Some(images.paths.len()),
-            _ => None,
-        }
-    }
-
-    /// `(name, shown, total)` for the viewer banner: members present in the
-    /// album's listing, out of the album's full listing.
-    fn viewer_banner_state(&self) -> Option<(String, usize, usize)> {
-        let name = self.viewer_selection_name()?.to_owned();
-        let shown = self.viewer_paths.as_ref().map(Vec::len).unwrap_or(0);
-        let total = self
-            .model
-            .loaded(self.selected)
-            .map(|contents| contents.images.len())
-            .unwrap_or(0);
-        Some((name, shown, total))
-    }
-
-    fn active_editor_name(&self) -> Option<&str> {
-        match &self.grid_selection_mode {
-            GridSelectionMode::Editor { name } => Some(name),
-            _ => None,
-        }
-    }
-
-    fn editor_member_set(&self) -> Option<HashSet<PathBuf>> {
-        let name = self.active_editor_name()?;
-        let directory = self.selection_album();
-        let selection = self
-            .selections
-            .get(&directory)?
-            .iter()
-            .find(|selection| selection.name == name)?;
-        Some(selection.members.iter().cloned().collect())
-    }
-
-    /// `(name, marked, total)` for the editor banner: members that exist in
-    /// the album's listing (dangling members are not counted), out of the
-    /// album's full listing.
-    fn editor_banner_state(&self) -> Option<(String, usize, usize)> {
-        let name = self.active_editor_name()?.to_owned();
-        let directory = self.selection_album();
-        let listing: HashSet<&PathBuf> = self
-            .model
-            .loaded(self.selected)
-            .map(|contents| contents.images.iter().collect())
-            .unwrap_or_default();
-        let selection = self
-            .selections
-            .get(&directory)?
-            .iter()
-            .find(|selection| selection.name == name)?;
-        let marked = selection
-            .members
-            .iter()
-            .filter(|member| listing.contains(member))
-            .count();
-        Some((name, marked, listing.len()))
-    }
-
-    /// Enters editor mode. Coming from viewer mode, the grid selection is
-    /// remapped from the filtered index space back onto the full listing.
-    fn enter_editor_mode(&mut self, name: String, cx: &mut Context<Self>) {
-        let from = self.viewer_paths.take();
-        self.grid_selection_mode = GridSelectionMode::Editor { name };
-        if let Some(from) = from {
-            let source = self
-                .model
-                .loaded(self.selected)
-                .map(|contents| contents.images.clone())
-                .unwrap_or_default();
-            self.saved_selection =
-                remap_image_selection_to_paths(&self.saved_selection, &from, &source);
-            if let MainView::Dir(_, selection) = &mut self.main_view {
-                *selection = remap_image_selection_to_paths(selection, &from, &source);
-            }
-        }
-        self.reset_grid_prediction();
-        cx.notify();
-    }
-
-    fn toggle_selection_membership(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(name) = self.active_editor_name().map(str::to_owned) else {
-            return;
-        };
-        let directory = self.selection_album();
-        let mut selections = self.album_selections(&directory);
-        let Some(selection) = selections
-            .iter_mut()
-            .find(|selection| selection.name == name)
-        else {
-            return;
-        };
-        if selection.members.contains(&path) {
-            selection.members.retain(|member| *member != path);
-        } else {
-            selection.members.push(path);
-        }
-        self.replace_album_selections(directory, selections, cx);
-        cx.notify();
-    }
-
-    /// The image a Space press would toggle: the focused grid tile while the
-    /// editor is active on the grid.
-    fn editor_focused_path(&self) -> Option<PathBuf> {
-        if !matches!(self.main_view, MainView::Dir(..))
-            || self.directory_view_mode != DirectoryViewMode::Grid
-        {
-            return None;
-        }
-        self.active_editor_name()?;
-        let focused = match &self.main_view {
-            MainView::Dir(_, selection) => selection.focused?,
-            MainView::Image(_) => return None,
-        };
-        self.selected_images().get(focused).cloned()
-    }
-
-    fn enter_viewer_mode(&mut self, name: String, cx: &mut Context<Self>) {
-        self.grid_selection_mode = GridSelectionMode::Viewer { name };
-        self.rebuild_viewer_paths(cx);
-        cx.notify();
-    }
-
-    /// Leaves viewer/editor mode. The listing's index space changes with the
-    /// filter, so the grid selection is reset rather than remapped.
-    fn exit_grid_selection_mode(&mut self, cx: &mut Context<Self>) {
-        if self.grid_selection_mode == GridSelectionMode::Default {
-            return;
-        }
-        self.grid_selection_mode = GridSelectionMode::Default;
-        self.viewer_paths = None;
-        self.saved_selection = ImageSelection::default();
-        if let MainView::Dir(_, selection) = &mut self.main_view {
-            *selection = ImageSelection::default();
-        }
-        self.reset_grid_prediction();
-        cx.notify();
-    }
-
-    /// Recomputes the filtered viewer listing from the UNDERLYING source
-    /// listing — never `selected_images()`, which returns `viewer_paths`
-    /// itself in viewer mode and would re-filter the filtered list. Both the
-    /// live grid selection and `saved_selection` are remapped onto the new
-    /// index space by path.
-    fn rebuild_viewer_paths(&mut self, cx: &mut Context<Self>) {
-        let Some(name) = self.viewer_selection_name().map(str::to_owned) else {
-            return;
-        };
-        let directory = self.selection_album();
-        let merged = self.recursive_grid.is_some();
-        let members: HashSet<PathBuf> = self
-            .album_selections(&directory)
-            .iter()
-            .find(|selection| selection.name == name)
-            .map(|selection| selection.members.iter().cloned().collect())
-            .unwrap_or_default();
-        // In merged mode the source must be read from the recursive listing
-        // EXPLICITLY: `selected_images()` would return the OLD union's
-        // `viewer_paths` here, and switching unions would show their
-        // intersection instead of the target union.
-        let source = if merged {
-            match &self.recursive_grid {
-                Some(RecursiveGridState {
-                    root,
-                    status: RecursiveGridStatus::Loaded(images),
-                    ..
-                }) if *root == self.selected => images.paths.clone(),
-                _ => Vec::new(),
-            }
-        } else {
-            self.model
-                .loaded(self.selected)
-                .map(|contents| contents.images.clone())
-                .unwrap_or_default()
-        };
-        let from = self.viewer_paths.take().unwrap_or_else(|| source.clone());
-        let per_directory = merged;
-        let filtered: Vec<PathBuf> = source
-            .iter()
-            .filter(|path| {
-                if per_directory {
-                    // Union: check against the selection named `name` in the
-                    // image's own directory, not one fixed album.
-                    path.parent()
-                        .and_then(|directory| self.selections.get(directory))
-                        .and_then(|selections| {
-                            selections.iter().find(|selection| selection.name == name)
-                        })
-                        .is_some_and(|selection| selection.members.contains(*path))
-                } else {
-                    members.contains(*path)
-                }
-            })
-            .cloned()
-            .collect();
-        self.viewer_paths = Some(filtered.clone());
-        self.saved_selection =
-            remap_image_selection_to_paths(&self.saved_selection, &from, &filtered);
-        if let MainView::Dir(_, selection) = &mut self.main_view {
-            *selection = remap_image_selection_to_paths(selection, &from, &filtered);
-        }
-        self.reset_grid_prediction();
-        cx.notify();
-    }
-
-    /// The toolbar group for persistent album selections: one swatch button
-    /// per selection, the `+` (named) and `+ Quick` creation buttons, and the
-    /// overflow entry beyond `SELECTIONS_TOOLBAR_LIMIT`. In the merged
-    /// (recursive) view it renders the union names with viewer toggling only.
-    fn render_selections_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // In the merged (recursive) view the toolbar shows the union of the
-        // same-named per-leaf selections across the merged listing, with
-        // viewer toggling only: no creation, no overflow, no context menu.
-        let merged = self.recursive_grid.is_some();
-        let directory = self.selection_album();
-        let album: Vec<catalog::selections::AlbumSelection> = if merged {
-            self.merged_union_names()
-                .into_iter()
-                .map(|name| catalog::selections::AlbumSelection {
-                    name,
-                    members: Vec::new(),
-                    created_at: String::new(),
-                })
-                .collect()
-        } else {
-            self.album_selections(&directory)
-        };
-        let overflow = if merged {
-            0
-        } else {
-            album.len().saturating_sub(SELECTIONS_TOOLBAR_LIMIT)
-        };
-        let visible = if merged {
-            album.len()
-        } else {
-            album.len().min(SELECTIONS_TOOLBAR_LIMIT)
-        };
-        let group = div()
-            .flex()
-            .items_center()
-            .mr_3()
-            .rounded_sm()
-            .bg(rgb(0x252932))
-            .children((0..visible).map(|index| {
-                let selection = &album[index];
-                let directory = directory.clone();
-                let name = selection.name.clone();
-                let selector_name = selection.name.clone();
-                let active = matches!(
-                    &self.grid_selection_mode,
-                    GridSelectionMode::Viewer { name: active } | GridSelectionMode::Editor { name: active }
-                        if *active == selection.name
-                );
-                div()
-                    .id(("album-selection", index))
-                    .debug_selector(move || format!("#album-selection-{selector_name}"))
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(if active { 0x36547a } else { 0x30343d }))
-                    .hover(|this| this.bg(rgb(0x3b4658)))
-                    .cursor_pointer()
-                    .child(if active {
-                        div()
-                            .size(px(10.0))
-                            .flex_shrink_0()
-                            .rounded_xs()
-                            .bg(rgb(0x9db8dd))
-                    } else {
-                        div()
-                            .size(px(10.0))
-                            .flex_shrink_0()
-                            .rounded_xs()
-                            .border_1()
-                            .border_color(rgb(0x8d96a5))
-                    })
-                    .child(
-                        div()
-                            .max_w(px(120.0))
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(0xe1e5ec))
-                            .child(selection.name.clone()),
-                    )
-                    .on_click({
-                        let click_name = name.clone();
-                        cx.listener(move |this, _, window, cx| {
-                        let viewing_this = matches!(
-                            &this.grid_selection_mode,
-                            GridSelectionMode::Viewer { name: active } if *active == click_name
-                        );
-                        if viewing_this {
-                            this.exit_grid_selection_mode(cx);
-                        } else {
-                            this.enter_viewer_mode(click_name.clone(), cx);
-                        }
-                        // The listing is keyboard-navigable after the click:
-                        // hand focus back to the grid instead of leaving it
-                        // on the toolbar swatch.
-                        window.focus(&this.main_focus);
-                        })
-                    })
-                    .when(!merged, |this| {
-                        this.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.selection_context_menu = Some(SelectionContextMenu {
-                                    directory: directory.clone(),
-                                    name: name.clone(),
-                                    position: (
-                                        f32::from(event.position.x),
-                                        f32::from(event.position.y),
-                                    ),
-                                });
-                                this.selections_menu_open = false;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                    })
-            }))
-            .when(overflow > 0, |this| {
-                this.child(
-                    div()
-                        .id("more-selections")
-                        .debug_selector(|| "#more-selections".to_owned())
-                        .tab_index(0)
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0x30343d))
-                        .hover(|this| this.bg(rgb(0x3b4658)))
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(rgb(0xe1e5ec))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                        )
-                        .child(format!("{overflow} more"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.selections_menu_open = !this.selections_menu_open;
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!merged, |this| {
-                this.child(
-                    div()
-                        .id("add-selection")
-                        .debug_selector(|| "#add-selection".to_owned())
-                        .tab_index(0)
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0x30343d))
-                        .hover(|this| this.bg(rgb(0x3b4658)))
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(rgb(0xe1e5ec))
-                        .child("+")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.selections_menu_open = false;
-                            this.open_selection_dialog(
-                                SelectionDialog::Create {
-                                    input: String::new(),
-                                },
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    div()
-                        .id("quick-add-selection")
-                        .debug_selector(|| "#quick-add-selection".to_owned())
-                        .tab_index(0)
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0x30343d))
-                        .hover(|this| this.bg(rgb(0x3b4658)))
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(rgb(0xe1e5ec))
-                        .child("Quick +")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.selections_menu_open = false;
-                            if !this.selections_loaded {
-                                this.settings_status =
-                                    Some("Loading selections; try again shortly.".to_owned());
-                                cx.notify();
-                                return;
-                            }
-                            let directory = this.selection_album();
-                            let name = this.auto_selection_name(&directory);
-                            let mut selections = this.album_selections(&directory);
-                            selections.push(catalog::selections::AlbumSelection {
-                                name: name.clone(),
-                                members: Vec::new(),
-                                created_at: chrono_now_string(),
-                            });
-                            this.replace_album_selections(directory, selections, cx);
-                            this.enter_editor_mode(name.clone(), cx);
-                            this.settings_status = Some(format!("Created selection “{name}”."));
-                            cx.notify();
-                        })),
-                )
-            });
-        Some(group.into_any_element())
-    }
-
-    fn render_selection_context_menu(
-        &self,
-        menu: &SelectionContextMenu,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let viewport = window.viewport_size();
-        let left = menu
-            .position
-            .0
-            .min((f32::from(viewport.width) - 190.0).max(0.0));
-        let top = menu
-            .position
-            .1
-            .min((f32::from(viewport.height) - 106.0).max(0.0));
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(180.0))
-            .rounded_md()
-            .bg(rgb(0x252932))
-            .border_1()
-            .border_color(rgb(0x52749a))
-            .p_1()
-            .child(
-                div()
-                    .id("selection-menu-edit")
-                    .debug_selector(|| "#selection-menu-edit".to_owned())
-                    .h(px(28.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_sm()
-                    .hover(|this| this.bg(rgb(0x3b4658)))
-                    .child("Edit")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            let pending = this.selection_context_menu.take();
-                            if let Some(menu) = pending {
-                                this.enter_editor_mode(menu.name, cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("selection-menu-rename")
-                    .debug_selector(|| "#selection-menu-rename".to_owned())
-                    .h(px(28.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_sm()
-                    .hover(|this| this.bg(rgb(0x3b4658)))
-                    .child("Rename…")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            let pending = this.selection_context_menu.take();
-                            if let Some(menu) = pending {
-                                this.open_selection_dialog(
-                                    SelectionDialog::Rename {
-                                        directory: menu.directory,
-                                        name: menu.name.clone(),
-                                        input: menu.name,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("selection-menu-delete")
-                    .debug_selector(|| "#selection-menu-delete".to_owned())
-                    .h(px(28.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_sm()
-                    .hover(|this| this.bg(rgb(0x3b4658)))
-                    .child("Delete…")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            let pending = this.selection_context_menu.take();
-                            if let Some(menu) = pending {
-                                this.open_selection_dialog(
-                                    SelectionDialog::DeleteConfirm {
-                                        directory: menu.directory,
-                                        name: menu.name,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Overflow menu for albums with more selections than the toolbar shows.
-    /// Lists the selections beyond the toolbar cap in a scrollable list with a
-    /// visible scrollbar thumb.
-    fn render_selections_overflow_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let merged = self.recursive_grid.is_some();
-        let directory = self.selection_album();
-        let count = if merged {
-            self.merged_union_names()
-                .len()
-                .saturating_sub(SELECTIONS_TOOLBAR_LIMIT)
-        } else {
-            self.album_selections(&directory)
-                .len()
-                .saturating_sub(SELECTIONS_TOOLBAR_LIMIT)
-        };
-        let overflow = count;
-        let list_height = px((count as f32 * 30.0).min(300.0));
-        let title = if merged {
-            format!("{overflow} more unions in this view")
-        } else {
-            format!("{overflow} more in this album")
-        };
-        div()
-            .absolute()
-            // Anchored below the header so it never covers the toolbar
-            // button that toggles it (clicking the button again must close).
-            .top(px(74.0))
-            .right(px(8.0))
-            .w(px(300.0))
-            .rounded_md()
-            .bg(rgb(0x252932))
-            .border_1()
-            .border_color(rgb(0x52749a))
-            .p_2()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            )
-            .child(
-                div()
-                    .mb_2()
-                    .text_sm()
-                    .text_color(rgb(0xaeb4bf))
-                    .child(title),
-            )
-            .child(
-                uniform_list(
-                    "selections-overflow-list",
-                    count,
-                    cx.processor(Self::render_selections_overflow_rows),
-                )
-                .h(list_height)
-                .track_scroll(self.selections_menu_scroll.clone())
-                .with_sizing_behavior(ListSizingBehavior::Auto),
-            )
-            .child(self.render_scrollbar(
-                "selections-menu-scrollbar",
-                ScrollbarTarget::SelectionsMenu,
-                &self.selections_menu_scroll,
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    fn render_selections_overflow_rows(
-        &mut self,
-        rows: Range<usize>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let merged = self.recursive_grid.is_some();
-        let directory = self.selection_album();
-        let album: Vec<catalog::selections::AlbumSelection> = if merged {
-            self.merged_union_names()
-                .into_iter()
-                .skip(SELECTIONS_TOOLBAR_LIMIT)
-                .map(|name| catalog::selections::AlbumSelection {
-                    name,
-                    members: Vec::new(),
-                    created_at: String::new(),
-                })
-                .collect()
-        } else {
-            self.album_selections(&directory)
-                .into_iter()
-                .skip(SELECTIONS_TOOLBAR_LIMIT)
-                .collect()
-        };
-        rows.filter_map(|index| {
-            let selection = album.get(index)?;
-            let view_selector = selection.name.clone();
-            let rename_directory = directory.clone();
-            let rename_name = selection.name.clone();
-            let delete_directory = directory.clone();
-            let delete_name = selection.name.clone();
-            let rename_selector = selection.name.clone();
-            let delete_selector = selection.name.clone();
-            let view_row = merged.then(|| {
-                let name = selection.name.clone();
-                div()
-                    .id(("selection-overflow-view", index))
-                    .debug_selector(move || format!("#selection-overflow-view-{view_selector}"))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(0x30343d))
-                    .hover(|this| this.bg(rgb(0x3b4658)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("View")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.selections_menu_open = false;
-                            this.enter_viewer_mode(name.clone(), cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-            });
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(30.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(selection.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .children(view_row)
-                            .when(!merged, |this| {
-                                this.child(
-                                    div()
-                                        .id(("selection-overflow-rename", index))
-                                        .debug_selector(move || {
-                                            format!("#selection-overflow-rename-{rename_selector}")
-                                        })
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(0x30343d))
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .child("Rename")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                move |this, _: &MouseDownEvent, window, cx| {
-                                                    this.selections_menu_open = false;
-                                                    this.open_selection_dialog(
-                                                        SelectionDialog::Rename {
-                                                            directory: rename_directory.clone(),
-                                                            name: rename_name.clone(),
-                                                            input: rename_name.clone(),
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                },
-                                            ),
-                                        ),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(("selection-overflow-delete", index))
-                                    .debug_selector(move || {
-                                        format!("#selection-overflow-delete-{delete_selector}")
-                                    })
-                                    .ml_1()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x30343d))
-                                    .hover(|this| this.bg(rgb(0x3b4658)))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .child("Delete")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                            this.selections_menu_open = false;
-                                            this.open_selection_dialog(
-                                                SelectionDialog::DeleteConfirm {
-                                                    directory: delete_directory.clone(),
-                                                    name: delete_name.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            )
-        })
-        .collect()
-    }
-
-    fn render_selection_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(dialog) = self.selection_dialog.as_ref() else {
-            return div().into_any_element();
-        };
-        let (title, hint, input, submit_label) = match dialog {
-            SelectionDialog::Create { input } => (
-                "Create selection",
-                "Name the selection for this album.".to_owned(),
-                Some(input),
-                "Create",
-            ),
-            SelectionDialog::Rename { name, input, .. } => (
-                "Rename selection",
-                format!("Enter a new name for “{name}”."),
-                Some(input),
-                "Rename",
-            ),
-            SelectionDialog::DeleteConfirm { name, .. } => (
-                "Delete selection",
-                format!(
-                    "Delete “{name}” from this album? Its member list is removed. This cannot be undone."
-                ),
-                None,
-                "Delete",
-            ),
-        };
-        let panel = div()
-            .w(px(560.0))
-            .p_5()
-            .rounded_md()
-            .bg(rgb(0x252932))
-            .border_1()
-            .border_color(rgb(0x52749a))
-            .child(div().text_lg().mb_3().child(title))
-            .child(div().mb_3().text_color(rgb(0xaeb4bf)).child(hint))
-            .when_some(input, |panel, input| {
-                panel.child(
-                    div()
-                        .id("selection-name-input")
-                        .debug_selector(|| "#selection-name-input".to_owned())
-                        .track_focus(&self.selection_dialog_focus)
-                        .p_3()
-                        .mb_3()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(0x6d91b8))
-                        .bg(rgb(0x10131a))
-                        .child(if input.is_empty() {
-                            "Selection name".to_owned()
-                        } else {
-                            input.clone()
-                        }),
-                )
-            })
-            .when_some(self.selection_dialog_error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .mb_3()
-                        .text_sm()
-                        .text_color(rgb(0xe0a1a1))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("selection-dialog-cancel")
-                            .debug_selector(|| "#selection-dialog-cancel".to_owned())
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x30343d))
-                            .hover(|this| this.bg(rgb(0x3b4658)))
-                            .cursor_pointer()
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dismiss_selection_dialog(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("selection-dialog-submit")
-                            .debug_selector(|| "#selection-dialog-submit".to_owned())
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x36547a))
-                            .hover(|this| this.bg(rgb(0x46658c)))
-                            .cursor_pointer()
-                            .child(submit_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_selection_dialog(window, cx);
-                            })),
-                    ),
-            );
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::rgba(0x000000aa))
-            .track_focus(&self.selection_dialog_focus)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                this.selection_dialog_key_down(event, window, cx);
-                cx.stop_propagation();
-            }))
-            .child(panel)
-            .into_any_element()
     }
 
     fn set_subtree_hidden(&mut self, path: PathBuf, hidden: bool, cx: &mut Context<Self>) {
@@ -10028,6 +7751,21 @@ impl PictureBrowser {
     /// binding claimed, and the inputs stop propagation for keys they
     /// consume. Add further plain-letter shortcuts here, not to
     /// `bind_picture_browser_keys`.
+    fn has_active_overlay(&self) -> bool {
+        self.album_move.dialog.is_some()
+            || self.selection_dialog.is_some()
+            || self.settings_draft.is_some()
+            || self.lightroom_import_dialog.is_some()
+            || self.people_operation_dialog.is_some()
+            || self.import_view.report.is_some()
+            || self.show_cache_statistics
+            || self.show_file_menu
+            || self.show_view_menu
+            || self.path_context_menu.is_some()
+            || self.selection_context_menu.is_some()
+            || self.selections_menu_open
+    }
+
     fn handle_plain_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -10035,6 +7773,28 @@ impl PictureBrowser {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        // Space toggles the focused image's membership while the editor is
+        // active. The root listener has no focus guard, so every modal and
+        // floating menu must gate this branch: otherwise Space mutates
+        // membership behind, e.g., the settings dialog. The focus check also
+        // keeps Space from double-firing when a focusable toolbar control
+        // holds keyboard focus (its own key-up handler activates it).
+        let modal_open = self.has_active_overlay();
+        let undo_modifier = if cfg!(target_os = "macos") {
+            keystroke.modifiers.platform && !keystroke.modifiers.control
+        } else {
+            keystroke.modifiers.control && !keystroke.modifiers.platform
+        };
+        if undo_modifier
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && keystroke.key == "z"
+            && !modal_open
+            && self.people_triage.is_some()
+        {
+            self.undo_people_decision_batch(cx);
+            return;
+        }
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
             || keystroke.modifiers.platform
@@ -10042,22 +7802,9 @@ impl PictureBrowser {
         {
             return;
         }
-        // Space toggles the focused image's membership while the editor is
-        // active. The root listener has no focus guard, so every modal and
-        // floating menu must gate this branch: otherwise Space mutates
-        // membership behind, e.g., the settings dialog. The focus check also
-        // keeps Space from double-firing when a focusable toolbar control
-        // holds keyboard focus (its own key-up handler activates it).
-        let modal_open = self.album_move.dialog.is_some()
-            || self.selection_dialog.is_some()
-            || self.settings_draft.is_some()
-            || self.lightroom_import_dialog.is_some()
-            || self.show_cache_statistics
-            || self.show_file_menu
-            || self.show_view_menu
-            || self.path_context_menu.is_some()
-            || self.selection_context_menu.is_some()
-            || self.selections_menu_open;
+        if keystroke.key == "escape" && self.dismiss_top_overlay(cx) {
+            return;
+        }
         let grid_has_focus = window
             .focused(cx)
             .is_some_and(|handle| handle == self.main_focus);
@@ -10096,7 +7843,7 @@ impl PictureBrowser {
                 _ => {}
             }
         }
-        if keystroke.key == "d" {
+        if keystroke.key == "d" && !modal_open {
             self.toggle_developed(&ToggleDeveloped, window, cx);
         }
     }
@@ -10468,685 +8215,6 @@ impl PictureBrowser {
         self.grid_selection_mode = GridSelectionMode::Default;
         self.viewer_paths = None;
         cx.notify();
-    }
-
-    /// Opens the face-review triage work queue for one person (Stage 4a).
-    fn open_people_triage(&mut self, person_id: i64, person_name: String, cx: &mut Context<Self>) {
-        self.begin_people_triage(
-            Some(person_id),
-            Some(person_name),
-            TriageQueueSource::Person,
-            cx,
-        );
-    }
-
-    /// Opens the whole-library review queue (the People mode's front
-    /// surface, mockup people-b): suggested faces across every person.
-    fn open_people_review_queue(&mut self, cx: &mut Context<Self>) {
-        self.begin_people_triage(None, None, TriageQueueSource::ReviewQueue, cx);
-    }
-
-    fn begin_people_triage(
-        &mut self,
-        person_id: Option<i64>,
-        person_name: Option<String>,
-        source: TriageQueueSource,
-        cx: &mut Context<Self>,
-    ) {
-        self.scheduler.clear_scope(TRIAGE_SCOPE);
-        // The triage lives inside People mode; a lingering person filter
-        // would keep the person header over it.
-        self.person_grid_generation = self.person_grid_generation.wrapping_add(1);
-        self.person_grid_cancelled.store(true, Ordering::Release);
-        self.person_grid = None;
-        self.people_triage_generation = self.people_triage_generation.wrapping_add(1);
-        self.people_triage_cancelled.store(true, Ordering::Release);
-        self.people_triage_cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled = self.people_triage_cancelled.clone();
-        let generation = self.people_triage_generation;
-        let root = self.settings.root.clone();
-        self.people_triage = Some(PeopleTriageState {
-            person_id,
-            person_name: person_name.clone(),
-            faces: Vec::new(),
-            cursor: 0,
-            switcher: Vec::new(),
-        });
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            // The page query consumes root/cancelled; the switcher gets its
-            // own clones.
-            let switcher_root = root.clone();
-            let switcher_cancelled = cancelled.clone();
-            let page = cx.background_executor().spawn(async move {
-                match source {
-                    TriageQueueSource::Person => {
-                        let page = catalog::people::list_person_faces_page_cancellable(
-                            &root,
-                            person_id.unwrap_or(0),
-                            None,
-                            0,
-                            500,
-                            cancelled.clone(),
-                        )?;
-                        Ok(catalog::people::FaceReviewPage {
-                            items: page
-                                .items
-                                .into_iter()
-                                .filter(|face| {
-                                    face.kind == catalog::people::FaceAssignmentKind::Suggested
-                                })
-                                .collect(),
-                            total: page.total,
-                            offset: page.offset,
-                        })
-                    }
-                    TriageQueueSource::ReviewQueue => {
-                        catalog::people::list_review_queue_page_cancellable(
-                            &root,
-                            None,
-                            0,
-                            500,
-                            cancelled.clone(),
-                        )
-                    }
-                }
-            });
-            // The rail's PEOPLE switcher lists everyone with pending
-            // suggestions, most first.
-            let switcher = cx.background_executor().spawn(async move {
-                catalog::people::list_people_page_sorted_cancellable(
-                    &switcher_root,
-                    None,
-                    catalog::people::PeopleSort::Review,
-                    0,
-                    40,
-                    HashMap::new(),
-                    switcher_cancelled,
-                )
-                .map(|page| {
-                    page.items
-                        .iter()
-                        .filter(|person| person.suggested_faces > 0)
-                        .map(|person| PeopleSwitcherEntry {
-                            person_id: person.id,
-                            name: person.name.clone(),
-                            suggested: person.suggested_faces.max(0) as u64,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-            });
-            let (page, switcher) = futures::future::join(page, switcher).await;
-            this.update(cx, |this, cx| {
-                if this.people_triage_generation != generation {
-                    return;
-                }
-                let Some(triage) = &mut this.people_triage else {
-                    return;
-                };
-                if let Ok(page) = page {
-                    triage.faces = page.items;
-                    triage.cursor = 0;
-                }
-                triage.switcher = switcher;
-                // Request the current face's crop now that the queue is
-                // loaded (the scope was cleared on entry).
-                this.refresh_triage_scope(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Leaves triage and rebuilds the people pages (counts changed). Returns
-    /// to the triaged person's page when it still exists.
-    fn exit_people_triage(&mut self, cx: &mut Context<Self>) {
-        self.scheduler.clear_scope(TRIAGE_SCOPE);
-        let person_id = self
-            .people_triage
-            .as_ref()
-            .and_then(|triage| triage.person_id);
-        self.people_triage_generation = self.people_triage_generation.wrapping_add(1);
-        self.people_triage_cancelled.store(true, Ordering::Release);
-        self.people_triage = None;
-        self.scheduler.clear_scope(TRIAGE_SCOPE);
-        if let Some(person_id) = person_id {
-            self.selected_person = Some(person_id);
-            self.people_special_page = None;
-            self.people_page = 0;
-        }
-        self.refresh_people_page(cx);
-        cx.notify();
-    }
-
-    /// Applies one decision to the triage's current face and advances. The
-    /// decision goes through the same batch pipeline the grid review uses.
-    fn decide_triage_current(&mut self, decision: PeopleDecision, cx: &mut Context<Self>) {
-        let Some(triage) = &self.people_triage else {
-            return;
-        };
-        let Some(face) = triage.current() else {
-            return;
-        };
-        let decisions = vec![(face.face_id, face.person_id, decision)];
-        let applied = self.apply_people_decision_batch(decisions, cx);
-        let Some(triage) = &mut self.people_triage else {
-            return;
-        };
-        if applied {
-            triage.cursor += 1;
-            self.refresh_triage_scope(cx);
-        }
-        cx.notify();
-    }
-
-    /// Moves the triage cursor within the loaded page (TriageLeft/Right).
-    fn move_triage_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(triage) = &mut self.people_triage else {
-            return;
-        };
-        let next = triage.cursor as isize + delta;
-        triage.cursor = next.clamp(0, triage.faces.len() as isize) as usize;
-        self.refresh_triage_scope(cx);
-        cx.notify();
-    }
-
-    /// Jumps the triage cursor to a filmstrip face (click UP NEXT).
-    fn jump_triage_cursor(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(triage) = &mut self.people_triage else {
-            return;
-        };
-        if index >= triage.faces.len() || index == triage.cursor {
-            return;
-        }
-        triage.cursor = index;
-        self.refresh_triage_scope(cx);
-        cx.notify();
-    }
-
-    /// Replaces the triage render scope with the current face's crop; called
-    /// after the main-view match (the directory arm borrows `&self`).
-    fn refresh_triage_scope(&mut self, cx: &mut Context<Self>) {
-        let Some(triage) = &self.people_triage else {
-            return;
-        };
-        let mut request = triage
-            .current()
-            .map(|face| {
-                (
-                    face.path.clone(),
-                    RenderVariant::face_crop(face.face_id, face.bounds, 640),
-                    JobPriority::INTERACTIVE,
-                )
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        // The UP NEXT filmstrip previews the following faces at thumbnail
-        // size.
-        let upcoming: Vec<(PathBuf, RenderVariant)> = triage
-            .faces
-            .iter()
-            .skip(triage.cursor + 1)
-            .take(8)
-            .map(|face| {
-                (
-                    face.path.clone(),
-                    RenderVariant::face_crop(face.face_id, face.bounds, 128),
-                )
-            })
-            .collect();
-        for (path, variant) in upcoming {
-            request.push((path, variant, JobPriority::INTERACTIVE));
-        }
-        self.replace_render_scope(TRIAGE_SCOPE, request, cx);
-    }
-
-    fn render_people_triage(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(triage) = &self.people_triage else {
-            return div().into_any_element();
-        };
-        let remaining = triage.remaining();
-        let current_index = triage.cursor;
-        let current = triage.current().cloned();
-        let in_flight = !self.pending_people_decisions.is_empty();
-        let decision_error = self.people_decision_error.clone();
-        let mut center = div().flex().flex_col().items_center().justify_center();
-        if let Some(face) = current {
-            let confidence = face
-                .confidence
-                .map(|value| format!("{}%", (value * 100.0).round() as i64))
-                .unwrap_or_else(|| "—".to_owned());
-            let file_name = face.path.file_name().map_or_else(
-                || face.path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            let identity = self.render_identity_for(&face.path);
-            let crop_variant = RenderVariant::face_crop(face.face_id, face.bounds, 640);
-            let state = self
-                .thumbnails
-                .state_for_variant(&face.path, identity, crop_variant);
-            let face_image = match state {
-                PreviewState::Loaded(preview) => img(preview.image.clone())
-                    .debug_selector(|| "#triage-face-image".to_owned())
-                    .max_w_full()
-                    .max_h_full()
-                    .into_any_element(),
-                PreviewState::Error(_) => div()
-                    .text_sm()
-                    .text_color(rgb(ui::TEXT_DIM))
-                    .child("Could not render this face")
-                    .into_any_element(),
-                _ => div().text_sm().child("Loading…").into_any_element(),
-            };
-            center = center
-                .child(
-                    div()
-                        .max_w(px(560.0))
-                        .max_h(px(560.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .bg(rgb(ui::CANVAS_DEEP))
-                        .child(face_image),
-                )
-                .child(
-                    div()
-                        .mt_3()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(rgb(ui::TEXT_DIM))
-                        .child(
-                            div()
-                                .text_color(rgb(ui::SUCCESS))
-                                .child(match &face.person_name {
-                                    Some(name) => format!("suggested {name} · {confidence}"),
-                                    None => format!("suggested · {confidence}"),
-                                }),
-                        )
-                        .child(div().max_w(px(520.0)).truncate().child(file_name)),
-                )
-                .child(
-                    div()
-                        .mt_4()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            ui::button("triage-reject", "Reject — N", ui::ButtonVariant::Danger)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
-                                    this.decide_triage_current(PeopleDecision::Reject, cx);
-                                })),
-                        )
-                        .child(
-                            ui::button(
-                                "triage-not-a-face",
-                                "Not a face — E",
-                                ui::ButtonVariant::Default,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
-                                    this.decide_triage_current(PeopleDecision::NotFace, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::button("triage-accept", "Accept — Y", ui::ButtonVariant::Primary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
-                                    this.decide_triage_current(PeopleDecision::Confirm, cx);
-                                })),
-                        ),
-                );
-        } else {
-            center = center.child(
-                div()
-                    .p_6()
-                    .text_sm()
-                    .text_color(rgb(ui::TEXT_DIM))
-                    .child("No more suggestions for this person."),
-            );
-        }
-        let decision_error_line = decision_error.map(|error| {
-            div()
-                .mt_2()
-                .text_xs()
-                .text_color(rgb(0xf2b8b5))
-                .child(error.to_string())
-        });
-        div()
-            .id("people-triage")
-            .debug_selector(|| "#people-triage".to_owned())
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .bg(rgb(ui::CANVAS_DEEP))
-            .child({
-                div()
-                    .w(px(220.0))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(ui::PANEL_SUNK))
-                    .border_r_1()
-                    .border_color(rgb(ui::BORDER))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(ui::BORDER))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::TEXT_EMPHASIS))
-                                    .child("Triage queue"),
-                            )
-                            .child(
-                                div().mt_1().text_xs().text_color(rgb(ui::TEXT_DIM)).child(
-                                    format!("{} remaining {}", remaining, triage.scope_label()),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .mt_2()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        ui::button(
-                                            "triage-exit",
-                                            "Exit triage — Esc",
-                                            ui::ButtonVariant::Subtle,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.exit_people_triage(cx);
-                                            }),
-                                        ),
-                                    )
-                                    .when_some(triage.person_id, |this, person_id| {
-                                        this.child(
-                                            ui::button(
-                                                "triage-browse-person",
-                                                "Browse photos",
-                                                ui::ButtonVariant::Default,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let name = this
-                                                        .people_triage
-                                                        .as_ref()
-                                                        .and_then(|triage| {
-                                                            triage.person_name.clone()
-                                                        })
-                                                        .unwrap_or_default();
-                                                    this.open_person_grid(person_id, name, cx);
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            ui::button(
-                                                "triage-manage-person",
-                                                "Manage faces",
-                                                ui::ButtonVariant::Subtle,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.scheduler.clear_scope(TRIAGE_SCOPE);
-                                                    this.people_triage_generation = this
-                                                        .people_triage_generation
-                                                        .wrapping_add(1);
-                                                    this.people_triage_cancelled
-                                                        .store(true, Ordering::Release);
-                                                    this.people_triage = None;
-                                                    this.selected_person = Some(person_id);
-                                                    this.people_special_page = None;
-                                                    this.people_page = 0;
-                                                    this.refresh_people_page(cx);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        ui::button(
-                                            "triage-all-people",
-                                            "All people",
-                                            ui::ButtonVariant::Subtle,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.scheduler.clear_scope(TRIAGE_SCOPE);
-                                                this.people_triage_generation =
-                                                    this.people_triage_generation.wrapping_add(1);
-                                                this.people_triage_cancelled
-                                                    .store(true, Ordering::Release);
-                                                this.people_triage = None;
-                                                this.selected_person = None;
-                                                this.selected_person_name = None;
-                                                this.people_special_page = None;
-                                                this.people_page = 0;
-                                                this.refresh_people_page(cx);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .when_some(decision_error_line, |this, line| this.child(line)),
-                    )
-                    .when(!triage.switcher.is_empty(), |rail| {
-                        rail.child(
-                            div()
-                                .px_3()
-                                .pt_2()
-                                .pb_1()
-                                .text_xs()
-                                .text_color(rgb(ui::TEXT_FAINT))
-                                .child("PEOPLE"),
-                        )
-                        .child(
-                            div()
-                                .id("triage-switcher-list")
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .flex_col()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.triage_switcher_scroll)
-                                .children(triage.switcher.iter().enumerate().map(
-                                    |(index, entry)| {
-                                        let entry_id = entry.person_id;
-                                        let entry_name = entry.name.clone();
-                                        let active = triage.person_id == Some(entry_id);
-                                        div()
-                                            .id(("triage-switcher", index))
-                                            .debug_selector(move || {
-                                                format!("#triage-switcher-{}", entry.person_id)
-                                            })
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .text_sm()
-                                            .cursor_pointer()
-                                            .when(active, |this| this.bg(rgb(ui::ACCENT_SURFACE)))
-                                            .when(!active, |this| {
-                                                this.hover(|this| this.bg(rgb(ui::DEFAULT_SURFACE)))
-                                            })
-                                            .text_color(rgb(if active {
-                                                ui::TEXT_EMPHASIS
-                                            } else {
-                                                ui::TEXT_DIM
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .child(entry.name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_xs()
-                                                            .text_color(rgb(ui::TEXT_FAINT))
-                                                            .child(format!("{}", entry.suggested)),
-                                                    ),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_people_triage(
-                                                    entry_id,
-                                                    entry_name.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                    },
-                                )),
-                        )
-                    })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_xs()
-                            .text_color(rgb(ui::TEXT_FAINT))
-                            .child(if in_flight {
-                                "saving review…"
-                            } else {
-                                "decisions save immediately"
-                            }),
-                    )
-            })
-            .child(
-                div()
-                    .id("people-triage-surface")
-                    .debug_selector(|| "#people-triage-surface".to_owned())
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .track_focus(&self.people_grid_focus)
-                    .key_context("PeopleTriage")
-                    .on_action(cx.listener(|this, _: &TriageExit, _, cx| {
-                        this.exit_people_triage(cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &TriageLeft, _, cx| {
-                        this.move_triage_cursor(-1, cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &TriageRight, _, cx| {
-                        this.move_triage_cursor(1, cx);
-                    }))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        window.focus(&this.people_grid_focus);
-                        cx.notify();
-                    }))
-                    .child(center),
-            )
-            .when(!triage.faces.is_empty(), |this| {
-                this.child(
-                    // UP NEXT (mockup people-b): the following faces at
-                    // thumbnail size; clicking one jumps to it.
-                    div()
-                        .id("triage-filmstrip")
-                        .debug_selector(|| "#triage-filmstrip".to_owned())
-                        .w(px(150.0))
-                        .flex_none()
-                        .h_full()
-                        .overflow_y_scroll()
-                        .bg(rgb(ui::PANEL_SUNK))
-                        .border_l_1()
-                        .border_color(rgb(ui::BORDER))
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(rgb(ui::TEXT_FAINT))
-                                .child("UP NEXT"),
-                        )
-                        .children(
-                            triage
-                                .faces
-                                .iter()
-                                .enumerate()
-                                .skip(current_index + 1)
-                                .take(8)
-                                .map(|(index, face)| {
-                                    let identity = self.render_identity_for(&face.path);
-                                    let variant =
-                                        RenderVariant::face_crop(face.face_id, face.bounds, 128);
-                                    let state = self
-                                        .thumbnails
-                                        .state_for_variant(&face.path, identity, variant);
-                                    let image = match state {
-                                        PreviewState::Loaded(preview) => img(preview.image.clone())
-                                            .max_w_full()
-                                            .max_h_full()
-                                            .into_any_element(),
-                                        PreviewState::Error(_) => div()
-                                            .text_xs()
-                                            .text_color(rgb(ui::TEXT_DIM))
-                                            .child("—")
-                                            .into_any_element(),
-                                        _ => div().text_xs().child("…").into_any_element(),
-                                    };
-                                    let person_label = face.person_name.clone().unwrap_or_default();
-                                    div()
-                                        .id(("triage-film-face", index))
-                                        .debug_selector(move || {
-                                            format!("#triage-film-face-{index}")
-                                        })
-                                        .mx_2()
-                                        .mb_2()
-                                        .p_1()
-                                        .rounded_md()
-                                        .bg(rgb(ui::CANVAS_DEEP))
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(rgb(ui::ACCENT_SURFACE)))
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .size_full()
-                                                .max_h(px(96.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .overflow_hidden()
-                                                .child(image),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt_1()
-                                                .text_xs()
-                                                .text_color(rgb(ui::TEXT_FAINT))
-                                                .truncate()
-                                                .child(person_label),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.jump_triage_cursor(index, cx);
-                                        }))
-                                }),
-                        ),
-                )
-            })
-            .into_any_element()
     }
 
     fn schedule_scheduler_refresh(&mut self, cx: &mut Context<Self>) {
@@ -12823,12 +9891,21 @@ impl Render for PictureBrowser {
         }
         self.album_move_refocus(window, cx);
         self.job_queue_snapshot = self.scheduler.snapshot();
-        self.face_job_queue_snapshot = self.face_analysis.snapshot();
-        self.recognition_job_queue_snapshot = self.recognition_refresh.snapshot();
-        self.summary_job_queue_snapshot = self.people_summary_rebuild.snapshot();
         let face_jobs = self.face_analysis.stats();
         let recognition_jobs = self.recognition_refresh.stats();
         let summary_jobs = self.people_summary_rebuild.stats();
+        if self.show_job_queue || face_jobs.running > 0 || face_jobs.queued > 0 {
+            self.face_job_queue_snapshot = self.face_analysis.snapshot();
+        } else {
+            self.face_job_queue_snapshot.clear();
+        }
+        if self.show_job_queue {
+            self.recognition_job_queue_snapshot = self.recognition_refresh.snapshot();
+            self.summary_job_queue_snapshot = self.people_summary_rebuild.snapshot();
+        } else {
+            self.recognition_job_queue_snapshot.clear();
+            self.summary_job_queue_snapshot.clear();
+        }
         let maintenance_delta = (
             face_jobs.completed + recognition_jobs.completed + summary_jobs.completed,
             face_jobs.failed + recognition_jobs.failed + summary_jobs.failed,
@@ -12957,12 +10034,24 @@ impl Render for PictureBrowser {
         } else {
             0.0
         };
+        let status_banner_height =
+            if self.settings_draft.is_none() && self.settings_status.is_some() {
+                28.0
+            } else {
+                0.0
+            };
         let map_width = main_width.round().max(1.0) as u32;
-        let map_height =
-            (f32::from(window.viewport_size().height) - menu_height - 44.0 - dock_reserve)
-                .round()
-                .max(1.0) as u32;
-        self.map_view_origin = (self.sidebar_width + 5.0, menu_height + 44.0);
+        let map_height = (f32::from(window.viewport_size().height)
+            - menu_height
+            - 44.0
+            - status_banner_height
+            - dock_reserve)
+            .round()
+            .max(1.0) as u32;
+        self.map_view_origin = (
+            self.sidebar_width + 5.0,
+            menu_height + 44.0 + status_banner_height,
+        );
         if self.directory_view_mode == DirectoryViewMode::Map
             && self.map_render_size != (map_width, map_height)
         {
@@ -12997,16 +10086,24 @@ impl Render for PictureBrowser {
             .on_action(cx.listener(Self::tree_rename))
             .bg(rgb(0x181a20))
             .py_2()
-            .relative()
+            .flex()
+            .flex_col()
             .child(
-                uniform_list(
-                    "directory-rows",
-                    self.visible.len(),
-                    cx.processor(Self::render_rows),
-                )
-                .size_full()
-                .track_scroll(self.scroll.clone())
-                .with_sizing_behavior(ListSizingBehavior::Auto),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "directory-rows",
+                            self.visible.len(),
+                            cx.processor(Self::render_rows),
+                        )
+                        .size_full()
+                        .track_scroll(self.scroll.clone())
+                        .with_sizing_behavior(ListSizingBehavior::Auto),
+                    )
+                    .child(tree_scrollbar),
             )
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<album_move_view::AlbumDrag>, _, cx| {
@@ -13017,7 +10114,6 @@ impl Render for PictureBrowser {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.album_drag_ended(None, cx)),
             )
-            .child(tree_scrollbar)
             .when(self.album_move.tree_drag.is_some(), |tree| {
                 tree.child(self.render_tree_drag_overlay())
             });
@@ -13964,80 +11060,128 @@ impl Render for PictureBrowser {
                 });
             header
         };
-        let main_view =
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .relative()
-                .track_focus(&self.main_focus)
-                .key_context("MainView")
-                .on_action(cx.listener(Self::open_selected_image))
-                .on_action(cx.listener(Self::close_image))
-                .on_action(cx.listener(Self::grid_left))
-                .on_action(cx.listener(Self::grid_right))
-                .on_action(cx.listener(Self::grid_up))
-                .on_action(cx.listener(Self::grid_down))
-                .on_action(cx.listener(Self::grid_extend_left))
-                .on_action(cx.listener(Self::grid_extend_right))
-                .on_action(cx.listener(Self::grid_extend_up))
-                .on_action(cx.listener(Self::grid_extend_down))
-                .bg(rgb(ui::CANVAS))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .text_color(rgb(0x8d96a5))
-                        .on_children_prepainted({
-                            let entity = cx.entity();
-                            move |children: Vec<gpui::Bounds<gpui::Pixels>>, _, cx| {
-                                let Some(bounds) = children.first() else {
-                                    return;
-                                };
-                                entity.update(cx, |this, cx| {
-                                    if this.image_viewport_measured != Some(bounds.size) {
-                                        this.image_viewport_measured = Some(bounds.size);
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        })
-                        .child(main_content),
-                )
-                .when(
-                    !show_back
-                        && self.settings.map_switcher_placement
-                            == config::MapSwitcherPlacement::Floating,
-                    |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .bottom(px(18.0))
-                                .left_1_2()
-                                .flex()
-                                .p_1()
-                                .rounded_md()
-                                .bg(gpui::rgba(0x202630ee))
-                                .child(map_control("floating-grid-view", "Grid").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_directory_view_mode(DirectoryViewMode::Grid, cx);
-                                    }),
-                                ))
-                                .child(map_control("floating-map-view", "Map").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_directory_view_mode(DirectoryViewMode::Map, cx);
-                                    }),
-                                ))
-                                .child(map_control("floating-people-view", "People").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_directory_view_mode(DirectoryViewMode::People, cx);
-                                    }),
-                                )),
-                        )
-                    },
-                );
+        let main_view = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .track_focus(&self.main_focus)
+            .key_context("MainView")
+            .on_action(cx.listener(Self::open_selected_image))
+            .on_action(cx.listener(Self::close_image))
+            .on_action(cx.listener(Self::grid_left))
+            .on_action(cx.listener(Self::grid_right))
+            .on_action(cx.listener(Self::grid_up))
+            .on_action(cx.listener(Self::grid_down))
+            .on_action(cx.listener(Self::grid_extend_left))
+            .on_action(cx.listener(Self::grid_extend_right))
+            .on_action(cx.listener(Self::grid_extend_up))
+            .on_action(cx.listener(Self::grid_extend_down))
+            .bg(rgb(ui::CANVAS))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .text_color(rgb(0x8d96a5))
+                    .on_children_prepainted({
+                        let entity = cx.entity();
+                        move |children: Vec<gpui::Bounds<gpui::Pixels>>, _, cx| {
+                            let Some(bounds) = children.first() else {
+                                return;
+                            };
+                            entity.update(cx, |this, cx| {
+                                if this.image_viewport_measured != Some(bounds.size) {
+                                    this.image_viewport_measured = Some(bounds.size);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .child(main_content),
+            )
+            .when(
+                !show_back
+                    && self.directory_view_mode != DirectoryViewMode::Import
+                    && self.people_triage.is_none()
+                    && self.settings.map_switcher_placement
+                        == config::MapSwitcherPlacement::Floating,
+                |this| {
+                    this.child(
+                        div()
+                            .id("floating-view-switcher")
+                            .debug_selector(|| "#floating-view-switcher".to_owned())
+                            .absolute()
+                            .bottom(px(18.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("floating-view-switcher-pill")
+                                    .debug_selector(|| "#floating-view-switcher-pill".to_owned())
+                                    .flex()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_md()
+                                    .bg(gpui::rgba(ui::FLOATING_BAR))
+                                    .border_1()
+                                    .border_color(rgb(ui::BORDER_STRONG))
+                                    .block_mouse_except_scroll()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        ui::segmented_option(
+                                            "floating-grid-view",
+                                            "Grid",
+                                            self.directory_view_mode == DirectoryViewMode::Grid,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_directory_view_mode(
+                                                    DirectoryViewMode::Grid,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::segmented_option(
+                                            "floating-map-view",
+                                            "Map",
+                                            self.directory_view_mode == DirectoryViewMode::Map,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_directory_view_mode(
+                                                    DirectoryViewMode::Map,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::segmented_option(
+                                            "floating-people-view",
+                                            "People",
+                                            self.directory_view_mode == DirectoryViewMode::People,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_directory_view_mode(
+                                                    DirectoryViewMode::People,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                },
+            );
         let splitter = div()
             .id("sidebar-splitter")
             .debug_selector(|| "#sidebar-splitter".to_owned())
@@ -14045,8 +11189,8 @@ impl Render for PictureBrowser {
             .h_full()
             .flex_none()
             .cursor(CursorStyle::ResizeLeftRight)
-            .bg(rgb(0x30343d))
-            .hover(|this| this.bg(rgb(0x5577aa)))
+            .bg(rgb(ui::SPLITTER))
+            .hover(|this| this.bg(rgb(ui::SPLITTER_HOVER)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -14138,9 +11282,16 @@ impl Render for PictureBrowser {
                     .hover(|this| this.bg(rgb(0x343943)))
                     .when(self.show_file_menu, |this| this.bg(rgb(0x343943)))
                     .child("File")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_file_menu = !this.show_file_menu;
                         this.show_view_menu = false;
+                        this.path_context_menu = None;
+                        this.selection_context_menu = None;
+                        this.selections_menu_open = false;
                         cx.notify();
                     })),
             )
@@ -14157,9 +11308,16 @@ impl Render for PictureBrowser {
                     .hover(|this| this.bg(rgb(0x343943)))
                     .when(self.show_view_menu, |this| this.bg(rgb(0x343943)))
                     .child("View")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_view_menu = !this.show_view_menu;
                         this.show_file_menu = false;
+                        this.path_context_menu = None;
+                        this.selection_context_menu = None;
+                        this.selections_menu_open = false;
                         cx.notify();
                     })),
             );
@@ -14226,21 +11384,9 @@ impl Render for PictureBrowser {
         } else {
             None
         };
-        let cache_statistics_dialog = self.show_cache_statistics.then(|| {
-            render_cache_statistics_dialog(
-                self.render_pipeline.stats(),
-                self.previews.stats(),
-                self.raw_previews.stats(),
-                self.thumbnails.stats(),
-                self.disk_cache_usage.clone(),
-                MapCacheStatistics {
-                    usage: self.map_cache_usage(),
-                    capacity: self.settings.map_cache_bytes,
-                    network: self.map_network_stats,
-                },
-                cx,
-            )
-        });
+        let cache_statistics_dialog = self
+            .show_cache_statistics
+            .then(|| self.render_cache_statistics_dialog(cx));
         let lightroom_import_dialog = self
             .lightroom_import_dialog
             .clone()
@@ -14264,7 +11410,7 @@ impl Render for PictureBrowser {
                         .right_4()
                         .bottom(px(30.0))
                         .w(px(460.0))
-                        .h(px(296.0))
+                        .h(px(340.0))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -14306,16 +11452,16 @@ impl Render for PictureBrowser {
                                         .child(format!(
                                             "{} running · {} queued",
                                             self.job_queue_snapshot.running
-                                                + self.face_analysis.stats().running
-                                                + self.recognition_refresh.stats().running
-                                                + self.people_summary_rebuild.stats().running
+                                                + face_jobs.running
+                                                + recognition_jobs.running
+                                                + summary_jobs.running
                                                 + usize::from(self.map_job.as_ref().is_some_and(
                                                     |job| job.status == MapJobStatus::Running,
                                                 )),
                                             self.job_queue_snapshot.queued
-                                                + self.face_analysis.stats().queued
-                                                + self.recognition_refresh.stats().queued
-                                                + self.people_summary_rebuild.stats().queued
+                                                + face_jobs.queued
+                                                + recognition_jobs.queued
+                                                + summary_jobs.queued
                                                 + usize::from(self.map_job.as_ref().is_some_and(
                                                     |job| job.status == MapJobStatus::Queued,
                                                 )),
@@ -14385,32 +11531,32 @@ impl Render for PictureBrowser {
                                     .child("No background jobs")
                                     .into_any_element()
                             }
-                        }),
-                )
-                .child(
-                    // Dense telemetry lives behind the drawer affordance
-                    // (C8): full precision here, never in the header line.
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .py_2()
-                        .border_t_1()
-                        .border_color(rgb(0x30343d))
+                        })
                         .child(
+                            // Dense telemetry lives behind the drawer affordance
+                            // (C8): full precision here, never in the header line.
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(ui::TEXT_FAINT))
-                                .child(durable_face_summary),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(ui::TEXT_FAINT))
-                                .child(admission_summary),
+                                .flex_none()
+                                .px_3()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(rgb(0x30343d))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(ui::TEXT_FAINT))
+                                        .child(durable_face_summary),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(ui::TEXT_FAINT))
+                                        .child(admission_summary),
+                                ),
                         ),
                 )
             })
@@ -14497,8 +11643,12 @@ impl Render for PictureBrowser {
                     // when more than one survived a stop-propagating setter.
                     let had_menu = this.path_context_menu.take().is_some()
                         | this.selection_context_menu.take().is_some()
-                        | this.selections_menu_open;
+                        | this.selections_menu_open
+                        | this.show_file_menu
+                        | this.show_view_menu;
                     this.selections_menu_open = false;
+                    this.show_file_menu = false;
+                    this.show_view_menu = false;
                     if had_menu {
                         cx.notify();
                     }
@@ -14509,8 +11659,12 @@ impl Render for PictureBrowser {
                 cx.listener(|this, _, _, cx| {
                     let had_menu = this.path_context_menu.take().is_some()
                         | this.selection_context_menu.take().is_some()
-                        | this.selections_menu_open;
+                        | this.selections_menu_open
+                        | this.show_file_menu
+                        | this.show_view_menu;
                     this.selections_menu_open = false;
+                    this.show_file_menu = false;
+                    this.show_view_menu = false;
                     if had_menu {
                         cx.notify();
                     }
@@ -14518,6 +11672,49 @@ impl Render for PictureBrowser {
             )
             .when(USE_IN_WINDOW_MENU, |this| this.child(menu_bar))
             .child(header)
+            .when_some(
+                self.settings_draft
+                    .is_none()
+                    .then(|| self.settings_status.clone())
+                    .flatten(),
+                |this, status| {
+                    this.child(
+                        div()
+                            .id("app-status-banner")
+                            .debug_selector(|| "#app-status-banner".to_owned())
+                            .h(px(28.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_4()
+                            .bg(rgb(0x232934))
+                            .border_b_1()
+                            .border_color(rgb(0x3a4252))
+                            .text_xs()
+                            .text_color(rgb(0xd8dde7))
+                            .child(div().min_w_0().flex_1().truncate().child(status))
+                            .child(
+                                div()
+                                    .id("dismiss-app-status")
+                                    .debug_selector(|| "#dismiss-app-status".to_owned())
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0x303642))
+                                    .hover(|this| this.bg(rgb(0x3f4757)))
+                                    .cursor_pointer()
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_status = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
+            )
             .child(workspace)
             .when(progress_active || self.show_job_queue, |this| {
                 this.child(dock)
@@ -14535,6 +11732,10 @@ impl Render for PictureBrowser {
                         .text_color(rgb(0xd8dde7))
                         .border_1()
                         .border_color(rgb(0x30343d))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
                         .child(
                             div()
                                 .id("import-photos-menu-item")
@@ -14605,7 +11806,7 @@ impl Render for PictureBrowser {
                 this.child(
                     div()
                         .absolute()
-                        .left(px(8.0))
+                        .left(px(52.0))
                         .top(px(29.0))
                         .w(px(230.0))
                         .p_1()
@@ -14614,9 +11815,14 @@ impl Render for PictureBrowser {
                         .text_color(rgb(0xd8dde7))
                         .border_1()
                         .border_color(rgb(0x30343d))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
                         .child(
                             div()
                                 .id("toggle-job-queue-menu-item")
+                                .debug_selector(|| "#toggle-job-queue-menu-item".to_owned())
                                 .h(px(28.0))
                                 .px_2()
                                 .flex()
@@ -14636,6 +11842,7 @@ impl Render for PictureBrowser {
                         .child(
                             div()
                                 .id("toggle-develop-inspector-menu-item")
+                                .debug_selector(|| "#toggle-develop-inspector-menu-item".to_owned())
                                 .h(px(28.0))
                                 .px_2()
                                 .flex()
@@ -14654,6 +11861,27 @@ impl Render for PictureBrowser {
                                         window,
                                         cx,
                                     );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-developed-menu-item")
+                                .debug_selector(|| "#toggle-developed-menu-item".to_owned())
+                                .h(px(28.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .text_sm()
+                                .hover(|this| this.bg(rgb(0x3b4658)))
+                                .child(if self.developed {
+                                    "✓ Developed / Baseline"
+                                } else {
+                                    "Developed / Baseline"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_view_menu = false;
+                                    this.toggle_developed(&ToggleDeveloped, window, cx);
                                 })),
                         ),
                 )
@@ -14819,1202 +12047,6 @@ impl Render for PictureBrowser {
             .children(album_move_dialog)
             .children(selection_context_menu)
             .when_some(selections_overflow_menu, |this, menu| this.child(menu))
-    }
-}
-
-fn render_lightroom_import_dialog(
-    dialog: LightroomImportDialog,
-    cx: &mut Context<PictureBrowser>,
-) -> gpui::Div {
-    let running = matches!(dialog.state, LightroomImportState::Running);
-    let status = match &dialog.state {
-        LightroomImportState::Running => "Reading and importing the Lightroom catalog…".to_owned(),
-        LightroomImportState::Succeeded {
-            images,
-            recipes,
-            faces,
-        } => format!(
-            "Import finished: {images} matched images, {recipes} develop recipes, {faces} faces."
-        ),
-        LightroomImportState::Failed(error) => format!("Import failed: {error}"),
-    };
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(gpui::rgba(0x000000aa))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .id("lightroom-import-dialog")
-                .w(px(620.0))
-                .p_5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0x4a5260))
-                .bg(rgb(0x252932))
-                .text_color(rgb(0xd8dde7))
-                .child(div().text_xl().mb_2().child("Import Lightroom Catalog"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x9da7b6))
-                        .mb_4()
-                        .child(dialog.path.to_string_lossy().into_owned()),
-                )
-                .child(status)
-                .when(running, |panel| {
-                    panel.child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(12.0))
-                            .mt_4()
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .bg(rgb(0x181a20))
-                            .child(div().h_full().w(relative(0.65)).bg(rgb(0x315b8f))),
-                    )
-                })
-                .when(!running, |panel| {
-                    panel.child(
-                        div()
-                            .id("close-lightroom-import-dialog")
-                            .mt_4()
-                            .px_4()
-                            .py_2()
-                            .rounded_sm()
-                            .bg(rgb(0x315b8f))
-                            .cursor_pointer()
-                            .child("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.lightroom_import_dialog = None;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
-}
-
-fn settings_number_row(
-    label: &'static str,
-    value: usize,
-    field: SettingsNumber,
-    cx: &mut Context<PictureBrowser>,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .py_2()
-        .border_b_1()
-        .border_color(rgb(0x30343d))
-        .child(label)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("settings-minus-{label}")))
-                        .debug_selector(move || format!("#settings-minus-{label}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0x343943))
-                        .hover(|this| this.bg(rgb(0x465064)))
-                        .child("−")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.adjust_setting(field, -1, cx);
-                        })),
-                )
-                .child(div().w(px(42.0)).text_center().child(value.to_string()))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("settings-plus-{label}")))
-                        .debug_selector(move || format!("#settings-plus-{label}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(0x343943))
-                        .hover(|this| this.bg(rgb(0x465064)))
-                        .child("+")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.adjust_setting(field, 1, cx);
-                        })),
-                ),
-        )
-}
-
-fn photo_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 photo".to_owned()
-    } else {
-        format!("{count} photos")
-    }
-}
-
-fn map_control(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(|| format!("#{id}"))
-        .min_w(px(34.0))
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .bg(rgb(0x303b43))
-        .text_color(rgb(0xe0e7ea))
-        .text_center()
-        .cursor_pointer()
-        .hover(|this| this.bg(rgb(0x465761)))
-        .child(label)
-}
-
-impl PictureBrowser {
-    fn render_settings_dialog(
-        &self,
-        draft: AppSettings,
-        status: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let preference = draft.pair_preference;
-        let visible = |category: &'static str, title: &'static str| -> bool {
-            self.settings_row_visible(category, title)
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui::rgba(0x00000099))
-            .flex()
-            .flex_col()
-            .p_4()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("settings-dialog-panel")
-                            .debug_selector(|| "#settings-dialog-panel".to_owned())
-                            .w(px(780.0))
-                            .max_h(px(860.0))
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .p_5()
-                            .rounded_md()
-                            .bg(rgb(0x252932))
-                            .text_color(rgb(0xd8dde7))
-                            .border_1()
-                            .border_color(rgb(0x4a5260))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .mb_3()
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .gap_4()
-                                    .min_w_0()
-                                    .child({
-                                        // Category sidebar (Stage 5): filters
-                                        // the rows; search matches across
-                                        // all pages.
-                                        let categories: &[(&'static str, &'static str)] = &[
-                                            ("library", "Library"),
-                                            ("performance", "Performance"),
-                                            ("faces", "Faces"),
-                                            ("map", "Map"),
-                                            ("import", "Import"),
-                                        ];
-                                        let mut sidebar = div()
-                                            .w(px(170.0))
-                                            .flex_none()
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1();
-                                        for (category_index, (name, label)) in
-                                            categories.iter().enumerate()
-                                        {
-                                            let active = self.settings_category == *name;
-                                            sidebar = sidebar.child(
-                                                div()
-                                                    .id(("settings-category", category_index))
-                                                    .debug_selector(move || {
-                                                        format!("#settings-category-{name}")
-                                                    })
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_sm()
-                                                    .text_sm()
-                                                    .cursor_pointer()
-                                                    .when(active, |this| {
-                                                        this.bg(rgb(ui::ACCENT_SURFACE))
-                                                    })
-                                                    .when(!active, |this| {
-                                                        this.hover(|this| {
-                                                            this.bg(rgb(ui::DEFAULT_SURFACE))
-                                                        })
-                                                    })
-                                                    .text_color(rgb(if active {
-                                                        ui::TEXT_EMPHASIS
-                                                    } else {
-                                                        ui::TEXT_DIM
-                                                    }))
-                                                    .child(*label)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.settings_category = *name;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            );
-                                        }
-                                        sidebar = sidebar.child(
-                                            div()
-                                                .id("settings-search")
-                                                .debug_selector(|| {
-                                                    "#settings-search".to_owned()
-                                                })
-                                                .mt_3()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .text_sm()
-                                                .bg(rgb(ui::DEFAULT_SURFACE))
-                                                .border_1()
-                                                .border_color(rgb(ui::BORDER_STRONG))
-                                                .cursor_text()
-                                                .track_focus(&self.settings_search_focus)
-                                                .on_click(cx.listener(
-                                                    |this, _, window, cx| {
-                                                        window.focus(
-                                                            &this.settings_search_focus,
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .on_key_down(cx.listener(
-                                                    |this,
-                                                     event: &gpui::KeyDownEvent,
-                                                     _window,
-                                                     cx| {
-                                                        let key =
-                                                            event.keystroke.key.as_str();
-                                                        match key {
-                                                            "backspace" => {
-                                                                this.settings_search.pop();
-                                                            }
-                                                            "space" => {
-                                                                this.settings_search
-                                                                    .push(' ');
-                                                            }
-                                                            key if key.chars().count() == 1
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .control
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .alt
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .platform =>
-                                                            {
-                                                                this.settings_search
-                                                                    .push_str(key);
-                                                            }
-                                                            _ => {
-                                                                return;
-                                                            }
-                                                        }
-                                                        // Consumed before the
-                                                        // root plain-letter
-                                                        // shortcuts see it.
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(if self.settings_search.is_empty() {
-                                                    div()
-                                                        .text_color(rgb(ui::TEXT_FAINT))
-                                                        .child("Search settings…")
-                                                } else {
-                                                    div()
-                                                        .truncate()
-                                                        .child(self.settings_search.clone())
-                                                }),
-                                        );
-                                        sidebar
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .relative()
-                                            .child(
-                                                div()
-                                                    .id("settings-rows")
-                                                    .debug_selector(|| {
-                                                        "#settings-rows".to_owned()
-                                                    })
-                                                    .size_full()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .overflow_y_scroll()
-                                                    .track_scroll(&self.settings_scroll)
-                                            .when(
-                                                visible("library", "Picture library"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child("Picture library")
-                                                            .child(
-                                                                div()
-                                                                    .mt_1()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_between()
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .mr_2()
-                                                                            .truncate()
-                                                                            .text_sm()
-                                                                            .text_color(rgb(0xb7bfcc))
-                                                                            .child(
-                                                                                draft.root.to_string_lossy().into_owned(),
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .id("settings-browse-root")
-                                                                            .debug_selector(|| {
-                                                                                "#settings-browse-root".to_owned()
-                                                                            })
-                                                                            .px_3()
-                                                                            .py_1()
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(0x343943))
-                                                                            .hover(|this| this.bg(rgb(0x465064)))
-                                                                            .child("Browse…")
-                                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                                this.choose_settings_directory(true, cx);
-                                                                            })),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("performance", "Image cache entries"),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "Image cache entries",
-                                                        draft.image_cache_size,
-                                                        SettingsNumber::ImageCacheSize,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("performance", "Worker threads"),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "Worker threads",
-                                                        draft.job_parallelism,
-                                                        SettingsNumber::JobParallelism,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("performance", "RAW worker threads"),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "RAW worker threads",
-                                                        draft.raw_parallelism,
-                                                        SettingsNumber::RawParallelism,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("faces", "Face-analysis workers"),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "Face-analysis workers",
-                                                        draft.face_workers,
-                                                        SettingsNumber::FaceWorkers,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible(
-                                                    "faces",
-                                                    "Face worker memory allowance (MiB)",
-                                                ),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "Face worker memory allowance (MiB)",
-                                                        draft.face_worker_memory_bytes
-                                                            .div_ceil(1024 * 1024)
-                                                            as usize,
-                                                        SettingsNumber::FaceMemoryMiB,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("faces", "Automatic face analysis"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child("Automatic face analysis")
-                                                            .child(
-                                                                div()
-                                                                    .id("settings-automatic-face-analysis")
-                                                                    .debug_selector(|| {
-                                                                        "#settings-automatic-face-analysis".to_owned()
-                                                                    })
-                                                                    .px_3()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(rgb(0x343943))
-                                                                    .cursor_pointer()
-                                                                    .child(if draft.automatic_face_analysis {
-                                                                        "Enabled"
-                                                                    } else {
-                                                                        "Disabled"
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        if let Some(draft) = &mut this.settings_draft {
-                                                                            draft.automatic_face_analysis = !draft.automatic_face_analysis;
-                                                                        }
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("faces", "Face-crop disk cache"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child("Face-crop disk cache")
-                                                            .child(
-                                                                div()
-                                                                    .id("settings-face-crop-disk-cache")
-                                                                    .debug_selector(|| {
-                                                                        "#settings-face-crop-disk-cache".to_owned()
-                                                                    })
-                                                                    .px_3()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(rgb(0x343943))
-                                                                    .cursor_pointer()
-                                                                    .child(match draft.face_crop_disk_cache {
-                                                                        config::FaceCropDiskCachePolicy::MemoryOnly => {
-                                                                            "Memory only"
-                                                                        }
-                                                                        config::FaceCropDiskCachePolicy::Disk => {
-                                                                            "Local disk"
-                                                                        }
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        if let Some(draft) = &mut this.settings_draft {
-                                                                            draft.face_crop_disk_cache = match draft.face_crop_disk_cache {
-                                                                                config::FaceCropDiskCachePolicy::MemoryOnly => config::FaceCropDiskCachePolicy::Disk,
-                                                                                config::FaceCropDiskCachePolicy::Disk => config::FaceCropDiskCachePolicy::MemoryOnly,
-                                                                            };
-                                                                        }
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("map", "Downloaded map cache (GiB)"),
-                                                |rows| {
-                                                    rows.child(settings_number_row(
-                                                        "Downloaded map cache (GiB)",
-                                                        draft.map_cache_bytes.div_ceil(1024_u64.pow(3)) as usize,
-                                                        SettingsNumber::MapCacheGiB,
-                                                        cx,
-                                                    ))
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("map", "Online map detail"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child(
-                                                                div()
-                                                                    .max_w(px(430.0))
-                                                                    .child("Online map detail")
-                                                                    .child(
-                                                                        div()
-                                                                            .mt_1()
-                                                                            .text_xs()
-                                                                            .text_color(rgb(0x9da7b6))
-                                                                            .child("When enabled, only visible tile coordinates are sent to OpenFreeMap. Photos and metadata never leave Rekesz."),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .id("settings-online-map")
-                                                                    .debug_selector(|| {
-                                                                        "#settings-online-map".to_owned()
-                                                                    })
-                                                                    .px_3()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(rgb(0x343943))
-                                                                    .hover(|this| this.bg(rgb(0x465064)))
-                                                                    .child(match draft.online_map_permission {
-                                                                        config::OnlineMapPermission::Enabled => "Enabled",
-                                                                        config::OnlineMapPermission::Unknown
-                                                                        | config::OnlineMapPermission::Disabled => {
-                                                                            "Keep offline"
-                                                                        }
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        let permission = if this.settings.online_map_permission == config::OnlineMapPermission::Enabled {
-                                                                            config::OnlineMapPermission::Disabled
-                                                                        } else {
-                                                                            config::OnlineMapPermission::Enabled
-                                                                        };
-                                                                        this.set_online_map_permission(permission, cx);
-                                                                    })),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("map", "Grid/Map switcher"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child("Grid/Map switcher")
-                                                            .child(
-                                                                div()
-                                                                    .id("settings-map-switcher-placement")
-                                                                    .debug_selector(|| {
-                                                                        "#settings-map-switcher-placement".to_owned()
-                                                                    })
-                                                                    .px_3()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(rgb(0x343943))
-                                                                    .hover(|this| this.bg(rgb(0x465064)))
-                                                                    .child(match draft.map_switcher_placement {
-                                                                        config::MapSwitcherPlacement::Header => "Top header",
-                                                                        config::MapSwitcherPlacement::Floating => "Bottom floating",
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        let placement = match this.settings.map_switcher_placement {
-                                                                            config::MapSwitcherPlacement::Header => config::MapSwitcherPlacement::Floating,
-                                                                            config::MapSwitcherPlacement::Floating => config::MapSwitcherPlacement::Header,
-                                                                        };
-                                                                        let mut settings = this.settings.clone();
-                                                                        settings.map_switcher_placement = placement;
-                                                                        if let Err(error) = config::save(&this.settings_path, &settings) {
-                                                                            this.settings_status = Some(format!("Could not save switcher placement: {error:#}"));
-                                                                        } else {
-                                                                            this.settings = settings;
-                                                                            if let Some(draft) = &mut this.settings_draft {
-                                                                                draft.map_switcher_placement = placement;
-                                                                            }
-                                                                        }
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("import", "RAW/JPEG pair preference"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(0x30343d))
-                                                            .child("RAW/JPEG pair preference")
-                                                            .child(
-                                                                div()
-                                                                    .id("settings-pair-preference")
-                                                                    .debug_selector(|| {
-                                                                        "#settings-pair-preference".to_owned()
-                                                                    })
-                                                                    .px_3()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(rgb(0x343943))
-                                                                    .hover(|this| this.bg(rgb(0x465064)))
-                                                                    .child(match preference {
-                                                                        config::PairPreference::Raw => "RAW",
-                                                                        config::PairPreference::Jpeg => "JPEG",
-                                                                    })
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        if let Some(draft) = &mut this.settings_draft {
-                                                                            draft.pair_preference = match draft.pair_preference {
-                                                                                config::PairPreference::Raw => config::PairPreference::Jpeg,
-                                                                                config::PairPreference::Jpeg => config::PairPreference::Raw,
-                                                                            };
-                                                                        }
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                },
-                                            )
-
-                                            .when(
-                                                visible("library", "Cache directory"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .py_2()
-                                                            .child("Cache directory")
-                                                            .child(
-                                                                div()
-                                                                    .mt_1()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_between()
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .mr_2()
-                                                                            .truncate()
-                                                                            .text_sm()
-                                                                            .text_color(rgb(0xb7bfcc))
-                                                                            .child(
-                                                                                draft.cache_root.to_string_lossy().into_owned(),
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .id("settings-browse-cache")
-                                                                            .debug_selector(|| {
-                                                                                "#settings-browse-cache".to_owned()
-                                                                            })
-                                                                            .px_3()
-                                                                            .py_1()
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(0x343943))
-                                                                            .hover(|this| this.bg(rgb(0x465064)))
-                                                                            .child("Browse…")
-                                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                                this.choose_settings_directory(false, cx);
-                                                                            })),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                },
-                                            ),
-
-                                            )
-                                            .child(self.render_settings_scrollbar(cx)),
-                                    ),
-                            )
-                            .child(
-                                // The footer stays INSIDE the panel border
-                                // (user-reported bug: it floated below the
-                                // dialog).
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .mt_3()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(rgb(0x30343d))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(rgb(0x9da7b6))
-                                            .child(status.unwrap_or_default()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .id("settings-cancel")
-                                                    .debug_selector(|| {
-                                                        "#settings-cancel".to_owned()
-                                                    })
-                                                    .tab_index(0)
-                                                    .whitespace_nowrap()
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x343943))
-                                                    .hover(|this| this.bg(rgb(0x465064)))
-                                                    .cursor_pointer()
-                                                    .child("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.settings_draft = None;
-                                                        this.settings_status = None;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("settings-save")
-                                                    .debug_selector(|| {
-                                                        "#settings-save".to_owned()
-                                                    })
-                                                    .tab_index(0)
-                                                    .whitespace_nowrap()
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x315b8f))
-                                                    .hover(|this| this.bg(rgb(0x3d6fa9)))
-                                                    .cursor_pointer()
-                                                    .child("Save")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_settings(cx);
-                                                    })),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-    }
-
-    /// A settings row renders when the search box matches its title (search
-    /// spans every category) or, with an empty search, when its category page
-    /// is the active one.
-    fn settings_row_visible(&self, category: &'static str, title: &str) -> bool {
-        let query = self.settings_search.trim().to_lowercase();
-        if query.is_empty() {
-            self.settings_category == category
-        } else {
-            title.to_lowercase().contains(&query)
-        }
-    }
-
-    /// Thin scrollbar thumb for the settings dialog's row area. Position
-    /// reflects the handle's offset; dragging it scrolls the rows.
-    fn render_settings_scrollbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        const MIN_THUMB_HEIGHT: f32 = 28.0;
-        let handle = self.settings_scroll.clone();
-        let viewport = handle.bounds();
-        let viewport_height = viewport.size.height;
-        let max_offset = handle.max_offset().height;
-        if viewport_height <= px(0.0) || max_offset <= px(0.0) {
-            return div().into_any_element();
-        }
-        let content_height = viewport_height + max_offset;
-        let thumb_height = (viewport_height * (viewport_height / content_height))
-            .clamp(px(MIN_THUMB_HEIGHT), viewport_height);
-        let travel = (viewport_height - thumb_height).max(px(0.0));
-        let scroll_offset = (-handle.offset().y).clamp(px(0.0), max_offset);
-        let thumb_top = travel * (scroll_offset / max_offset);
-        let entity = cx.entity();
-        div()
-            .id("settings-scrollbar")
-            .absolute()
-            .top(thumb_top)
-            .right_1()
-            .w(px(8.0))
-            .h(thumb_height)
-            .rounded_lg()
-            .bg(rgb(0x596273))
-            .hover(|this| this.bg(rgb(0x788397)))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |thumb_bounds, _, window, _| {
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |event: &MouseDownEvent, _, _, cx| {
-                                if !thumb_bounds.contains(&event.position) {
-                                    return;
-                                }
-                                entity.update(cx, |this, _| {
-                                    this.scrollbar_drag = Some(ScrollbarDrag {
-                                        target: ScrollbarTarget::Settings,
-                                        pointer_offset: event.position.y - thumb_bounds.origin.y,
-                                    });
-                                });
-                            }
-                        });
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |_: &MouseUpEvent, _, _, cx| {
-                                entity.update(cx, |this, _| {
-                                    if this.scrollbar_drag.is_some_and(|drag| {
-                                        drag.target == ScrollbarTarget::Settings
-                                    }) {
-                                        this.scrollbar_drag = None;
-                                    }
-                                });
-                            }
-                        });
-                        window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                            if !event.dragging() {
-                                return;
-                            }
-                            let Some(drag) = entity
-                                .read(cx)
-                                .scrollbar_drag
-                                .filter(|drag| drag.target == ScrollbarTarget::Settings)
-                            else {
-                                return;
-                            };
-                            let thumb_top =
-                                (event.position.y - viewport.origin.y - drag.pointer_offset)
-                                    .clamp(px(0.0), travel);
-                            let offset = if travel > px(0.0) {
-                                max_offset * (thumb_top / travel)
-                            } else {
-                                px(0.0)
-                            };
-                            handle.set_offset(point(px(0.0), -offset));
-                            cx.notify(entity.entity_id());
-                        });
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element()
-    }
-}
-
-fn render_cache_statistics_dialog(
-    pipeline: rendering::pipeline::PipelineStats,
-    previews: preview::PreviewCacheStats,
-    raw_previews: preview::PreviewCacheStats,
-    thumbnails: preview::PreviewCacheStats,
-    disk_usage: Option<Result<rendering::pipeline::DiskCacheUsage, Arc<str>>>,
-    map_cache: MapCacheStatistics,
-    cx: &mut Context<PictureBrowser>,
-) -> gpui::Div {
-    let requests = pipeline.cache_hits + pipeline.cache_misses;
-    let hit_rate = if requests == 0 {
-        "—".to_owned()
-    } else {
-        format!(
-            "{:.1}%",
-            pipeline.cache_hits as f64 * 100.0 / requests as f64
-        )
-    };
-    let row = |label: &'static str, value: String| {
-        div()
-            .flex()
-            .justify_between()
-            .py_1()
-            .child(label)
-            .child(div().text_color(rgb(0xb7bfcc)).child(value))
-    };
-    let memory = |name: &'static str, stats: preview::PreviewCacheStats| {
-        row(
-            name,
-            format!(
-                "{} / {} loaded · ~{} · {} loading · {} errors",
-                stats.loaded,
-                stats.capacity,
-                format_byte_size(stats.estimated_memory_bytes),
-                stats.loading,
-                stats.errors
-            ),
-        )
-    };
-    let total_memory_bytes = previews
-        .estimated_memory_bytes
-        .saturating_add(raw_previews.estimated_memory_bytes)
-        .saturating_add(thumbnails.estimated_memory_bytes);
-    let map_cache_fraction = cache_capacity_fraction(map_cache.usage, map_cache.capacity);
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(gpui::rgba(0x00000099))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(520.0))
-                .p_5()
-                .rounded_md()
-                .bg(rgb(0x252932))
-                .text_color(rgb(0xd8dde7))
-                .border_1()
-                .border_color(rgb(0x4a5260))
-                .child(div().text_xl().mb_3().child("Cache Statistics"))
-                .child(memory("Image previews", previews))
-                .child(memory("RAW previews", raw_previews))
-                .child(memory("Thumbnails", thumbnails))
-                .child(row(
-                    "Estimated image memory",
-                    format!("~{}", format_byte_size(total_memory_bytes)),
-                ))
-                .child(div().my_2().border_t_1().border_color(rgb(0x30343d)))
-                .child(render_disk_cache_usage(disk_usage))
-                .child(
-                    div()
-                        .id("clear-persistent-image-cache")
-                        .debug_selector(|| "#clear-persistent-image-cache".to_owned())
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x593b3b))
-                        .hover(|this| this.bg(rgb(0x754949)))
-                        .child("Clear Persistent Image Cache")
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_render_disk_cache(cx))),
-                )
-                .child(div().my_2().border_t_1().border_color(rgb(0x30343d)))
-                .child(row(
-                    "Downloaded map tiles",
-                    format!(
-                        "{} / {}",
-                        format_byte_size(map_cache.usage),
-                        format_byte_size(map_cache.capacity)
-                    ),
-                ))
-                .child(
-                    div()
-                        .id("map-cache-capacity-bar")
-                        .debug_selector(|| "#map-cache-capacity-bar".to_owned())
-                        .h(px(12.0))
-                        .w_full()
-                        .my_1()
-                        .relative()
-                        .overflow_hidden()
-                        .rounded_sm()
-                        .bg(rgb(0x15171c))
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left_0()
-                                .w(relative(map_cache_fraction))
-                                .debug_selector(|| "#map-cache-capacity-fill".to_owned())
-                                .bg(if map_cache_fraction >= 0.9 {
-                                    rgb(0xc06052)
-                                } else {
-                                    rgb(0x315b8f)
-                                }),
-                        ),
-                )
-                .child(row("Map cache hits", map_cache.network.hits.to_string()))
-                .child(row(
-                    "Map cache misses",
-                    map_cache.network.misses.to_string(),
-                ))
-                .child(row(
-                    "Map downloads",
-                    map_cache.network.downloads.to_string(),
-                ))
-                .child(row(
-                    "Map revalidations",
-                    map_cache.network.not_modified.to_string(),
-                ))
-                .child(row("Map errors", map_cache.network.errors.to_string()))
-                .child(
-                    div()
-                        .id("clear-downloaded-map-tiles")
-                        .debug_selector(|| "#clear-downloaded-map-tiles".to_owned())
-                        .mt_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x593b3b))
-                        .hover(|this| this.bg(rgb(0x754949)))
-                        .child("Clear Downloaded Map Tiles")
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_map_cache(cx))),
-                )
-                .child(div().my_2().border_t_1().border_color(rgb(0x30343d)))
-                .child(row(
-                    "Persistent cache hits",
-                    pipeline.cache_hits.to_string(),
-                ))
-                .child(row(
-                    "Persistent cache misses",
-                    pipeline.cache_misses.to_string(),
-                ))
-                .child(row("Hit rate", hit_rate))
-                .child(row("Writes", pipeline.cache_writes.to_string()))
-                .child(row("Bypasses", pipeline.cache_bypasses.to_string()))
-                .child(row(
-                    "Read failures",
-                    pipeline.cache_read_failures.to_string(),
-                ))
-                .child(row(
-                    "Write failures",
-                    pipeline.failed_cache_writes.to_string(),
-                ))
-                .child(row(
-                    "Average lookup time",
-                    format!("{} µs", pipeline.cache_lookup.average_nanos() / 1_000),
-                ))
-                .child(
-                    div().mt_4().flex().justify_end().child(
-                        div()
-                            .id("cache-statistics-close")
-                            .debug_selector(|| "#cache-statistics-close".to_owned())
-                            .px_4()
-                            .py_2()
-                            .rounded_sm()
-                            .bg(rgb(0x315b8f))
-                            .hover(|this| this.bg(rgb(0x3d6fa9)))
-                            .child("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_cache_statistics = false;
-                                cx.notify();
-                            })),
-                    ),
-                ),
-        )
-}
-
-fn cache_capacity_fraction(usage: u64, capacity: u64) -> f32 {
-    if capacity == 0 {
-        return 0.0;
-    }
-    (usage as f64 / capacity as f64).clamp(0.0, 1.0) as f32
-}
-
-fn render_disk_cache_usage(
-    usage: Option<Result<rendering::pipeline::DiskCacheUsage, Arc<str>>>,
-) -> gpui::Div {
-    let Some(usage) = usage else {
-        return div()
-            .py_2()
-            .text_color(rgb(0xb7bfcc))
-            .child("Calculating disk cache usage…");
-    };
-    let Ok(usage) = usage else {
-        return div()
-            .py_2()
-            .text_color(rgb(0xf2b8b5))
-            .child(format!("Could not read disk cache: {}", usage.unwrap_err()));
-    };
-    let fraction = if usage.max_bytes == 0 {
-        0.0
-    } else {
-        (usage.used_bytes as f32 / usage.max_bytes as f32).clamp(0.0, 1.0)
-    };
-    div()
-        .py_1()
-        .child(div().flex().justify_between().child("Disk cache").child(
-            div().text_color(rgb(0xb7bfcc)).child(format!(
-                "{} of {} ({:.1}%)",
-                format_byte_size(usage.used_bytes),
-                format_byte_size(usage.max_bytes),
-                fraction * 100.0
-            )),
-        ))
-        .child(
-            div()
-                .mt_2()
-                .h(px(14.0))
-                .w_full()
-                .rounded_sm()
-                .bg(rgb(0x181a20))
-                .border_1()
-                .border_color(rgb(0x4a5260))
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(fraction))
-                        .rounded_sm()
-                        .bg(rgb(0x3d6fa9)),
-                ),
-        )
-        .child(
-            div()
-                .mt_1()
-                .text_sm()
-                .text_color(rgb(0x9da7b6))
-                .child(format!("{} cached derivatives", usage.entries)),
-        )
-}
-
-fn format_byte_size(bytes: u64) -> String {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB as f64)
-    } else {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
     }
 }
 

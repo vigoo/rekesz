@@ -3,17 +3,13 @@
 //! backward-mapped distortion/lateral-CA resample).
 //!
 //! Self-contained by design (std + serde only): the calibration binary
-//! includes this module via `#[path]` and shares the profile format, the
-//! estimators, and the application math with the app.
+//! imports this module from the `rekesz` library crate so the profile
+//! format, the estimators, and the application math cannot drift.
 //!
 //! Coordinates: radii are normalized to the half-diagonal of the cropped
 //! sensor frame; the optical center is the frame center. Orientation is
 //! applied later in the pipeline, so operators and calibration both work
 //! in sensor space.
-
-// Included verbatim by the calibration bin, which does not use every
-// app-side helper; the module stays shared so formats cannot drift.
-#![allow(dead_code)]
 
 pub mod calibrate;
 
@@ -118,10 +114,23 @@ impl LensProfile {
         } else {
             Vec::new()
         };
+        let warp = if lower.warp.iter().any(|plane| plane[0] > 0.0)
+            && upper.warp.iter().any(|plane| plane[0] > 0.0)
+        {
+            let mut interpolated = [[0.0_f32; 4]; 3];
+            for ch in 0..3 {
+                for coeff in 0..4 {
+                    interpolated[ch][coeff] = lerp(lower.warp[ch][coeff], upper.warp[ch][coeff]);
+                }
+            }
+            interpolated
+        } else {
+            [[0.0; 4]; 3]
+        };
         Some(FocalEntry {
             focal_mm: focal,
             vignette,
-            warp: [[0.0; 4]; 3],
+            warp,
             radial_map,
             zoom: lerp(lower.zoom, upper.zoom),
             k1: lerp(lower.k1, upper.k1),
@@ -167,17 +176,51 @@ pub fn apply_vignette(pixels: &mut [[f32; 3]], width: u32, height: u32, lut: &[f
 /// fixed point of `t·a(t) = r_out` — per channel scaled by the lateral CA
 /// factors (green = 1). Same-size canvas; edges clamp.
 pub fn apply_geometry(pixels: &mut Vec<[f32; 3]>, width: u32, height: u32, entry: &FocalEntry) {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return;
+    }
+    let scale_r = if entry.scale_r > 0.0 {
+        entry.scale_r
+    } else {
+        1.0
+    };
+    let scale_b = if entry.scale_b > 0.0 {
+        entry.scale_b
+    } else {
+        1.0
+    };
+    let zoom = if entry.zoom > 0.0 { entry.zoom } else { 1.0 };
     let polynomial = |r_out: f32| {
-        let a = |r: f32| 1.0 + entry.k1 * r * r + entry.k2 * r * r * r * r;
-        let mut t = r_out;
-        for _ in 0..6 {
-            t = r_out / a(t);
+        if r_out <= 1e-7 {
+            let base = (1.0 / zoom).clamp(0.2, 2.0);
+            return [
+                (base * scale_r).clamp(0.2, 2.0),
+                base,
+                (base * scale_b).clamp(0.2, 2.0),
+            ];
         }
-        let factor = (t / r_out).clamp(0.2, 1.0);
-        [factor, factor, factor]
+        let a = |r: f32| zoom + entry.k1 * r * r + entry.k2 * r * r * r * r;
+        let mut t = r_out / zoom;
+        for _ in 0..6 {
+            let denom = a(t);
+            if !denom.is_finite() || denom.abs() < 1e-6 {
+                break;
+            }
+            t = r_out / denom;
+        }
+        let factor = if t.is_finite() {
+            (t / r_out).clamp(0.2, 2.0)
+        } else {
+            1.0
+        };
+        [
+            (factor * scale_r).clamp(0.2, 2.0),
+            factor,
+            (factor * scale_b).clamp(0.2, 2.0),
+        ]
     };
     let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
-    let r_max = (cx * cx + cy * cy).sqrt();
+    let r_max = (cx * cx + cy * cy).sqrt().max(1e-6);
     let mut warped = vec![[0.0_f32; 3]; pixels.len()];
     for (index, out) in warped.iter_mut().enumerate() {
         let x = index as u32 % width;
@@ -187,18 +230,22 @@ pub fn apply_geometry(pixels: &mut Vec<[f32; 3]>, width: u32, height: u32, entry
         let r_out = (dx * dx + dy * dy).sqrt() / r_max;
         // Priority: exact per-channel DNG warp (the camera's own correction
         // via Adobe's converter) → measured radial map → polynomial fixed
-        // point. All factors clamp so the gather never leaves the raw.
+        // point.
         let factors: [f32; 3] = {
             let r2 = r_out * r_out;
             let f = |plane: [f32; 4]| {
                 (plane[0] + plane[1] * r2 + plane[2] * r2 * r2 + plane[3] * r2 * r2 * r2)
-                    .clamp(0.2, 1.0)
+                    .clamp(0.2, 2.0)
             };
             if entry.warp.iter().any(|plane| plane[0] > 0.0) {
                 [f(entry.warp[0]), f(entry.warp[1]), f(entry.warp[2])]
             } else if entry.radial_map.len() == VIGNETTE_LUT_LEN {
-                let factor = vignette_at(&entry.radial_map, r_out);
-                [factor, factor, factor]
+                let factor = vignette_at(&entry.radial_map, r_out).clamp(0.2, 2.0);
+                [
+                    (factor * scale_r).clamp(0.2, 2.0),
+                    factor,
+                    (factor * scale_b).clamp(0.2, 2.0),
+                ]
             } else {
                 polynomial(r_out)
             }
@@ -449,5 +496,38 @@ mod tests {
             corner_radius,
             vignette_at(&lut, corner_radius)
         );
+    }
+
+    #[test]
+    fn select_interpolates_warp_between_focal_entries() {
+        let profile = LensProfile {
+            model: "TestCam".to_owned(),
+            entries: vec![
+                FocalEntry {
+                    focal_mm: 20.0,
+                    vignette: vec![1.0; VIGNETTE_LUT_LEN],
+                    warp: [[1.0, 0.0, 0.0, 0.0]; 3],
+                    radial_map: Vec::new(),
+                    zoom: 1.0,
+                    k1: 0.0,
+                    k2: 0.0,
+                    scale_r: 1.0,
+                    scale_b: 1.0,
+                },
+                FocalEntry {
+                    focal_mm: 40.0,
+                    vignette: vec![1.0; VIGNETTE_LUT_LEN],
+                    warp: [[1.0, 0.2, 0.0, 0.0]; 3],
+                    radial_map: Vec::new(),
+                    zoom: 1.0,
+                    k1: 0.0,
+                    k2: 0.0,
+                    scale_r: 1.0,
+                    scale_b: 1.0,
+                },
+            ],
+        };
+        let mid = profile.select("TestCam", Some(30.0)).unwrap();
+        assert!((mid.warp[0][1] - 0.1).abs() < 1e-5, "got {:?}", mid.warp);
     }
 }

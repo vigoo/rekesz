@@ -140,9 +140,10 @@ fn parse_prd_value(segment: &str) -> Option<&str> {
     let len_hex = rest.get(..3)?;
     let value = rest.get(3..)?;
     let length = usize::from_str_radix(len_hex, 16).ok()?;
-    let end = value.len().min(length);
-    // The value may end mid-character for a multibyte name; lossy decoding
-    // below tolerates that.
+    let mut end = value.len().min(length);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
     Some(value[..end].trim_end_matches([' ', '\0']))
 }
 
@@ -210,7 +211,8 @@ pub fn parse_area(text: &str) -> Option<(u32, u32)> {
 /// A length in 1/100 inch as whole pixels at `dpi`, floored so it never
 /// overshoots the area.
 pub fn to_pixels(hundredths: u32, dpi: u32) -> i32 {
-    ((hundredths as u64 * dpi as u64) / 100) as i32
+    let pixels = (u64::from(hundredths) * u64::from(dpi)) / 100;
+    i32::try_from(pixels).unwrap_or(i32::MAX)
 }
 
 /// The wire DPIs a flatbed scan may request: `#RSMLIST` ∩ `#RSSLIST`, capped
@@ -376,6 +378,9 @@ pub fn region_window(
     );
     let w_px = to_pixels(area.0, dpi);
     let h_px = to_pixels(area.1, dpi);
+    if w_px <= 0 || h_px <= 0 {
+        return Err("the scanner reported an empty scan area".to_string());
+    }
     let x0 = ((lo_x * f64::from(w_px)).round() as i32).clamp(0, w_px);
     let y0 = ((lo_y * f64::from(h_px)).round() as i32).clamp(0, h_px);
     let x1 = ((hi_x * f64::from(w_px)).round() as i32).clamp(x0, w_px);

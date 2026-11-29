@@ -48,8 +48,14 @@ impl DecodedSourceCache {
     pub(in crate::rendering) fn set_capacity(&self, capacity: usize) {
         let capacity = capacity.max(1);
         self.capacity.store(capacity, Ordering::Relaxed);
-        let mut entries = self.entries.lock().unwrap();
-        let mut order = self.order.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         while order.len() > capacity {
             if let Some(oldest) = order.pop_front() {
                 entries.remove(&oldest);
@@ -65,11 +71,23 @@ impl DecodedSourceCache {
     ) -> image::ImageResult<Arc<DecodedSource>> {
         let mut decode = Some(decode);
         loop {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match entries.get(&key) {
                 Some(DecodedSourceEntry::Ready(source)) => {
+                    let source = source.clone();
+                    let mut order = self
+                        .order
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    order.retain(|candidate| candidate != &key);
+                    order.push_back(key);
+                    drop(order);
+                    drop(entries);
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(source.clone());
+                    return Ok(source);
                 }
                 Some(DecodedSourceEntry::Loading) => {
                     if cancelled.load(Ordering::Acquire) {
@@ -78,18 +96,28 @@ impl DecodedSourceCache {
                     drop(
                         self.wake
                             .wait_timeout(entries, std::time::Duration::from_millis(20))
-                            .unwrap(),
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
                     );
                 }
                 None => {
                     entries.insert(key.clone(), DecodedSourceEntry::Loading);
                     drop(entries);
+                    let mut guard = LoadingGuard {
+                        cache: self,
+                        key: Some(key.clone()),
+                    };
                     let result = decode.take().expect("decode closure used once")();
-                    let mut entries = self.entries.lock().unwrap();
+                    let mut entries = self
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match &result {
                         Ok(source) => {
                             entries.insert(key.clone(), DecodedSourceEntry::Ready(source.clone()));
-                            let mut order = self.order.lock().unwrap();
+                            let mut order = self
+                                .order
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                             order.retain(|candidate| candidate != &key);
                             order.push_back(key.clone());
                             while order.len() > self.capacity.load(Ordering::Relaxed) {
@@ -104,11 +132,42 @@ impl DecodedSourceCache {
                             entries.remove(&key);
                         }
                     }
+                    guard.disarm();
                     drop(entries);
                     self.wake.notify_all();
                     return result;
                 }
             }
+        }
+    }
+}
+
+/// Ensures an unwinding panic inside the decode closure removes the `Loading`
+/// sentinel and wakes waiting threads instead of wedging them forever.
+struct LoadingGuard<'a> {
+    cache: &'a DecodedSourceCache,
+    key: Option<DecodedSourceKey>,
+}
+
+impl LoadingGuard<'_> {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut entries = self
+                .cache
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(entries.get(&key), Some(DecodedSourceEntry::Loading)) {
+                entries.remove(&key);
+            }
+            drop(entries);
+            self.cache.wake.notify_all();
         }
     }
 }

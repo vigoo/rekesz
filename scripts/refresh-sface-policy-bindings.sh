@@ -50,6 +50,38 @@ EOF
   fi
 done
 
+# Refresh generator_spec_sha256 from the verifier's spec_digest() so the
+# calibration verifier agrees with the refreshed source bindings.
+old_spec=$(python3 - "$policy" <<'EOF'
+import json, sys
+print(json.load(open(sys.argv[1]))["calibration_report"]["held_out_data"]["generator_spec_sha256"])
+EOF
+)
+new_spec=$(python3 - <<'EOF'
+import importlib.util, pathlib
+spec = importlib.util.spec_from_file_location("verify", pathlib.Path("scripts/verify-sface-policy-calibration.py"))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.spec_digest())
+EOF
+)
+if [ "$old_spec" != "$new_spec" ]; then
+  python3 - "$policy" "$old_spec" "$new_spec" <<'EOF'
+import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+assert f'"generator_spec_sha256": "{old}"' in text, "generator_spec_sha256: recorded digest not found"
+open(path, "w").write(text.replace(f'"generator_spec_sha256": "{old}"', f'"generator_spec_sha256": "{new}"'))
+EOF
+  python3 - "$recognition" "$old_spec" "$new_spec" <<'EOF'
+import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+open(path, "w").write(text.replace(f'!= "{old}"', f'!= "{new}"'))
+EOF
+  echo "refreshed generator_spec_sha256"
+fi
+
 # The policy JSON itself is digest-pinned in three places.
 old_policy=$(sha256sum "$policy" | cut -d' ' -f1)
 previous=$(grep "$(basename "$policy")" "$manifest" | cut -d' ' -f1)

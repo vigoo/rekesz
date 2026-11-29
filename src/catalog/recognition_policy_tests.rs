@@ -25,4 +25,7 @@ fn acceptance_uses_inclusive_absolute_exemplar_and_margin_boundaries() {
     assert_eq!(accepted_margin(policy, 0.749, 0.90, Some(0.0)), None);
     assert_eq!(accepted_margin(policy, 0.90, 0.749, Some(0.0)), None);
     assert_eq!(accepted_margin(policy, 0.75, 0.75, Some(0.501)), None);
+    assert_eq!(accepted_margin(policy, f32::NAN, 0.90, Some(0.0)), None);
+    assert_eq!(accepted_margin(policy, 0.90, f32::NAN, Some(0.0)), None);
+    assert_eq!(accepted_margin(policy, 0.90, 0.90, Some(f32::NAN)), None);
 }

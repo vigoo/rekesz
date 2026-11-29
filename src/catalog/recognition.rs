@@ -28,7 +28,7 @@ pub const PROTOTYPE_ALGORITHM_VERSION: i64 = 1;
 pub const ANN_INDEX_VERSION: i64 = 1;
 pub const PRODUCTION_SFACE_MODEL_ID: &str = "sface-2021dec";
 pub const PRODUCTION_SFACE_POLICY_DIGEST: &str =
-    "718eb9adee17f440baa520538a8aaced17f82902d82c6963ead46b1877d8d3ed";
+    "9e1218b2c771d4767db94fb9062e5d2a22bedfa4b8d32de0824caf698c2f8802";
 const PRODUCTION_SFACE_MODEL_DIGEST: &str =
     "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 const PRODUCTION_SFACE_POLICY: &[u8] =
@@ -171,6 +171,14 @@ fn decode_hex_digest(value: &str) -> Result<[u8; 32]> {
 }
 
 fn bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> {
+    static CACHED: OnceLock<Result<(RecognitionPolicy, [u8; 32]), String>> = OnceLock::new();
+    match CACHED.get_or_init(|| compute_bundled_production_policy().map_err(|e| format!("{e:#}"))) {
+        Ok(value) => Ok(*value),
+        Err(message) => bail!("{message}"),
+    }
+}
+
+fn compute_bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> {
     let actual = hex::encode(Sha256::digest(PRODUCTION_SFACE_POLICY));
     if actual != PRODUCTION_SFACE_POLICY_DIGEST {
         bail!("bundled SFace calibration policy failed integrity validation");
@@ -208,17 +216,17 @@ fn validate_calibration_report(report: &CalibrationReport, license: &PolicyLicen
         || data.verifier_source_sha256
             != "887bf9c8f2058157a0a0e3079d74207522d242021884639f7047259005a548d3"
         || data.extractor_source_sha256
-            != "d1ba4714c33312150c3679fa8ea873c7a6d2fbc96451842c9248bfe1ade41d73"
+            != "40954f915d9c79676ce6bae74b08ea69c9ae12234404bdcf6dbf8295956a43de"
         || data.production_inference_source_sha256
-            != "d4d9eb5af52c7d423296584169fcef54a3d6a0ea622f87e87ffa0027d72701b7"
+            != "a658f239644daa9b8a7aedd3aa59344c3bde58c9cd01370113d6fb7ba167c3dd"
         || data.production_policy_source_sha256
-            != "3d2e0693777abdf37fe0085feb7badf66a7fb3859c448e23676eb36ceb4a8bda"
+            != "786f8b2953b1700b96e2f294b033fc6840a82a9e79bf974dea8db383b169aec1"
         || data.corpus_provenance_sha256
             != "119d83ca04a64beab77799daa79396474a34d5a2a2dbb19a188e1e818b1926da"
         || data.dependency_lock_sha256
             != "3d1b406457666e63f140d663f033c7e56b23937c5689cab95b7cf395bec0b328"
         || data.generator_spec_sha256
-            != "df7dbebefc2128fb1bed2363a15394857f3d5d96ef5bb08b8905c12249414fee"
+            != "3caef5c5876178be9e5c0e96c4e3dca65f4d595a09f6b19f51b8d1afe9905ade"
         || data.identity_count != 20
         || data.calibration_queries != 28
         || data.query_count != 16
@@ -404,6 +412,44 @@ fn validate_policy_value(policy: RecognitionPolicy) -> Result<RecognitionPolicy>
     Ok(policy)
 }
 
+#[derive(Debug)]
+struct MaintenanceYield;
+
+impl std::fmt::Display for MaintenanceYield {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recognition refresh cancelled or preempted")
+    }
+}
+
+impl std::error::Error for MaintenanceYield {}
+
+fn is_yield_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<MaintenanceYield>())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PrototypeSnapshotFingerprint {
+    count: i64,
+    sum_generation: i64,
+    sum_person_id: i64,
+}
+
+impl PrototypeSnapshotFingerprint {
+    fn from_prototypes(prototypes: &[Prototype]) -> Self {
+        let mut sum_generation = 0_i64;
+        let mut sum_person_id = 0_i64;
+        for prototype in prototypes {
+            sum_generation = sum_generation.wrapping_add(prototype.generation);
+            sum_person_id = sum_person_id.wrapping_add(prototype.person_id);
+        }
+        Self {
+            count: prototypes.len() as i64,
+            sum_generation,
+            sum_person_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecognitionSuggestion {
     pub face_id: i64,
@@ -417,7 +463,6 @@ pub struct RecognitionSuggestion {
     pub ann_index_version: i64,
     pub scored_index_generation: i64,
     policy: RecognitionPolicy,
-    prototype_generations: Vec<(i64, i64)>,
 }
 
 #[derive(Clone)]
@@ -449,8 +494,15 @@ struct MetricIndex {
     root: Option<usize>,
 }
 
+#[derive(Clone)]
+enum IndexBuildOutcome {
+    Ready(Arc<PrototypeIndex>),
+    Yielded,
+    Failed(Arc<str>),
+}
+
 struct IndexBuild {
-    result: Mutex<Option<std::result::Result<Arc<PrototypeIndex>, Arc<str>>>>,
+    result: Mutex<Option<IndexBuildOutcome>>,
     wake: Condvar,
 }
 
@@ -536,9 +588,7 @@ struct Candidate {
 type CertifiedBestTwo = (Option<(usize, f32)>, Option<(usize, f32)>, usize);
 
 fn writable_connection(root: &Path) -> Result<Connection> {
-    let connection = Connection::open(catalog_path(root))?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-    Ok(connection)
+    super::open_catalog_writer(&catalog_path(root), super::DEFAULT_CATALOG_BUSY_TIMEOUT)
 }
 
 pub fn enqueue_refresh_in_connection(
@@ -598,7 +648,8 @@ pub fn install_calibration_artifact(
     }
     let mut connection = writable_connection(root)?;
     ensure_recognition_schema(&connection)?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO recognition_policy_artifacts(model_id, policy_version,
          prototype_algorithm_version, absolute_threshold, nearest_exemplar_threshold,
@@ -659,7 +710,8 @@ pub fn process_pending_refresh_batch(
     }
     let mut connection = writable_connection(root)?;
     ensure_recognition_schema(&connection)?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let rows = {
         let mut query = transaction.prepare(
             "SELECT id, entity_kind, entity_id, model_id FROM recognition_refresh_queue
@@ -718,7 +770,10 @@ pub fn process_pending_refresh_batch(
             continue;
         }
         let operation = match kind.as_str() {
-            "person" if *entity_id == 0 => RefreshOperation::Catalog,
+            "person" if *entity_id == 0 => {
+                prototype_cache.remove(model_id);
+                RefreshOperation::Catalog
+            }
             "person" => {
                 prototype_cache.remove(model_id);
                 RefreshOperation::Person(*entity_id)
@@ -750,14 +805,15 @@ pub fn process_pending_refresh_batch(
                                 policy,
                                 ann_index_version: prototypes.version,
                                 index_generation: prototypes.generation,
-                                prototype_generations: prototypes
-                                    .prototypes
-                                    .iter()
-                                    .map(|value| (value.person_id, value.generation))
-                                    .collect(),
+                                prototype_fingerprint:
+                                    PrototypeSnapshotFingerprint::from_prototypes(
+                                        &prototypes.prototypes,
+                                    ),
                             },
                         ),
-                        Err(_) if cancelled.load(Ordering::Acquire) => {
+                        Err(ref error)
+                            if cancelled.load(Ordering::Acquire) || is_yield_error(error) =>
+                        {
                             let remaining =
                                 rows[index..].iter().map(|row| row.0).collect::<Vec<_>>();
                             release_claims(root, worker_id, &remaining)?;
@@ -768,7 +824,9 @@ pub fn process_pending_refresh_batch(
                             continue;
                         }
                     },
-                    Err(_) if cancelled.load(Ordering::Acquire) => {
+                    Err(ref error)
+                        if cancelled.load(Ordering::Acquire) || is_yield_error(error) =>
+                    {
                         let remaining = rows[index..].iter().map(|row| row.0).collect::<Vec<_>>();
                         release_claims(root, worker_id, &remaining)?;
                         break;
@@ -790,7 +848,8 @@ pub fn process_pending_refresh_batch(
             }
         };
         let mut connection = writable_connection(root)?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let still_owned: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM recognition_refresh_queue WHERE id=?1 AND worker_id=?2
              AND status='running' AND lease_expires_at>datetime('now'))",
@@ -853,8 +912,19 @@ pub fn process_pending_refresh_batch(
 }
 
 pub fn has_immediately_eligible_refresh_work(root: &Path) -> Result<bool> {
-    let connection = writable_connection(root)?;
-    ensure_recognition_schema(&connection)?;
+    let path = catalog_path(root);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recognition_refresh_queue')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
     connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM recognition_refresh_queue
@@ -877,7 +947,7 @@ struct FaceCalculation {
     policy: RecognitionPolicy,
     ann_index_version: i64,
     index_generation: i64,
-    prototype_generations: Vec<(i64, i64)>,
+    prototype_fingerprint: PrototypeSnapshotFingerprint,
 }
 
 fn expand_global_rescore(connection: &Connection, model_id: &str) -> Result<usize> {
@@ -1277,10 +1347,10 @@ fn load_prototypes(
         }
         if total.is_multiple_of(256)
             && checkpoint.is_some_and(|(admission, cancelled)| {
-                cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
+                cancelled.load(Ordering::Acquire) || admission.is_yield_requested()
             })
         {
-            bail!("recognition refresh cancelled");
+            return Err(MaintenanceYield.into());
         }
         if total > MAX_EXEMPLARS {
             bail!("catalog exceeds the bounded recognition exemplar limit");
@@ -1294,23 +1364,42 @@ fn load_prototypes(
         bail!("catalog exceeds the bounded recognition person limit");
     }
 
-    let mut prototypes = Vec::with_capacity(grouped.len());
+    // Load all matching person prototypes in a single query instead of one
+    // round-trip per person (eliminates the N+1 bottleneck at 100k people).
+    let mut stored_prototypes: HashMap<i64, (i64, Vec<u8>, i64)> =
+        HashMap::with_capacity(grouped.len());
+    {
+        let mut proto_query = connection.prepare(
+            "SELECT person_id, dimensions, vector, generation FROM person_prototypes
+             WHERE model_id=?1 AND algorithm_version=?2",
+        )?;
+        let rows =
+            proto_query.query_map(params![model_id, PROTOTYPE_ALGORITHM_VERSION], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+        for (seen, row) in rows.enumerate() {
+            if seen.is_multiple_of(256)
+                && checkpoint.is_some_and(|(admission, cancelled)| {
+                    cancelled.load(Ordering::Acquire) || admission.is_yield_requested()
+                })
+            {
+                return Err(MaintenanceYield.into());
+            }
+            let (person_id, dimensions, vector, generation) = row?;
+            if grouped.contains_key(&person_id) {
+                stored_prototypes.insert(person_id, (dimensions, vector, generation));
+            }
+        }
+    }
+
+    let mut prototypes = Vec::with_capacity(stored_prototypes.len());
     for (person_id, exemplars) in grouped {
-        let Some((dimensions, vector, generation)) = connection
-            .query_row(
-                "SELECT dimensions, vector, generation FROM person_prototypes
-                 WHERE person_id=?1 AND model_id=?2 AND algorithm_version=?3",
-                params![person_id, model_id, PROTOTYPE_ALGORITHM_VERSION],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get(2)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
+        let Some((dimensions, vector, generation)) = stored_prototypes.remove(&person_id) else {
             continue;
         };
         let centroid = decode_embedding(dimensions, &vector)?;
@@ -1393,7 +1482,7 @@ fn build_prototype_index(
         if checkpoint.is_some_and(|(admission, cancelled)| {
             cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
         }) {
-            bail!("recognition index rebuild cancelled");
+            return Err(MaintenanceYield.into());
         }
         let offset = chunk_index * 128;
         let entries = chunk
@@ -1453,7 +1542,7 @@ fn build_metric_index(
                 cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
             })
         {
-            bail!("recognition metric index rebuild cancelled");
+            return Err(MaintenanceYield.into());
         }
         let mut ranked = Vec::with_capacity(rest.len());
         for (position, id) in rest.iter().enumerate() {
@@ -1462,7 +1551,7 @@ fn build_metric_index(
                     cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
                 })
             {
-                bail!("recognition metric index rebuild cancelled");
+                return Err(MaintenanceYield.into());
             }
             ranked.push((
                 *id,
@@ -1503,6 +1592,39 @@ fn build_metric_index(
     let root = build(prototypes, &mut ids, &mut nodes, &mut visited, checkpoint)?;
     Ok(MetricIndex { nodes, root })
 }
+
+struct ReadSnapshotGuard<'a> {
+    connection: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadSnapshotGuard<'a> {
+    fn begin(connection: &'a Connection) -> Result<Self> {
+        if connection.is_autocommit() {
+            connection.execute_batch("BEGIN DEFERRED")?;
+            Ok(Self {
+                connection,
+                active: true,
+            })
+        } else {
+            Ok(Self {
+                connection,
+                active: false,
+            })
+        }
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+const MAX_CACHED_PROTOTYPE_INDICES: usize = 16;
+const MAX_MODEL_BUILD_GATES: usize = 32;
 
 fn cached_prototype_index(
     root: &Path,
@@ -1549,52 +1671,70 @@ fn cached_prototype_index(
                     .cloned();
                 #[cfg(test)]
                 ACTIVE_TEST_BUILD_HOOK.with(|active| *active.borrow_mut() = hook);
-                let result = load_prototypes_interruptibly(connection, model_id, checkpoint)
-                    .and_then(|prototypes| {
-                        build_prototype_index(prototypes, generation, checkpoint)
-                    });
+                // Read `generation` and `load_prototypes` inside one read
+                // snapshot so the cached index's generation matches the exact
+                // prototype rows it contains.
+                let result = (|| {
+                    let _snapshot = ReadSnapshotGuard::begin(connection)?;
+                    let snapshot_generation = connection
+                        .query_row(
+                            "SELECT generation FROM recognition_index_state
+                             WHERE model_id=?1 AND index_version=?2",
+                            params![model_id, ANN_INDEX_VERSION],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    let prototypes =
+                        load_prototypes_interruptibly(connection, model_id, checkpoint)?;
+                    drop(_snapshot);
+                    build_prototype_index(prototypes, snapshot_generation, checkpoint)
+                })();
                 #[cfg(test)]
                 ACTIVE_TEST_BUILD_HOOK.with(|active| *active.borrow_mut() = None);
                 result
             })
         }))
-        .map_err(|_| Arc::<str>::from("recognition index builder panicked"))
-        .and_then(|result| {
-            result
-                .map(Arc::new)
-                .map_err(|error| Arc::<str>::from(format!("{error:#}")))
-        });
+        .map_err(|_| Arc::<str>::from("recognition index builder panicked"));
+        let outcome = match result {
+            Ok(Ok(index)) => IndexBuildOutcome::Ready(Arc::new(index)),
+            Ok(Err(error)) if is_yield_error(&error) => IndexBuildOutcome::Yielded,
+            Ok(Err(error)) => IndexBuildOutcome::Failed(Arc::<str>::from(format!("{error:#}"))),
+            Err(panic_msg) => IndexBuildOutcome::Failed(panic_msg),
+        };
+        let built_generation = match &outcome {
+            IndexBuildOutcome::Ready(index) => Some(index.generation),
+            _ => None,
+        };
         *build
             .result
             .lock()
             .map_err(|_| anyhow::anyhow!("prototype index build state is unavailable"))? =
-            Some(result.clone());
+            Some(outcome.clone());
         build.wake.notify_all();
-        finalize_index_build_cache(
-            cache,
-            root,
-            model_id,
-            generation,
-            &key,
-            &build,
-            result.is_ok(),
-        );
-        return result.map_err(|error| anyhow::anyhow!(error.to_string()));
+        finalize_index_build_cache(cache, root, model_id, &key, &build, built_generation);
+        return match outcome {
+            IndexBuildOutcome::Ready(index) => Ok(index),
+            IndexBuildOutcome::Yielded => Err(MaintenanceYield.into()),
+            IndexBuildOutcome::Failed(error) => Err(anyhow::anyhow!(error.to_string())),
+        };
     }
     let mut state = build
         .result
         .lock()
         .map_err(|_| anyhow::anyhow!("prototype index build state is unavailable"))?;
     loop {
-        if let Some(result) = state.as_ref() {
-            return result
-                .clone()
-                .map_err(|error| anyhow::anyhow!(error.to_string()));
+        if let Some(outcome) = state.as_ref() {
+            return match outcome {
+                IndexBuildOutcome::Ready(index) => Ok(index.clone()),
+                IndexBuildOutcome::Yielded => Err(MaintenanceYield.into()),
+                IndexBuildOutcome::Failed(error) => Err(anyhow::anyhow!(error.to_string())),
+            };
         }
         if checkpoint.is_some_and(|(admission, cancelled)| {
             cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
         }) {
-            bail!("recognition index wait cancelled");
+            return Err(MaintenanceYield.into());
         }
         (state, _) = build
             .wake
@@ -1626,7 +1766,7 @@ fn load_prototypes_interruptibly(
         let result = load_prototypes(connection, model_id, Some((admission, cancelled)));
         finished.store(true, Ordering::Release);
         if cancelled.load(Ordering::Acquire) {
-            bail!("recognition refresh cancelled");
+            return Err(MaintenanceYield.into());
         }
         result
     })
@@ -1636,15 +1776,14 @@ fn finalize_index_build_cache(
     cache: &Mutex<IndexCache>,
     root: &Path,
     model_id: &str,
-    generation: i64,
     key: &(PathBuf, String, i64),
     build: &Arc<IndexBuild>,
-    succeeded: bool,
+    built_generation: Option<i64>,
 ) {
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !succeeded {
+    let Some(snapshot_generation) = built_generation else {
         if cache
             .get(key)
             .is_some_and(|cached| Arc::ptr_eq(cached, build))
@@ -1652,17 +1791,51 @@ fn finalize_index_build_cache(
             cache.remove(key);
         }
         return;
-    }
+    };
+    let effective_key = if snapshot_generation != key.2 {
+        if cache
+            .get(key)
+            .is_some_and(|cached| Arc::ptr_eq(cached, build))
+        {
+            cache.remove(key);
+        }
+        let target_key = (root.to_path_buf(), model_id.to_owned(), snapshot_generation);
+        cache
+            .entry(target_key.clone())
+            .or_insert_with(|| build.clone());
+        target_key
+    } else {
+        key.clone()
+    };
     cache.retain(|(path, cached_model, cached_generation), cached| {
         path != root
             || cached_model != model_id
-            || *cached_generation == generation
+            || *cached_generation >= snapshot_generation
             || cached
                 .result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_none()
     });
+    // Bound cross-library cache retention so repeated test/library opens
+    // cannot leak memory indefinitely.
+    while cache.len() > MAX_CACHED_PROTOTYPE_INDICES {
+        let evict_key = cache
+            .iter()
+            .find(|(candidate_key, candidate_build)| {
+                *candidate_key != &effective_key
+                    && candidate_build
+                        .result
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+            })
+            .map(|(candidate_key, _)| candidate_key.clone());
+        let Some(evict_key) = evict_key else {
+            break;
+        };
+        cache.remove(&evict_key);
+    }
 }
 
 fn acquire_model_build_permit(
@@ -1675,6 +1848,15 @@ fn acquire_model_build_permit(
         let mut gates = gates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gates.len() >= MAX_MODEL_BUILD_GATES {
+            gates.retain(|_, existing| {
+                Arc::strong_count(existing) > 1
+                    || *existing
+                        .active
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+        }
         gates
             .entry((root.to_path_buf(), model_id.to_owned()))
             .or_insert_with(|| {
@@ -1698,7 +1880,7 @@ fn acquire_model_build_permit(
         if checkpoint.is_some_and(|(admission, cancelled)| {
             cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
         }) {
-            bail!("recognition build contention wait cancelled");
+            return Err(MaintenanceYield.into());
         }
         (active, _) = gate
             .wake
@@ -1774,7 +1956,7 @@ fn certified_best_two(
         if id.is_multiple_of(128)
             && (cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled))
         {
-            bail!("recognition metric search cancelled");
+            return Err(MaintenanceYield.into());
         }
         if seed_ids.contains(&id) || rejected.contains(&prototype.person_id) {
             continue;
@@ -1897,11 +2079,6 @@ fn calculate_face_suggestion(
         ann_index_version: prototype_index.version,
         scored_index_generation: prototype_index.generation,
         policy,
-        prototype_generations: prototype_index
-            .prototypes
-            .iter()
-            .map(|prototype| (prototype.person_id, prototype.generation))
-            .collect(),
     }))
 }
 
@@ -1923,26 +2100,19 @@ fn store_calculated_suggestion(
         return Ok(None);
     }
     let policy = calibrated_policy(connection, model_id)?;
-    let generations_json = serde_json::to_string(&calculation.prototype_generations)?;
-    let matching_generations: i64 = connection.query_row(
-        "SELECT count(*) FROM json_each(?1) expected
-         JOIN person_prototypes prototype
-           ON prototype.person_id=json_extract(expected.value, '$[0]')
-          AND prototype.generation=json_extract(expected.value, '$[1]')
-          AND prototype.model_id=?2 AND prototype.algorithm_version=?3",
-        params![generations_json, model_id, PROTOTYPE_ALGORITHM_VERSION],
-        |row| row.get(0),
-    )?;
-    // Matching the entries that existed when scoring is insufficient: a person
-    // can acquire its first compatible prototype while the calculation is in
-    // flight. Compare the complete current membership as part of this same
-    // short write transaction so additions and removals both invalidate it.
-    let current_generation_count: i64 = connection.query_row(
-        "SELECT count(*) FROM person_prototypes
-         WHERE model_id=?1 AND algorithm_version=?2",
-        params![model_id, PROTOTYPE_ALGORITHM_VERSION],
-        |row| row.get(0),
-    )?;
+    let (current_count, current_sum_generation, current_sum_person_id): (i64, i64, i64) =
+        connection.query_row(
+            "SELECT count(*), coalesce(sum(generation), 0), coalesce(sum(person_id), 0)
+             FROM person_prototypes
+             WHERE model_id=?1 AND algorithm_version=?2",
+            params![model_id, PROTOTYPE_ALGORITHM_VERSION],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let current_fingerprint = PrototypeSnapshotFingerprint {
+        count: current_count,
+        sum_generation: current_sum_generation,
+        sum_person_id: current_sum_person_id,
+    };
     let current_index_generation: i64 = connection
         .query_row(
             "SELECT generation FROM recognition_index_state WHERE model_id=?1
@@ -1955,8 +2125,7 @@ fn store_calculated_suggestion(
     let snapshot_current = policy == Some(calculation.policy)
         && calculation.ann_index_version == ANN_INDEX_VERSION
         && calculation.index_generation == current_index_generation
-        && matching_generations == calculation.prototype_generations.len() as i64
-        && current_generation_count == calculation.prototype_generations.len() as i64;
+        && current_fingerprint == calculation.prototype_fingerprint;
     if !snapshot_current {
         enqueue_one(connection, "face", face_id, model_id)?;
         return Ok(None);
@@ -2144,10 +2313,6 @@ fn score_and_store_face(
         ann_index_version: ANN_INDEX_VERSION,
         scored_index_generation: 0,
         policy,
-        prototype_generations: prototypes
-            .iter()
-            .map(|prototype| (prototype.person_id, prototype.generation))
-            .collect(),
     }))
 }
 

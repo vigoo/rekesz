@@ -648,7 +648,9 @@ fn older_generation_completion_preserves_newer_inflight_single_flight_entry() {
     let old_key = (root.clone(), MODEL.to_owned(), 1);
     let new_key = (root.clone(), MODEL.to_owned(), 2);
     let old = Arc::new(IndexBuild {
-        result: Mutex::new(Some(Err(Arc::from("completed marker")))),
+        result: Mutex::new(Some(IndexBuildOutcome::Failed(Arc::from(
+            "completed marker",
+        )))),
         wake: Condvar::new(),
     });
     let newer = Arc::new(IndexBuild {
@@ -660,7 +662,7 @@ fn older_generation_completion_preserves_newer_inflight_single_flight_entry() {
         (new_key.clone(), newer.clone()),
     ]));
 
-    finalize_index_build_cache(&cache, &root, MODEL, 1, &old_key, &old, true);
+    finalize_index_build_cache(&cache, &root, MODEL, &old_key, &old, Some(1));
 
     let cache = cache.lock().unwrap();
     assert!(
@@ -1638,11 +1640,7 @@ fn claimed_face_calculation(root: &Path) -> (Connection, i64, FaceCalculation) {
         &AtomicBool::new(false),
     )
     .unwrap();
-    let generations = prototype_index
-        .prototypes
-        .iter()
-        .map(|value| (value.person_id, value.generation))
-        .collect();
+    let fingerprint = PrototypeSnapshotFingerprint::from_prototypes(&prototype_index.prototypes);
     (
         connection,
         queue_id,
@@ -1651,7 +1649,7 @@ fn claimed_face_calculation(root: &Path) -> (Connection, i64, FaceCalculation) {
             policy,
             ann_index_version: prototype_index.version,
             index_generation: prototype_index.generation,
-            prototype_generations: generations,
+            prototype_fingerprint: fingerprint,
         },
     )
 }

@@ -79,6 +79,7 @@ pub(crate) enum AlbumMoveDialog {
 }
 
 /// A move's cards, for the screenshot tour (REKESZ_SHOT_TOUR).
+#[cfg(feature = "screenshot-tour")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TourMoveCard {
     /// The confirmation after a drop.
@@ -123,6 +124,7 @@ pub(crate) struct AlbumMoveState {
     request: u64,
     /// The rename input's caret, toggled by a timer while the card is up.
     pub(crate) rename_caret_visible: bool,
+    rename_caret_generation: u64,
     /// A folder being dragged over the tree.
     pub(crate) tree_drag: Option<TreeDrag>,
     /// Invalidates a pending spring-load when the hover moves on.
@@ -151,6 +153,7 @@ impl AlbumMoveState {
             focus_card: false,
             request: 0,
             rename_caret_visible: true,
+            rename_caret_generation: 0,
             tree_drag: None,
             spring_generation: 0,
             autoscroll_running: false,
@@ -277,6 +280,7 @@ impl PictureBrowser {
         if self.hidden_save_in_flight
             || self.selections_save_in_flight
             || !self.selections_dirty.is_empty()
+            || self.lightroom_import_in_flight
         {
             Some(SAVE_IN_PROGRESS)
         } else {
@@ -433,6 +437,7 @@ impl PictureBrowser {
         // refuse without having touched anything.
         if let Some(message) = self.catalog_save_in_progress() {
             self.fail_album_move(message.to_owned());
+            cx.notify();
             return;
         }
         self.album_move.dialog = Some(AlbumMoveDialog::Running {
@@ -878,6 +883,7 @@ impl PictureBrowser {
 
     /// Show one of a move's cards the way a drag or a click leaves it, for
     /// the screenshot tour. Nothing is moved, made or written.
+    #[cfg(feature = "screenshot-tour")]
     pub(crate) fn tour_show_album_move_card(
         &mut self,
         card: TourMoveCard,
@@ -926,6 +932,7 @@ impl PictureBrowser {
     }
 
     /// Whether the tour's "Move to…" card has read the folder it shows.
+    #[cfg(feature = "screenshot-tour")]
     pub(crate) fn tour_album_move_card_ready(&self) -> bool {
         match &self.album_move.dialog {
             Some(AlbumMoveDialog::Picker(picker)) => picker.is_read(),
@@ -1017,6 +1024,9 @@ impl PictureBrowser {
     /// Toggle the rename card's caret twice a second while the card is up,
     /// so the input reads as a live text field.
     fn blink_rename_caret(&mut self, cx: &mut Context<Self>) {
+        self.album_move.rename_caret_generation =
+            self.album_move.rename_caret_generation.wrapping_add(1);
+        let generation = self.album_move.rename_caret_generation;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1024,10 +1034,12 @@ impl PictureBrowser {
                     .await;
                 let toggled = this
                     .update(cx, |this, cx| {
-                        if matches!(
-                            this.album_move.dialog,
-                            Some(AlbumMoveDialog::Renaming { .. })
-                        ) {
+                        if this.album_move.rename_caret_generation == generation
+                            && matches!(
+                                this.album_move.dialog,
+                                Some(AlbumMoveDialog::Renaming { .. })
+                            )
+                        {
                             this.album_move.rename_caret_visible =
                                 !this.album_move.rename_caret_visible;
                             cx.notify();
@@ -1078,7 +1090,7 @@ impl PictureBrowser {
                     // which no folder name can have.
                     if text.contains('/') || text.contains('\\') {
                         *error = Some("Folder names can't contain “/” or “\\”.".to_owned());
-                    } else {
+                    } else if text.chars().all(|c| !c.is_control()) {
                         name.push_str(text);
                         *error = None;
                     }
@@ -1125,6 +1137,7 @@ impl PictureBrowser {
         // it sat open.
         if let Some(message) = self.catalog_save_in_progress() {
             self.fail_album_move(message.to_owned());
+            cx.notify();
             return;
         }
         self.album_move.dialog = Some(AlbumMoveDialog::Running {

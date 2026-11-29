@@ -699,3 +699,31 @@ fn relocating_what_the_model_does_not_know_is_a_no_op() {
         pictures.join("trips").as_path()
     );
 }
+
+#[test]
+fn concurrent_scans_of_same_directory_do_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
+    let scanner = Arc::new(DirectoryScanner::new(1, crate::jobs::JobLimiter::new(1)));
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let scanner = scanner.clone();
+        let barrier = barrier.clone();
+        let path = dir.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            scanner
+                .scan(
+                    &path,
+                    RawJpegPreference::Raw,
+                    DirectoryScanPriority::Interactive,
+                )
+                .unwrap()
+        }));
+    }
+    for handle in handles {
+        let scan = handle.join().unwrap();
+        assert_eq!(scan.images.len(), 1);
+    }
+}

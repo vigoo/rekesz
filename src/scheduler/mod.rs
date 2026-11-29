@@ -180,6 +180,7 @@ struct State {
     jobs: HashMap<JobKey, Job>,
     pending: HashMap<JobKey, Job>,
     next_sequence: u64,
+    parallelism: usize,
     running: usize,
     completed: u64,
     cancelled: u64,
@@ -235,6 +236,7 @@ impl RenderScheduler {
                 jobs: HashMap::new(),
                 pending: HashMap::new(),
                 next_sequence: 0,
+                parallelism,
                 running: 0,
                 completed: 0,
                 cancelled: 0,
@@ -345,8 +347,13 @@ impl RenderScheduler {
         if let Some(priority) = foreground_promotion {
             preempt_one_lower_priority(&mut state, priority);
         }
+        // Update maintenance admission while still holding `state` (matching
+        // `worker_loop`'s lock order) so a worker finishing the last
+        // foreground job cannot lose its `false` update to a stale `true`.
+        let foreground_blocked = has_foreground_demand(&state);
+        self.maintenance_admission
+            .set_foreground_blocked(foreground_blocked);
         drop(state);
-        self.refresh_maintenance_admission();
         for sender in cancelled_senders {
             let _ = sender.send(JobCompletion::Cancelled);
         }
@@ -360,21 +367,6 @@ impl RenderScheduler {
 
     pub fn maintenance_admission(&self) -> MaintenanceAdmission {
         self.maintenance_admission.clone()
-    }
-
-    fn refresh_maintenance_admission(&self) {
-        let blocked = {
-            let state = self.shared.state.lock().unwrap();
-            state
-                .jobs
-                .values()
-                .chain(state.pending.values())
-                .any(|job| {
-                    effective_priority(job)
-                        .is_some_and(|priority| priority.class >= PriorityClass::Visible)
-                })
-        };
-        self.maintenance_admission.set_foreground_blocked(blocked);
     }
 
     pub fn stats(&self) -> SchedulerStats {
@@ -474,14 +466,27 @@ impl RenderScheduler {
     }
 }
 
+fn has_foreground_demand(state: &State) -> bool {
+    state
+        .jobs
+        .values()
+        .chain(state.pending.values())
+        .any(|job| {
+            effective_priority(job).is_some_and(|priority| priority.class >= PriorityClass::Visible)
+        })
+}
+
 fn preempt_one_lower_priority(state: &mut State, incoming: JobPriority) {
+    if state.running < state.parallelism {
+        return;
+    }
     let candidate = state
         .jobs
         .iter()
         .filter(|(_, job)| {
             job.status == JobStatus::Running
                 && !job.cancelled.load(Ordering::Acquire)
-                && effective_priority(job).is_some_and(|priority| priority < incoming)
+                && effective_priority(job).is_some_and(|priority| priority.class < incoming.class)
         })
         .min_by_key(|(_, job)| (effective_priority(job), Reverse(job.sequence)))
         .map(|(key, _)| key.clone());
@@ -515,7 +520,11 @@ impl Drop for RenderScheduler {
     fn drop(&mut self) {
         let diagnostics = diagnostics_enabled();
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.cancelled += state.queue.len() as u64 + state.pending.len() as u64;
             state.shutdown = true;
             for job in state.jobs.values() {
@@ -524,6 +533,7 @@ impl Drop for RenderScheduler {
             for job in state.pending.values() {
                 job.cancelled.store(true, Ordering::Release);
             }
+            self.maintenance_admission.set_foreground_blocked(false);
         }
         self.shared.wake.notify_all();
         let workers = std::mem::take(&mut self.workers);
@@ -538,7 +548,10 @@ impl Drop for RenderScheduler {
                         let _ = worker.join();
                     }
                     if diagnostics {
-                        let state = shared.state.lock().unwrap();
+                        let state = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         eprintln!(
                             "rekesz scheduler: completed={}, cancelled={}, queue-ms={}, execution-ms={}",
                             state.completed,

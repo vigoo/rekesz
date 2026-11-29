@@ -133,7 +133,12 @@ impl MoveEffects for FakeEffects {
         Ok(())
     }
 
-    fn commit(&self, from: &Path, to: &Path, _progress: Option<&AlbumJobProgress>) -> Result<AlbumMoveRewrite> {
+    fn commit(
+        &self,
+        from: &Path,
+        to: &Path,
+        _progress: Option<&AlbumJobProgress>,
+    ) -> Result<AlbumMoveRewrite> {
         self.commits.set(self.commits.get() + 1);
         if self.commit_failures.get() > 0 {
             self.commit_failures.set(self.commit_failures.get() - 1);
@@ -383,8 +388,7 @@ fn messages_name_the_place_each_refusal_is_about() {
     assert!(invalid.contains("“..”"), "{invalid}");
     assert!(invalid.contains("not a usable folder name"), "{invalid}");
     assert!(
-        message(MoveProblem::Io("denied".to_owned()))
-            .contains("renamed or moved"),
+        message(MoveProblem::Io("denied".to_owned())).contains("renamed or moved"),
         "the shared failure wording covers renames"
     );
     // About the place the album itself would have taken.
@@ -434,6 +438,9 @@ fn messages_name_the_place_each_refusal_is_about() {
             .starts_with("The folder was not changed: the catalog could not be updated. disk full")
     );
     let pending = MoveProblem::CatalogPending("x".to_owned()).message("Italy", into);
-    assert!(pending.starts_with("“Italy” was renamed or moved,"), "{pending}");
+    assert!(
+        pending.starts_with("“Italy” was renamed or moved,"),
+        "{pending}"
+    );
     assert!(pending.contains("could not be put back"), "{pending}");
 }

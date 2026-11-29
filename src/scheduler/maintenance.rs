@@ -268,7 +268,11 @@ impl MaintenanceAdmission {
     }
 
     fn advertise(&self, scheduler_id: u64, candidate: Option<i32>) {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(rank) = candidate {
             state
                 .advertised
@@ -280,36 +284,86 @@ impl MaintenanceAdmission {
         self.shared.wake.notify_all();
     }
 
-    fn wait(&self, cancelled: &AtomicBool) -> bool {
-        let mut state = self.shared.state.lock().unwrap();
-        while Self::foreground_blocked(&state) && !cancelled.load(Ordering::Acquire) {
-            let (next, _) = self
-                .shared
-                .wake
-                .wait_timeout(state, Duration::from_millis(20))
-                .unwrap();
-            state = next;
+    /// Non-blocking check for whether this thread would yield at a checkpoint
+    /// (foreground activity is blocking maintenance or a strictly higher-rank
+    /// waiter is queued). Used by read-snapshot loops that must drop their
+    /// SQLite read transaction instead of blocking while holding it.
+    pub(crate) fn is_yield_requested(&self) -> bool {
+        let owner = thread::current().id();
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Self::foreground_blocked(&state) {
+            return true;
         }
-        !cancelled.load(Ordering::Acquire)
+        if let Some(ActiveSlot { scheduler_id, rank }) = state.active.get(&owner).copied() {
+            return state.waiters.values().any(|waiter| waiter.rank > rank)
+                || state.advertised.iter().any(|(other_scheduler, waiter)| {
+                    *other_scheduler != scheduler_id && waiter.rank > rank
+                });
+        }
+        false
     }
 
     /// Cooperatively yields a maintenance stage while foreground work owns
     /// admission. Returns false when the job was cancelled while waiting.
-    pub(crate) fn checkpoint(&self, cancelled: &AtomicBool) -> bool {
+    pub fn checkpoint(&self, cancelled: &AtomicBool) -> bool {
+        self.checkpoint_with_yield(cancelled, || {})
+    }
+
+    /// Like [`Self::checkpoint`], invoking `on_yield` right before blocking
+    /// when this thread actually yields admission. Callers that hold an outer
+    /// resource permit (such as `JobPermit`) drop it inside `on_yield` so
+    /// foreground work cannot deadlock waiting for that permit while holding
+    /// `foreground_blocked`.
+    pub(crate) fn checkpoint_with_yield(
+        &self,
+        cancelled: &AtomicBool,
+        on_yield: impl FnOnce(),
+    ) -> bool {
         let owner = thread::current().id();
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(slot) = state.active.get(&owner).copied() else {
-            drop(state);
             let wait_started = Instant::now();
-            let resumed = self.wait(cancelled);
-            let waited = wait_started.elapsed();
-            if resumed && waited >= Duration::from_secs(5) {
-                crate::trace::slow_event(&format!(
-                    "admission: checkpoint blocked by foreground gating for {}",
-                    crate::trace::secs(waited),
-                ));
+            let mut on_yield = Some(on_yield);
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !Self::foreground_blocked(&state) {
+                    drop(state);
+                    let waited = wait_started.elapsed();
+                    if waited >= Duration::from_secs(5) {
+                        crate::trace::slow_event(&format!(
+                            "admission: checkpoint blocked by foreground gating for {}",
+                            crate::trace::secs(waited),
+                        ));
+                    }
+                    return true;
+                }
+                if let Some(callback) = on_yield.take() {
+                    drop(state);
+                    callback();
+                    state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                let (next, _) = self
+                    .shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
             }
-            return resumed;
         };
         let ActiveSlot { scheduler_id, rank } = slot;
         // Only strictly higher *base* ranks preempt the running job. Equal-
@@ -330,18 +384,6 @@ impl MaintenanceAdmission {
         // permit. Foreground work always wins; otherwise strictly
         // higher-ranked waiters get the freed capacity first, and this job
         // then re-competes under the normal admission rules.
-        //
-        // The re-queued waiter deliberately starts with a fresh aging clock:
-        // preserving the job's accumulated age would let a long-queued job
-        // (aged to the cap) immediately reacquire past the very preemptor it
-        // yielded to, turning the yield into a no-op.
-        //
-        // Equal-rank work never preempts here, so a service that loops over
-        // its whole durable backlog between checkpoints (the recognition
-        // refresh batches) holds its lane until the backlog drains. That is
-        // bounded and correct: it holds one lane of `max_active`, and any
-        // strictly higher-ranked arrival (selected subtree, inventory) still
-        // takes the lane at its next checkpoint.
         let yield_started = Instant::now();
         crate::trace::event(&format!("admission: rank {rank} yielding at a checkpoint"));
         state.active.remove(&owner);
@@ -354,7 +396,16 @@ impl MaintenanceAdmission {
                 queued_at: Instant::now(),
             },
         );
+        // Drop the admission lock before running `on_yield` (which may release
+        // an outer `JobPermit`) so lock ordering stays acyclic.
+        drop(state);
+        on_yield();
         self.shared.wake.notify_all();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if cancelled.load(Ordering::Acquire) {
                 state.waiters.remove(&ticket);
@@ -362,12 +413,6 @@ impl MaintenanceAdmission {
                 return false;
             }
             let waiter_rank = admission_effective_rank(state.waiters.get(&ticket).unwrap());
-            // A queued job from this same scheduler may be unreachable until a
-            // worker frees up (for single-worker services, until this very
-            // worker exits), so its advertisement must not block this job's
-            // reacquisition. Other schedulers' advertisements remain
-            // authoritative even before their workers have registered
-            // admission waiters.
             let beats_advertised = state.advertised.iter().all(|(other_scheduler, other)| {
                 *other_scheduler == scheduler_id || other.rank <= waiter_rank
             });
@@ -401,7 +446,7 @@ impl MaintenanceAdmission {
                 .shared
                 .wake
                 .wait_timeout(state, Duration::from_millis(20))
-                .unwrap();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
     }
@@ -426,7 +471,12 @@ impl MaintenanceAdmission {
 
 impl Drop for ForegroundActivity {
     fn drop(&mut self) {
-        let mut state = self.admission.shared.state.lock().unwrap();
+        let mut state = self
+            .admission
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.foreground_activities = state.foreground_activities.saturating_sub(1);
         let activities = state.foreground_activities;
         drop(state);
@@ -439,7 +489,12 @@ impl Drop for ForegroundActivity {
 
 impl Drop for MaintenancePermit {
     fn drop(&mut self) {
-        let mut state = self.admission.shared.state.lock().unwrap();
+        let mut state = self
+            .admission
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state
             .active
             .get(&self.owner)
@@ -616,14 +671,18 @@ where
     let Some(candidate) = state.jobs.get(key) else {
         return;
     };
+    if candidate.status != MaintenanceJobStatus::Queued {
+        return;
+    }
     let replace = state.advertised_key.as_ref() == Some(key)
         || state
             .advertised_key
             .as_ref()
             .and_then(|advertised| state.jobs.get(advertised))
             .is_none_or(|advertised| {
-                (effective_rank(candidate), Reverse(candidate.sequence))
-                    > (effective_rank(advertised), Reverse(advertised.sequence))
+                advertised.status != MaintenanceJobStatus::Queued
+                    || (effective_rank(candidate), Reverse(candidate.sequence))
+                        > (effective_rank(advertised), Reverse(advertised.sequence))
             });
     if replace {
         state.advertised_key = Some(key.clone());
@@ -704,14 +763,18 @@ where
     /// Enqueue or promote a job. Returns false when an identical key was
     /// already queued/running; its rank is still promoted when appropriate.
     pub fn submit(&self, key: K, rank: i32) -> bool {
+        if self.workers.is_empty() {
+            return false;
+        }
         let mut state = self.shared.state.lock().unwrap();
         if let Some(job) = state.jobs.get_mut(&key) {
             let previous_rank = job.rank;
             job.rank = job.rank.max(rank);
+            let is_queued = job.status == MaintenanceJobStatus::Queued;
             if job.status == MaintenanceJobStatus::Running && !job.rerun_blocked {
                 job.rerun_requested = true;
             }
-            if job.rank != previous_rank {
+            if is_queued && job.rank != previous_rank {
                 self.shared.queue_revision.fetch_add(1, Ordering::AcqRel);
                 consider_advertisement(&self.shared, &mut state, &key);
                 self.shared.admission.shared.wake.notify_all();
@@ -808,14 +871,7 @@ where
 
     pub fn stats(&self) -> MaintenanceStats {
         let mut state = self.shared.state.lock().unwrap();
-        let cutoff = Instant::now() - Duration::from_secs(60);
-        while state
-            .recent_completions
-            .front()
-            .is_some_and(|completed| *completed < cutoff)
-        {
-            state.recent_completions.pop_front();
-        }
+        prune_recent_completions(&mut state.recent_completions, Instant::now());
         MaintenanceStats {
             queued: state.queue.len(),
             running: state.running,
@@ -859,7 +915,11 @@ where
 {
     fn drop(&mut self) {
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.shutdown = true;
             state.cancelled += state.queue.len() as u64;
             for job in state.jobs.values() {
@@ -879,6 +939,14 @@ where
                         let _ = worker.join();
                     }
                 });
+        }
+    }
+}
+
+fn prune_recent_completions(recent: &mut VecDeque<Instant>, now: Instant) {
+    if let Some(cutoff) = now.checked_sub(Duration::from_secs(60)) {
+        while recent.front().is_some_and(|completed| *completed < cutoff) {
+            recent.pop_front();
         }
     }
 }
@@ -972,7 +1040,9 @@ where
             match result {
                 Ok(Ok(())) => {
                     state.completed += 1;
-                    state.recent_completions.push_back(Instant::now());
+                    let now = Instant::now();
+                    prune_recent_completions(&mut state.recent_completions, now);
+                    state.recent_completions.push_back(now);
                     state.last_error = None;
                 }
                 Ok(Err(error)) => {

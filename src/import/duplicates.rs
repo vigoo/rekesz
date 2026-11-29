@@ -59,7 +59,10 @@ impl LibraryIndex {
                     }
                     continue;
                 }
-                let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                let size = metadata.len();
                 if keys.insert(key_for(&entry.file_name().to_string_lossy(), size)) {
                     files += 1;
                     progress(files);

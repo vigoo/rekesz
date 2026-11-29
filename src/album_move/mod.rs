@@ -38,14 +38,14 @@ use crate::{
 /// `Arc`. Phase 1 = renaming the folder on disk (fast); phase 2 = rewriting
 /// the catalog, where `done`/`total` count the entries moved so far.
 #[derive(Default)]
-pub(crate) struct AlbumJobProgress {
+pub struct AlbumJobProgress {
     pub phase: AtomicU8,
     pub done: AtomicUsize,
     pub total: AtomicUsize,
 }
 
-pub(crate) const JOB_PHASE_RENAME: u8 = 1;
-pub(crate) const JOB_PHASE_CATALOG: u8 = 2;
+pub const JOB_PHASE_RENAME: u8 = 1;
+pub const JOB_PHASE_CATALOG: u8 = 2;
 
 /// How long a rename is retried while another program holds a file in the
 /// album open. Windows reports that as a sharing violation; the decoders in
@@ -55,7 +55,7 @@ const IN_USE_RETRY_STEP: Duration = Duration::from_millis(250);
 
 /// What an album contains, counted from disk for the confirmation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AlbumContents {
+pub struct AlbumContents {
     /// Photos the grid would show: supported image files at any depth, a
     /// RAW/JPEG pair counted once.
     pub photos: u64,
@@ -69,7 +69,7 @@ pub(crate) struct AlbumContents {
 impl AlbumContents {
     /// "123 photos · 4 subfolders", marked as a lower bound where folders
     /// could not be read.
-    pub(crate) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         if self.photos == 0 && self.subfolders == 0 && self.unreadable == 0 {
             return "Empty folder".to_owned();
         }
@@ -94,7 +94,7 @@ fn plural(count: u64, noun: &str) -> String {
 
 /// How messages name the library root. It is a description, not a name,
 /// so it is not quoted like a folder's name is.
-pub(crate) const LIBRARY_ROOT_LABEL: &str = "the library root";
+pub const LIBRARY_ROOT_LABEL: &str = "the library root";
 
 /// A folder's name in the corner quotes messages use.
 fn quoted(place: &str) -> String {
@@ -109,7 +109,7 @@ fn quoted(place: &str) -> String {
 /// about the folder the album goes into, others about the place the album
 /// itself would have taken.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MoveDestination<'a> {
+pub struct MoveDestination<'a> {
     /// The new parent, relative to the library ("the library root" at top).
     pub parent: &'a str,
     /// The album's path under that parent.
@@ -120,7 +120,7 @@ pub(crate) struct MoveDestination<'a> {
 /// before anything changed and for failures after, each with a message that
 /// says exactly what state things are in.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum MoveProblem {
+pub enum MoveProblem {
     /// The album is the library root, the catalog folder, a shortcut, or
     /// not a folder inside the library.
     NotAnAlbum,
@@ -151,11 +151,8 @@ pub(crate) enum MoveProblem {
 impl MoveProblem {
     /// The sentence for the error card or the disabled-button hint. `album`
     /// is the folder's name.
-    pub(crate) fn message(&self, album: &str, destination: MoveDestination<'_>) -> String {
-        let MoveDestination {
-            parent,
-            album_path,
-        } = destination;
+    pub fn message(&self, album: &str, destination: MoveDestination<'_>) -> String {
+        let MoveDestination { parent, album_path } = destination;
         match self {
             Self::NotAnAlbum => format!("“{album}” is not a folder in the library."),
             Self::DestinationNotAFolder => {
@@ -172,7 +169,10 @@ impl MoveProblem {
                 format!("“{album}” can't be moved into itself or one of its subfolders.")
             }
             Self::NameTaken => {
-                format!("A folder named “{album}” already exists in {}.", quoted(parent))
+                format!(
+                    "A folder named “{album}” already exists in {}.",
+                    quoted(parent)
+                )
             }
             Self::DestinationOccupied(photos) => format!(
                 "The catalog still lists {} {} at “{album_path}”, but there is no folder there. If they belong to a disk that isn't connected, connect it; otherwise they are left over from a folder removed outside Rekesz, and nothing can be moved there yet.",
@@ -189,22 +189,20 @@ impl MoveProblem {
             Self::InUse => format!(
                 "“{album}” is in use by another program, or you don't have permission to move it. Close the other program and try again."
             ),
-            Self::Catalog(error) => format!(
-                "The folder was not changed: the catalog could not be updated. {error}"
-            ),
+            Self::Catalog(error) => {
+                format!("The folder was not changed: the catalog could not be updated. {error}")
+            }
             Self::CatalogPending(error) => format!(
                 "“{album}” was renamed or moved, but the catalog could not be updated and the folder could not be put back. {error} Restart Rekesz: it will try again to bring the catalog up to date."
             ),
-            Self::Io(error) => format!(
-                "“{album}” could not be renamed or moved: {error}."
-            ),
+            Self::Io(error) => format!("“{album}” could not be renamed or moved: {error}."),
         }
     }
 }
 
 /// A completed move.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MoveOutcome {
+pub struct MoveOutcome {
     /// The album before and after the move, relative to the library root.
     pub from: PathBuf,
     pub to: PathBuf,
@@ -216,7 +214,7 @@ pub(crate) struct MoveOutcome {
 
 /// The effects a move has beyond validation, injectable so failure paths are
 /// deterministic in tests.
-pub(crate) trait MoveEffects {
+pub trait MoveEffects {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Make the catalog follow a folder that was already renamed. Both
     /// paths are relative to the library root.
@@ -261,20 +259,20 @@ impl MoveEffects for LibraryEffects<'_> {
 /// A request that passed [`inspect`]: the paths the move or rename will
 /// use.
 #[derive(Debug)]
-pub(crate) struct Ready {
-    pub(crate) from: PathBuf,
+pub struct Ready {
+    pub from: PathBuf,
     /// The album's destination, relative to the library root.
-    pub(crate) to: PathBuf,
+    pub to: PathBuf,
     /// Other albums whose interrupted moves the inspection finished, each
     /// as (before, after) relative to the library root. The caller has to
     /// make the browser follow them, whatever becomes of its own request.
-    pub(crate) also_moved: Vec<(PathBuf, PathBuf)>,
+    pub also_moved: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Everything that must be true before a move is offered to the user, and
 /// again immediately before it starts. Finishes what an earlier move left
 /// behind; otherwise reads only.
-pub(crate) fn inspect(root: &Path, album: &Path, new_parent: &Path) -> Result<Ready, MoveProblem> {
+pub fn inspect(root: &Path, album: &Path, new_parent: &Path) -> Result<Ready, MoveProblem> {
     check(root, album, new_parent)?;
     let (album, new_parent) = relative_pair(root, album, new_parent)?;
     let to = new_parent.join(file_name(&album));
@@ -283,21 +281,20 @@ pub(crate) fn inspect(root: &Path, album: &Path, new_parent: &Path) -> Result<Re
 
 /// Validate a folder name a rename asks for, for the card's inline
 /// feedback before the engine is engaged at all.
-pub(crate) fn check_rename_name(
-    root: &Path,
-    album: &Path,
-    new_name: &str,
-) -> Result<(), MoveProblem> {
-    check_name(root, album, new_name)
+pub fn check_rename_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProblem> {
+    let album = folder_inside_library(root, album).ok_or(MoveProblem::NotAnAlbum)?;
+    if album.as_os_str().is_empty() {
+        return Err(MoveProblem::NotAnAlbum);
+    }
+    check_name(root, &album, new_name)
 }
 
 /// Windows reserves these device names in any component, with or without
 /// an extension. A rekesz library is portable across platforms (the catalog
 /// stores portable paths), so they are refused everywhere.
 const WINDOWS_RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Characters Windows refuses in a folder name, beyond the separators. Same
@@ -323,17 +320,13 @@ fn check_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProbl
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control())
-        || WINDOWS_INVALID_CHARS
-            .iter()
-            .any(|c| trimmed.contains(*c))
-        || WINDOWS_RESERVED
-            .iter()
-            .any(|reserved| {
-                trimmed
-                    .split_once('.')
-                    .map_or(trimmed, |(stem, _)| stem)
-                    .eq_ignore_ascii_case(reserved)
-            })
+        || WINDOWS_INVALID_CHARS.iter().any(|c| trimmed.contains(*c))
+        || WINDOWS_RESERVED.iter().any(|reserved| {
+            trimmed
+                .split_once('.')
+                .map_or(trimmed, |(stem, _)| stem)
+                .eq_ignore_ascii_case(reserved)
+        })
     {
         return Err(MoveProblem::InvalidName(new_name.to_owned()));
     }
@@ -346,25 +339,40 @@ fn check_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProbl
     // `.rekesz` (the catalog folder's name) needs no arm of its own: the
     // leading-dot rule above already refuses it.
     let parent = album.parent().unwrap_or(Path::new(""));
-    if std::fs::symlink_metadata(root.join(parent).join(trimmed)).is_ok() {
+    let target = root.join(parent).join(trimmed);
+    if std::fs::symlink_metadata(&target).is_ok()
+        && !catalog::album_move::same_directory(&root.join(album), &target)
+    {
         return Err(MoveProblem::NameTaken);
     }
     Ok(())
 }
 
+/// True when `from` moved to `to` on disk, including case-only renames on
+/// case-insensitive filesystems where both paths resolve to the same inode.
+fn disk_shows_moved(from: &Path, to: &Path) -> bool {
+    if catalog::album_move::absent(from) && !catalog::album_move::absent(to) {
+        return true;
+    }
+    if from != to && catalog::album_move::same_directory(from, to) {
+        return catalog::album_move::exact_entry_present(to) == Some(true)
+            && catalog::album_move::exact_entry_present(from) == Some(false);
+    }
+    false
+}
+
 /// Everything that must be true before a rename is offered to the user,
 /// and again immediately before it starts.
-pub(crate) fn inspect_rename(
-    root: &Path,
-    album: &Path,
-    new_name: &str,
-) -> Result<Ready, MoveProblem> {
-    check_name(root, album, new_name)?;
+pub fn inspect_rename(root: &Path, album: &Path, new_name: &str) -> Result<Ready, MoveProblem> {
     let album = folder_inside_library(root, album).ok_or(MoveProblem::NotAnAlbum)?;
     if album.as_os_str().is_empty() {
         return Err(MoveProblem::NotAnAlbum);
     }
-    let to = album.parent().unwrap_or(Path::new("")).join(new_name.trim());
+    check_name(root, &album, new_name)?;
+    let to = album
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(new_name.trim());
     inspect_to(root, album, to)
 }
 
@@ -404,7 +412,7 @@ fn inspect_to(root: &Path, album: PathBuf, to: PathBuf) -> Result<Ready, MovePro
 }
 
 /// Refuse a move that cannot happen. Reads the filesystem only.
-pub(crate) fn check(root: &Path, album: &Path, new_parent: &Path) -> Result<(), MoveProblem> {
+pub fn check(root: &Path, album: &Path, new_parent: &Path) -> Result<(), MoveProblem> {
     let (album, new_parent) = relative_pair(root, album, new_parent)?;
     if album.parent() == Some(new_parent.as_path()) {
         return Err(MoveProblem::AlreadyThere);
@@ -422,13 +430,12 @@ pub(crate) fn check(root: &Path, album: &Path, new_parent: &Path) -> Result<(), 
     Ok(())
 }
 
-
 /// Count what the album contains, so a confirmation can say what moves.
 /// The same rules as the listing scan decide what a photo is (format,
 /// RAW/JPEG pairing, the catalog folder); hidden subtrees are not part of
 /// the album. Never fails: a folder that cannot be listed is reported
 /// instead of stopping the move.
-pub(crate) fn scan_album_contents(
+pub fn scan_album_contents(
     album: &Path,
     pair_preference: RawJpegPreference,
     hidden: &HashSet<PathBuf>,
@@ -456,25 +463,28 @@ pub(crate) fn scan_album_contents(
 /// filesystem and catalog. Blocking: call it off the UI thread. Tests use
 /// this and [`perform_with`] directly; the UI calls [`perform_reporting`].
 #[cfg(test)]
-pub(crate) fn perform(
-    root: &Path,
-    album: &Path,
-    new_parent: &Path,
-) -> Result<MoveOutcome, MoveProblem> {
+pub fn perform(root: &Path, album: &Path, new_parent: &Path) -> Result<MoveOutcome, MoveProblem> {
     perform_reporting(root, album, new_parent, &mut Vec::new(), None)
 }
 
 /// [`perform`], reporting interrupted moves of *other* albums it finished on
 /// the way in `recovered` before anything else can go wrong — they are
 /// committed by then, whether or not this move succeeds.
-pub(crate) fn perform_reporting(
+pub fn perform_reporting(
     root: &Path,
     album: &Path,
     new_parent: &Path,
     recovered: &mut Vec<(PathBuf, PathBuf)>,
     progress: Option<&AlbumJobProgress>,
 ) -> Result<MoveOutcome, MoveProblem> {
-    perform_reporting_with(root, album, new_parent, &LibraryEffects { root }, recovered, progress)
+    perform_reporting_with(
+        root,
+        album,
+        new_parent,
+        &LibraryEffects { root },
+        recovered,
+        progress,
+    )
 }
 
 #[cfg(test)]
@@ -504,13 +514,21 @@ fn perform_reporting_with(
         also_moved,
     } = inspect(root, album, new_parent)?;
     recovered.extend(also_moved.iter().cloned());
-    perform_to(root, &root.join(&from), &from, &to, also_moved, effects, progress)
+    perform_to(
+        root,
+        &root.join(&from),
+        &from,
+        &to,
+        also_moved,
+        effects,
+        progress,
+    )
 }
 
 /// [`rename_reporting`] with injected effects, for tests that drive the
 /// failure paths deterministically.
 #[cfg(test)]
-pub(crate) fn rename_reporting_with(
+pub fn rename_reporting_with(
     root: &Path,
     album: &Path,
     new_name: &str,
@@ -524,7 +542,7 @@ pub(crate) fn rename_reporting_with(
 /// with the real filesystem and catalog. Blocking: call it off the UI
 /// thread. Interrupted moves of other albums it finished on the way are
 /// reported in `recovered` before anything else can go wrong.
-pub(crate) fn rename_reporting(
+pub fn rename_reporting(
     root: &Path,
     album: &Path,
     new_name: &str,
@@ -588,8 +606,7 @@ fn perform_to(
     if let Err(problem) = rename_with_retry(effects, album_abs, &destination) {
         // Some network filesystems report an error for a rename that did
         // happen. The disk decides.
-        let renamed_anyway = catalog::album_move::absent(album_abs)
-            && !catalog::album_move::absent(&destination);
+        let renamed_anyway = disk_shows_moved(album_abs, &destination);
         if !renamed_anyway {
             cancel_quietly(root, from);
             trace::slow_event(&format!(
@@ -623,7 +640,14 @@ fn perform_to(
                     also_moved,
                 });
             }
-            return Err(put_back(effects, root, album_abs, &destination, from, error));
+            return Err(put_back(
+                effects,
+                root,
+                album_abs,
+                &destination,
+                from,
+                error,
+            ));
         }
     };
     trace::slow_event(&format!(
@@ -668,9 +692,7 @@ fn put_back(
     let back = match rename_with_retry(effects, destination, album) {
         Ok(()) => true,
         // Here too the disk decides, not the reported result.
-        Err(_) => {
-            !catalog::album_move::absent(album) && catalog::album_move::absent(destination)
-        }
+        Err(_) => disk_shows_moved(destination, album),
     };
     if back {
         cancel_quietly(root, from);
@@ -744,11 +766,7 @@ fn file_name(relative: &Path) -> &OsStr {
     relative.file_name().unwrap_or(relative.as_os_str())
 }
 
-fn rename_with_retry(
-    effects: &dyn MoveEffects,
-    from: &Path,
-    to: &Path,
-) -> Result<(), MoveProblem> {
+fn rename_with_retry(effects: &dyn MoveEffects, from: &Path, to: &Path) -> Result<(), MoveProblem> {
     let budget = effects.in_use_budget();
     let mut waited = Duration::ZERO;
     loop {

@@ -14,7 +14,7 @@ const MAX_TILE_BYTES: u64 = 8 * 1024 * 1024;
 static SECURE_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
-pub(crate) struct NetworkStatsSnapshot {
+pub struct NetworkStatsSnapshot {
     pub hits: u64,
     pub misses: u64,
     pub downloads: u64,
@@ -23,7 +23,7 @@ pub(crate) struct NetworkStatsSnapshot {
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
-pub(crate) struct TileJson {
+pub struct TileJson {
     pub tiles: Vec<String>,
     pub maxzoom: u8,
     pub attribution: String,
@@ -54,7 +54,7 @@ impl TileJson {
     }
 }
 
-pub(crate) fn fetch_tilejson(
+pub fn fetch_tilejson(
     cache_path: &Path,
     capacity: u64,
     access: Option<OnlineMapAccess>,
@@ -78,7 +78,7 @@ pub(crate) fn fetch_tilejson(
 }
 
 #[derive(Debug)]
-pub(crate) struct CachedResource {
+pub struct CachedResource {
     pub body: Vec<u8>,
     pub stats: NetworkStatsSnapshot,
 }
@@ -91,7 +91,7 @@ struct NetworkResponse {
     body: Vec<u8>,
 }
 
-pub(crate) fn load_resource(
+pub fn load_resource(
     cache_path: &Path,
     capacity: u64,
     url: &str,
@@ -250,35 +250,118 @@ fn load_resource_with_request(
     }))
 }
 
+fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn is_schema_mismatch_error(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => {
+            message.contains("no such column") || message.contains("no such table")
+        }
+        _ => false,
+    }
+}
+
+fn cache_sidecar_path(cache_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = cache_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
 fn open_cache(cache_path: &Path) -> Result<rusqlite::Connection, String> {
-    fn initialize(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
-        connection.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
-             CREATE TABLE IF NOT EXISTS resources (
-               url TEXT PRIMARY KEY,
-               body BLOB NOT NULL,
-               etag TEXT,
-               expires INTEGER NOT NULL,
-               accessed INTEGER NOT NULL,
-               size INTEGER NOT NULL
-             );",
-        )?;
-        connection.query_row("PRAGMA quick_check", [], |_| Ok(()))?;
+    static VERIFIED_CACHES: OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = OnceLock::new();
+    static RECOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn initialize(
+        connection: &rusqlite::Connection,
+        run_quick_check: bool,
+    ) -> Result<(), (bool, String)> {
+        let map_err = |error: rusqlite::Error| (is_corrupt_sqlite_error(&error), error.to_string());
         connection
-            .prepare("SELECT url, body, etag, expires, accessed, size FROM resources LIMIT 0")?;
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA busy_timeout=5000;
+                 CREATE TABLE IF NOT EXISTS resources (
+                   url TEXT PRIMARY KEY,
+                   body BLOB NOT NULL,
+                   etag TEXT,
+                   expires INTEGER NOT NULL,
+                   accessed INTEGER NOT NULL,
+                   size INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS resources_accessed ON resources(accessed, url);",
+            )
+            .map_err(map_err)?;
+        if run_quick_check {
+            let check: String = connection
+                .query_row("PRAGMA quick_check", [], |row| row.get(0))
+                .map_err(map_err)?;
+            if !check.eq_ignore_ascii_case("ok") {
+                return Err((true, format!("map cache integrity check failed: {check}")));
+            }
+        }
+        connection
+            .prepare("SELECT url, body, etag, expires, accessed, size FROM resources LIMIT 0")
+            .map_err(|error| {
+                (
+                    is_corrupt_sqlite_error(&error) || is_schema_mismatch_error(&error),
+                    error.to_string(),
+                )
+            })?;
         Ok(())
     }
 
+    let verified_set = VERIFIED_CACHES.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let needs_check = !verified_set
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(cache_path);
+
     let connection = rusqlite::Connection::open(cache_path).map_err(|error| error.to_string())?;
-    if initialize(&connection).is_ok() {
-        return Ok(connection);
+    match initialize(&connection, needs_check) {
+        Ok(()) => {
+            if needs_check {
+                verified_set
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(cache_path.to_path_buf());
+            }
+            return Ok(connection);
+        }
+        Err((false, message)) => return Err(message),
+        Err((true, _)) => {}
     }
     drop(connection);
+
+    let _recovery = RECOVERY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Double-check under `RECOVERY_LOCK`: another worker thread may have
+    // already rebuilt the cache while we were waiting on the lock.
+    if let Ok(reopened) = rusqlite::Connection::open(cache_path)
+        && initialize(&reopened, true).is_ok()
+    {
+        verified_set
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(cache_path.to_path_buf());
+        return Ok(reopened);
+    }
+    verified_set
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(cache_path);
     for candidate in [
         cache_path.to_path_buf(),
-        cache_path.with_extension("sqlite3-wal"),
-        cache_path.with_extension("sqlite3-shm"),
+        cache_sidecar_path(cache_path, "-wal"),
+        cache_sidecar_path(cache_path, "-shm"),
     ] {
         match fs::remove_file(candidate) {
             Ok(()) => {}
@@ -287,7 +370,11 @@ fn open_cache(cache_path: &Path) -> Result<rusqlite::Connection, String> {
         }
     }
     let connection = rusqlite::Connection::open(cache_path).map_err(|error| error.to_string())?;
-    initialize(&connection).map_err(|error| error.to_string())?;
+    initialize(&connection, true).map_err(|(_, message)| message)?;
+    verified_set
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cache_path.to_path_buf());
     Ok(connection)
 }
 
@@ -300,8 +387,11 @@ fn store_resource(
     accessed: i64,
     capacity: u64,
 ) -> Result<(), String> {
+    if body.len() as u64 > capacity {
+        return Ok(());
+    }
     let transaction = connection
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     transaction
         .execute(

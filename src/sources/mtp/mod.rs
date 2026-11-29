@@ -61,8 +61,8 @@ pub(crate) use wpd_backend as backend;
 #[cfg(not(any(all(unix, feature = "mtp"), windows)))]
 pub(crate) mod backend {
     use super::DetectedDevice;
-    use crate::sources::{SourceAccess, SourceBacking};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use crate::sources::SourceAccess;
+    use std::sync::Arc;
 
     pub(crate) fn detect_devices() -> Vec<DetectedDevice> {
         Vec::new()

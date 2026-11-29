@@ -14,7 +14,7 @@ mod scene_linear;
 mod tone_mapping;
 mod white_balance;
 
-pub(crate) mod lens;
+pub mod lens;
 pub(super) use raw_render::render_raw;
 
 /// The packaged lens profile, parsed once. Render caches are invalidated

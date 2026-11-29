@@ -85,6 +85,9 @@ fn decode_image(
         .planes()
         .interleaved
         .ok_or_else(|| "decoded HEIF has no interleaved RGB plane".to_owned())?;
+    if plane.width == 0 || plane.height == 0 || plane.stride == 0 {
+        return Err("decoded HEIF has empty dimensions or zero stride".into());
+    }
     let channels = if has_alpha { 4 } else { 3 };
     let sample_bytes = if bit_depth > 8 { 2 } else { 1 };
     let row_bytes = (plane.width as usize)
@@ -100,47 +103,65 @@ fn decode_image(
     if plane.data.len() < plane.stride.saturating_mul(plane.height as usize) {
         return Err("decoded HEIF plane is truncated".into());
     }
+    let plane_width = plane.width;
+    let plane_height = plane.height;
     let mut pixels = Vec::with_capacity(capacity);
     for row in plane
         .data
         .chunks_exact(plane.stride)
-        .take(plane.height as usize)
+        .take(plane_height as usize)
     {
         if cancelled.load(Ordering::Acquire) {
             return Err("render cancelled".into());
         }
         pixels.extend_from_slice(&row[..row_bytes]);
     }
+    // Release libheif buffers before ICC conversion to cut peak memory.
+    drop(decoded);
+    drop(handle);
+    drop(context);
+    drop(bytes);
     let image = if sample_bytes == 1 {
         convert_profile_to_srgb_8(&mut pixels, channels, profile.as_ref());
         if has_alpha {
             DynamicImage::ImageRgba8(
-                ImageBuffer::<Rgba<u8>, _>::from_raw(plane.width, plane.height, pixels)
+                ImageBuffer::<Rgba<u8>, _>::from_raw(plane_width, plane_height, pixels)
                     .ok_or_else(|| "invalid decoded HEIF RGBA buffer".to_owned())?,
             )
         } else {
             DynamicImage::ImageRgb8(
-                ImageBuffer::<Rgb<u8>, _>::from_raw(plane.width, plane.height, pixels)
+                ImageBuffer::<Rgb<u8>, _>::from_raw(plane_width, plane_height, pixels)
                     .ok_or_else(|| "invalid decoded HEIF RGB buffer".to_owned())?,
             )
         }
     } else {
-        let shift = 16_u8.saturating_sub(bit_depth);
+        if bit_depth == 0 || bit_depth > 16 {
+            return Err(format!("unsupported HEIF bit depth {bit_depth}"));
+        }
+        let max_val = ((1_u32 << bit_depth) - 1).max(1);
         let mut samples: Vec<u16> = pixels
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|bytes| u16::from_ne_bytes([bytes[0], bytes[1]]) << shift)
+            .map(|bytes| {
+                let raw = u32::from(u16::from_ne_bytes([bytes[0], bytes[1]])).min(max_val);
+                if bit_depth == 16 {
+                    raw as u16
+                } else {
+                    ((raw * 65535 + max_val / 2) / max_val) as u16
+                }
+            })
             .collect();
+        drop(pixels);
         convert_profile_to_srgb_16(&mut samples, channels, profile.as_ref());
         if has_alpha {
             DynamicImage::ImageRgba16(
-                ImageBuffer::<Rgba<u16>, _>::from_raw(plane.width, plane.height, samples)
+                ImageBuffer::<Rgba<u16>, _>::from_raw(plane_width, plane_height, samples)
                     .ok_or_else(|| "invalid decoded HEIF 16-bit RGBA buffer".to_owned())?,
             )
         } else {
             DynamicImage::ImageRgb16(
-                ImageBuffer::<Rgb<u16>, _>::from_raw(plane.width, plane.height, samples)
+                ImageBuffer::<Rgb<u16>, _>::from_raw(plane_width, plane_height, samples)
                     .ok_or_else(|| "invalid decoded HEIF 16-bit RGB buffer".to_owned())?,
             )
         }
@@ -204,44 +225,64 @@ pub(super) fn heif_peak_bytes(
 
 fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform), String> {
     use libheif_sys as sys;
-    // SAFETY: bytes outlive the context and handle, and both native objects are
-    // released before this function returns.
+
+    struct ContextGuard(*mut sys::heif_context);
+    impl Drop for ContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { sys::heif_context_free(self.0) };
+            }
+        }
+    }
+    struct HandleGuard(*mut sys::heif_image_handle);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { sys::heif_image_handle_release(self.0) };
+            }
+        }
+    }
+
+    // SAFETY: `bytes` outlives both RAII guards; `HandleGuard` is declared
+    // after `ContextGuard` so Rust drops the handle before freeing the context,
+    // including on any panic unwind.
     unsafe {
-        let context = sys::heif_context_alloc();
-        if context.is_null() {
+        let context = ContextGuard(sys::heif_context_alloc());
+        if context.0.is_null() {
             return Err("cannot allocate HEIF context".to_owned());
         }
         let read = sys::heif_context_read_from_memory_without_copy(
-            context,
+            context.0,
             bytes.as_ptr().cast(),
             bytes.len(),
             std::ptr::null(),
         );
         if read.code != 0 {
-            sys::heif_context_free(context);
             return Err("cannot inspect HEIF transformations".to_owned());
         }
-        let mut handle = std::ptr::null_mut();
-        let primary = sys::heif_context_get_primary_image_handle(context, &mut handle);
-        if primary.code != 0 || handle.is_null() {
-            sys::heif_context_free(context);
+        let mut raw_handle = std::ptr::null_mut();
+        let primary = sys::heif_context_get_primary_image_handle(context.0, &mut raw_handle);
+        let handle = HandleGuard(raw_handle);
+        if primary.code != 0 || handle.0.is_null() {
             return Err("cannot inspect primary HEIF image".to_owned());
         }
-        let item_id = sys::heif_image_handle_get_item_id(handle);
-        let mut width = sys::heif_image_handle_get_ispe_width(handle);
-        let mut height = sys::heif_image_handle_get_ispe_height(handle);
+        let item_id = sys::heif_image_handle_get_item_id(handle.0);
+        let mut width = sys::heif_image_handle_get_ispe_width(handle.0);
+        let mut height = sys::heif_image_handle_get_ispe_height(handle.0);
         if width <= 0 || height <= 0 {
-            sys::heif_image_handle_release(handle);
-            sys::heif_context_free(context);
             return Err("invalid HEIF canonical dimensions".to_owned());
         }
-        let count =
-            sys::heif_item_get_transformation_properties(context, item_id, std::ptr::null_mut(), 0)
-                .max(0) as usize;
+        let count = sys::heif_item_get_transformation_properties(
+            context.0,
+            item_id,
+            std::ptr::null_mut(),
+            0,
+        )
+        .max(0) as usize;
         let mut properties = vec![0; count];
         if count > 0 {
             sys::heif_item_get_transformation_properties(
-                context,
+                context.0,
                 item_id,
                 properties.as_mut_ptr(),
                 count as i32,
@@ -250,12 +291,13 @@ fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform),
         let mut orientation = 1_u8;
         let mut face_transform = crate::rendering::FaceTransform::IDENTITY;
         for property in properties {
-            let property_type = sys::heif_item_get_property_type(context, item_id, property);
+            let property_type = sys::heif_item_get_property_type(context.0, item_id, property);
             let operation = if property_type
                 == sys::heif_item_property_type_heif_item_property_type_transform_rotation
             {
-                match sys::heif_item_get_property_transform_rotation_ccw(context, item_id, property)
-                {
+                match sys::heif_item_get_property_transform_rotation_ccw(
+                    context.0, item_id, property,
+                ) {
                     90 => Some(8),
                     180 => Some(3),
                     270 => Some(6),
@@ -264,7 +306,7 @@ fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform),
             } else if property_type
                 == sys::heif_item_property_type_heif_item_property_type_transform_mirror
             {
-                match sys::heif_item_get_property_transform_mirror(context, item_id, property) {
+                match sys::heif_item_get_property_transform_mirror(context.0, item_id, property) {
                     sys::heif_transform_mirror_direction_heif_transform_mirror_direction_horizontal => Some(2),
                     sys::heif_transform_mirror_direction_heif_transform_mirror_direction_vertical => Some(4),
                     _ => None,
@@ -284,7 +326,7 @@ fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform),
             {
                 let (mut left, mut top, mut right, mut bottom) = (0, 0, 0, 0);
                 sys::heif_item_get_property_transform_crop_borders(
-                    context,
+                    context.0,
                     item_id,
                     property,
                     width,
@@ -294,15 +336,15 @@ fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform),
                     &mut right,
                     &mut bottom,
                 );
-                if left < 0
-                    || top < 0
-                    || right < 0
-                    || bottom < 0
-                    || left + right >= width
-                    || top + bottom >= height
+                let (w64, h64) = (i64::from(width), i64::from(height));
+                let (l64, t64, r64, b64) = (
+                    i64::from(left),
+                    i64::from(top),
+                    i64::from(right),
+                    i64::from(bottom),
+                );
+                if l64 < 0 || t64 < 0 || r64 < 0 || b64 < 0 || l64 + r64 >= w64 || t64 + b64 >= h64
                 {
-                    sys::heif_image_handle_release(handle);
-                    sys::heif_context_free(context);
                     return Err("invalid HEIF clean aperture".to_owned());
                 }
                 face_transform = face_transform.then(crate::rendering::FaceTransform::crop(
@@ -311,12 +353,10 @@ fn heif_transform(bytes: &[u8]) -> Result<(u8, crate::rendering::FaceTransform),
                     right as f32 / width as f32,
                     bottom as f32 / height as f32,
                 ));
-                width -= left + right;
-                height -= top + bottom;
+                width = (w64 - l64 - r64) as i32;
+                height = (h64 - t64 - b64) as i32;
             }
         }
-        sys::heif_image_handle_release(handle);
-        sys::heif_context_free(context);
         Ok((orientation, face_transform))
     }
 }
@@ -332,13 +372,21 @@ fn mox_profile(profile: &HeifColorProfile) -> Result<moxcms::ColorProfile, Strin
             moxcms::ColorProfile::new_from_slice(data).map_err(|error| error.to_string())
         }
         HeifColorProfile::Nclx(nclx) => {
-            let primaries = moxcms::CicpColorPrimaries::try_from(nclx.color_primaries() as u8)
-                .map_err(|error| error.to_string())?;
-            let transfer =
-                moxcms::TransferCharacteristics::try_from(nclx.transfer_characteristics() as u8)
-                    .map_err(|error| error.to_string())?;
-            let matrix = moxcms::MatrixCoefficients::try_from(nclx.matrix_coefficients() as u8)
-                .map_err(|error| error.to_string())?;
+            let primaries = u8::try_from(nclx.color_primaries() as u32)
+                .map_err(|_| "unsupported NCLX color primaries".to_owned())
+                .and_then(|v| {
+                    moxcms::CicpColorPrimaries::try_from(v).map_err(|error| error.to_string())
+                })?;
+            let transfer = u8::try_from(nclx.transfer_characteristics() as u32)
+                .map_err(|_| "unsupported NCLX transfer characteristics".to_owned())
+                .and_then(|v| {
+                    moxcms::TransferCharacteristics::try_from(v).map_err(|error| error.to_string())
+                })?;
+            let matrix = u8::try_from(nclx.matrix_coefficients() as u32)
+                .map_err(|_| "unsupported NCLX matrix coefficients".to_owned())
+                .and_then(|v| {
+                    moxcms::MatrixCoefficients::try_from(v).map_err(|error| error.to_string())
+                })?;
             Ok(moxcms::ColorProfile::new_from_cicp(moxcms::CicpProfile {
                 color_primaries: primaries,
                 transfer_characteristics: transfer,

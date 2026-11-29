@@ -11,6 +11,8 @@ mtp = ["dep:libmtp-rs"]
 # PTP camera access via libgphoto2 (Linux/macOS; Windows cameras go through
 # the WPD backend). Requires the libgphoto2 development files.
 ptp = ["dep:gphoto2"]
+# In-app screenshot tour harness for visual regression captures (scripts/screenshot-tour.sh).
+screenshot-tour = []
 
 [dependencies]
 anyhow = "1"
@@ -92,6 +94,11 @@ sha2 = "0.11"
 # Embeds the app icon into Windows executables (see build.rs).
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
+
+[lib]
+name = "rekesz"
+path = "src/lib.rs"
+harness = false
 
 [[bin]]
 name = "rekesz"

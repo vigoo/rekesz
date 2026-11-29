@@ -276,3 +276,47 @@ fn cleanup_removes_the_least_recently_accessed_entry() {
     assert!(root.join(format!("{first_key}.png")).exists());
     assert!(!root.join(format!("{second_key}.png")).exists());
 }
+
+#[test]
+fn disk_cache_normalizes_16bit_preview_for_qoi() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let cache = DiskRenderCache::new(root);
+    let source = directory.path().join("hdr.tif");
+    fs::write(&source, b"hdr").unwrap();
+    let request = RenderRequest::new(
+        source,
+        RenderVariant::Preview {
+            max_width: 64,
+            max_height: 64,
+        },
+    );
+    let identity = source_identity(&request).unwrap().unwrap();
+    let settings = PhotographicSettings::default();
+    let image = image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+        4,
+        4,
+        image::Rgb([65535, 32768, 0]),
+    ));
+    let rendered = RenderedImage {
+        image,
+        metadata: RenderMetadata {
+            source_dimensions: (4, 4),
+            output_dimensions: (4, 4),
+            variant: request.variant,
+            source_pipeline: crate::rendering::SourcePipeline::Standard,
+            photographic: None,
+            orientation_applied: None,
+            face_transform: None,
+            develop: None,
+        },
+    };
+    cache
+        .store(&request, &identity, &settings, &rendered)
+        .unwrap();
+    let loaded = cache
+        .load(&request, &identity, &settings)
+        .unwrap()
+        .expect("16-bit preview should cache and reload as 8-bit QOI");
+    assert_eq!(loaded.metadata.output_dimensions, (4, 4));
+}

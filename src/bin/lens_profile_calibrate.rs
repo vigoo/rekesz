@@ -5,19 +5,18 @@
 //! Usage: `lens-profile-calibrate --dir <folder with CR3+JPEG pairs>
 //! --out assets/lens/<camera>.json [--model <override>] [--pairs-per-focal N]`
 //!
-//! The lens module is shared verbatim with the app via `#[path]`, so the
-//! profile format and the applied math cannot drift.
+//! The lens module is imported from the `rekesz` library crate so the profile
+//! format and the applied math cannot drift.
 
-#[path = "../rendering/photographic/lens/mod.rs"]
-mod lens;
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use rawler::imgop::develop::{ProcessingStep, RawDevelop};
 use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
+use rekesz::rendering::photographic::lens;
 
 /// Same step list as the app's photographic pipeline
 /// (`rendering/photographic/rawler_stage`).
@@ -37,7 +36,7 @@ struct Args {
     #[arg(long)]
     dir: PathBuf,
     /// Output profile JSON path (not needed with --verify/--dump-pair).
-    #[arg(long, required_unless_present_all = ["verify", "dump_pair"])]
+    #[arg(long, required_unless_present_any = ["verify", "dump_pair"])]
     out: Option<PathBuf>,
     /// Override the profile's camera model key.
     #[arg(long)]
@@ -63,6 +62,9 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.pairs_per_focal == 0 {
+        bail!("--pairs-per-focal must be at least 1");
+    }
     if args.from_dng {
         return from_dng(&args);
     }
@@ -71,7 +73,7 @@ fn main() -> anyhow::Result<()> {
             .verify
             .as_ref()
             .or(args.out.as_ref())
-            .expect("--dump-pair requires --verify <profile> or --out <profile>");
+            .context("--dump-pair requires --verify <profile> or --out <profile>")?;
         return dump_pair(&args, profile_path, stem);
     }
     if let Some(profile_path) = &args.verify {
@@ -161,10 +163,17 @@ fn main() -> anyhow::Result<()> {
     }
 
     let profile = lens::LensProfile { model, entries };
-    let out = args.out.expect("required for calibration by clap");
-    std::fs::create_dir_all(out.parent().unwrap_or(Path::new(".")))?;
+    let out = args.out.context("--out is required for calibration")?;
+    ensure_parent_dir(&out)?;
     std::fs::write(&out, serde_json::to_string_pretty(&profile)?)?;
     println!("wrote {}", out.display());
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     Ok(())
 }
 
@@ -178,41 +187,35 @@ struct CalibratedPair {
 }
 
 fn discover_pairs(dir: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-    let mut pairs = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
+    let mut raws: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+    let mut jpegs: HashMap<OsString, PathBuf> = HashMap::new();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if !path.is_file() {
+            continue;
+        }
         let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !extension.eq_ignore_ascii_case("cr3") {
+        let Some(stem) = path.file_stem() else {
             continue;
-        }
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        // Companion lookup is case-insensitive (cards use .JPG).
-        let jpeg = std::fs::read_dir(dir)?.find_map(|sibling| {
-            let sibling = sibling.ok()?.path();
-            let sibling_extension = sibling.extension().and_then(|e| e.to_str())?;
-            if !sibling_extension.eq_ignore_ascii_case("jpg")
-                && !sibling_extension.eq_ignore_ascii_case("jpeg")
-            {
-                return None;
-            }
-            let sibling_stem = sibling
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            (sibling_stem == stem).then_some(sibling)
-        });
-        if let Some(jpeg) = jpeg {
-            pairs.push((path, jpeg));
+        };
+        let stem = stem.to_os_string();
+        if extension.eq_ignore_ascii_case("cr3") {
+            raws.entry(stem).or_insert(path);
+        } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+            jpegs.entry(stem).or_insert(path);
         }
     }
+    let mut pairs: Vec<(PathBuf, PathBuf)> = raws
+        .into_iter()
+        .filter_map(|(stem, raw)| jpegs.get(&stem).cloned().map(|jpeg| (raw, jpeg)))
+        .collect();
     pairs.sort();
     Ok(pairs)
 }
@@ -362,6 +365,10 @@ fn verify(args: &Args, profile_path: &Path) -> anyhow::Result<()> {
         });
     }
 
+    if rows.is_empty() {
+        bail!("no pairs could be verified (skipped {skipped} pairs)");
+    }
+
     // Aggregate per focal length (medians).
     rows.sort_by(|a, b| a.focal_mm.total_cmp(&b.focal_mm).then(a.name.cmp(&b.name)));
     println!(
@@ -485,11 +492,15 @@ fn dump_pair(args: &Args, profile_path: &Path, stem: &str) -> anyhow::Result<()>
         pair.height,
     )?;
     // Crops: center, mid-radius (right), corner (top-right) — corrected on
-    // top of jpeg for direct comparison, 480×480 each.
+    // top of jpeg for direct comparison, 600×600 each.
     for (name, cx, cy) in [
         ("center", pair.width / 2, pair.height / 2),
         ("mid-right", pair.width * 3 / 4, pair.height / 2),
-        ("corner-tr", pair.width - 300, 300),
+        (
+            "corner-tr",
+            pair.width.saturating_sub(300).max(pair.width / 2),
+            300.min(pair.height.saturating_sub(1)),
+        ),
     ] {
         for (label, buffer) in [("corrected", &corrected), ("jpeg", &pair.jpeg_linear)] {
             write_crop_png(
@@ -528,13 +539,16 @@ fn write_crop_png(
     cy: u32,
     half: u32,
 ) -> anyhow::Result<()> {
+    if width == 0 || height == 0 {
+        bail!("cannot write crop from empty image ({width}x{height})");
+    }
     let size = half * 2;
     let mut image = image::RgbImage::new(size, size);
     for (index, target) in image.pixels_mut().enumerate() {
         let x = index as u32 % size;
         let y = index as u32 / size;
-        let sx = (cx + x).saturating_sub(half).min(width - 1);
-        let sy = (cy + y).saturating_sub(half).min(height - 1);
+        let sx = cx.saturating_add(x).saturating_sub(half).min(width - 1);
+        let sy = cy.saturating_add(y).saturating_sub(half).min(height - 1);
         let pixel = pixels[(sy * width + sx) as usize];
         for channel in 0..3 {
             target[channel] = (pixel[channel].max(0.0).sqrt().min(1.0) * 255.0) as u8;
@@ -550,6 +564,10 @@ fn write_crop_png(
 /// opcodes for this camera), binned by the corrected radius implied by
 /// the warp planes.
 fn from_dng(args: &Args) -> anyhow::Result<()> {
+    let out = args
+        .out
+        .clone()
+        .context("--out is required for --from-dng calibration")?;
     let mut dngs: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&args.dir)? {
         let path = entry?.path();
@@ -593,7 +611,7 @@ fn from_dng(args: &Args) -> anyhow::Result<()> {
             .into_owned();
         println!("processing {stem}");
         // Companions may sit next to the DNG or in the copied raw folders.
-        let raw_path = ["CR3"]
+        let raw_path = ["CR3", "cr3"]
             .iter()
             .find_map(|extension| {
                 let candidate = dng.with_extension(extension);
@@ -601,8 +619,10 @@ fn from_dng(args: &Args) -> anyhow::Result<()> {
             })
             .or_else(|| {
                 ["cr3", "cr3-manual"].iter().find_map(|sub| {
-                    let candidate = args.dir.join(sub).join(format!("{stem}.CR3"));
-                    candidate.is_file().then_some(candidate)
+                    ["CR3", "cr3"].iter().find_map(|extension| {
+                        let candidate = args.dir.join(sub).join(format!("{stem}.{extension}"));
+                        candidate.is_file().then_some(candidate)
+                    })
                 })
             });
         let Some(raw_path) = raw_path else {
@@ -666,6 +686,12 @@ fn from_dng(args: &Args) -> anyhow::Result<()> {
         });
     }
     println!("decoded {} DNG shots", shots.len());
+    if shots.is_empty() {
+        bail!(
+            "no usable DNG+CR3+JPEG shots found in {}",
+            args.dir.display()
+        );
+    }
 
     shots.sort_by(|a, b| a.focal_mm.total_cmp(&b.focal_mm));
     let mut entries: Vec<lens::FocalEntry> = Vec::new();
@@ -721,10 +747,12 @@ fn from_dng(args: &Args) -> anyhow::Result<()> {
 
     // exiftool reports "Canon PowerShot V1"; the runtime matches against
     // rawler's clean_model, which drops the make.
-    let model = shots[0].model.trim_start_matches("Canon ").to_owned();
+    let model = args
+        .model
+        .clone()
+        .unwrap_or_else(|| shots[0].model.trim_start_matches("Canon ").to_owned());
     let profile = lens::LensProfile { model, entries };
-    let out = args.out.clone().expect("required for calibration by clap");
-    std::fs::create_dir_all(out.parent().unwrap_or(Path::new(".")))?;
+    ensure_parent_dir(&out)?;
     std::fs::write(&out, serde_json::to_string_pretty(&profile)?)?;
     println!("wrote {}", out.display());
     Ok(())
@@ -738,20 +766,41 @@ fn median_of(values: &mut [f32]) -> Option<f32> {
     Some(values[values.len() / 2])
 }
 
-fn exiftool_focal(path: &Path) -> anyhow::Result<f32> {
+fn run_exiftool(args: &[&str], path: &Path) -> anyhow::Result<Vec<u8>> {
     let output = std::process::Command::new("exiftool")
-        .args(["-s3", "-FocalLength", path.to_str().context("path")?])
-        .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+        .args(args)
+        .arg(path)
+        .output()
+        .with_context(|| format!("running exiftool on {}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "exiftool failed for {} ({}): {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn exiftool_focal(path: &Path) -> anyhow::Result<f32> {
+    let stdout = run_exiftool(&["-s3", "-FocalLength"], path)?;
+    let text = String::from_utf8_lossy(&stdout);
     let value = text.trim().trim_end_matches(" mm");
     value.parse().context("parsing focal length")
 }
 
 fn exiftool_model(path: &Path) -> anyhow::Result<String> {
-    let output = std::process::Command::new("exiftool")
-        .args(["-s3", "-Model", path.to_str().context("path")?])
-        .output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let stdout = run_exiftool(&["-s3", "-Model"], path)?;
+    let model = String::from_utf8_lossy(&stdout).trim().to_owned();
+    if model.is_empty() {
+        bail!(
+            "exiftool returned empty camera model for {}",
+            path.display()
+        );
+    }
+    Ok(model)
 }
 
 /// Parses `WarpRectilinear` from OpcodeList3 (via exiftool's raw bytes):
@@ -759,50 +808,82 @@ fn exiftool_model(path: &Path) -> anyhow::Result<String> {
 /// u32 param size, then params: u32 planes, planes × 6×f64
 /// (kr0..kr3, kt0, kt1), f64×2 center.
 fn parse_warp_rectilinear(dng: &Path) -> anyhow::Result<[[f64; 4]; 3]> {
-    let output = std::process::Command::new("exiftool")
-        .args(["-b", "-OpcodeList3", dng.to_str().context("path")?])
-        .output()?;
-    let data = output.stdout;
+    let data = run_exiftool(&["-b", "-OpcodeList3"], dng)?;
     if data.len() < 20 {
         bail!("no OpcodeList3 in {}", dng.display());
     }
-    let (count,) = struct_unpack_u32_be(&data, 0);
+    let (count,) = struct_unpack_u32_be(&data, 0)?;
     let mut pos = 4_usize;
     for _ in 0..count {
-        let (id, _version, _flags, psize) = struct_unpack_4(&data, pos);
-        pos += 16;
+        let (id, _version, _flags, psize) = struct_unpack_4(&data, pos)?;
+        pos = pos.checked_add(16).context("OpcodeList3 offset overflow")?;
         let psize = psize as usize;
-        let params = &data[pos..pos + psize];
+        let end = pos
+            .checked_add(psize)
+            .filter(|&end| end <= data.len())
+            .context("truncated OpcodeList3 entry")?;
+        let params = &data[pos..end];
         if id == 1 {
-            let (planes,) = struct_unpack_u32_be(params, 0);
-            let mut out = [[0.0_f64; 4]; 3];
-            for (plane, slot) in out.iter_mut().enumerate().take(planes as usize) {
-                let base = 4 + plane * 48;
-                for (coefficient, slot_value) in slot.iter_mut().enumerate() {
-                    let (value,) = struct_unpack_f64_be(params, base + coefficient * 8);
-                    *slot_value = value;
+            let (planes,) = struct_unpack_u32_be(params, 0)?;
+            match planes {
+                1 => {
+                    let mut plane0 = [0.0_f64; 4];
+                    for (coefficient, slot_value) in plane0.iter_mut().enumerate() {
+                        let offset = 4usize
+                            .checked_add(coefficient * 8)
+                            .context("WarpRectilinear offset overflow")?;
+                        let (value,) = struct_unpack_f64_be(params, offset)?;
+                        *slot_value = value;
+                    }
+                    return Ok([plane0, plane0, plane0]);
                 }
+                3 => {
+                    let mut out = [[0.0_f64; 4]; 3];
+                    for (plane, slot) in out.iter_mut().enumerate() {
+                        let base = 4usize
+                            .checked_add(plane * 48)
+                            .context("WarpRectilinear plane offset overflow")?;
+                        for (coefficient, slot_value) in slot.iter_mut().enumerate() {
+                            let offset = base
+                                .checked_add(coefficient * 8)
+                                .context("WarpRectilinear coefficient offset overflow")?;
+                            let (value,) = struct_unpack_f64_be(params, offset)?;
+                            *slot_value = value;
+                        }
+                    }
+                    return Ok(out);
+                }
+                _ => bail!("unsupported WarpRectilinear plane count: {planes}"),
             }
-            return Ok(out);
         }
-        pos += psize;
+        pos = end;
     }
     bail!("no WarpRectilinear opcode found")
 }
 
-fn struct_unpack_u32_be(data: &[u8], at: usize) -> (u32,) {
-    (u32::from_be_bytes(data[at..at + 4].try_into().unwrap()),)
+fn struct_unpack_u32_be(data: &[u8], at: usize) -> anyhow::Result<(u32,)> {
+    let end = at.checked_add(4).context("u32 offset overflow")?;
+    let bytes: [u8; 4] = data
+        .get(at..end)
+        .context("truncated u32 in OpcodeList3")?
+        .try_into()?;
+    Ok((u32::from_be_bytes(bytes),))
 }
 
-fn struct_unpack_4(data: &[u8], at: usize) -> (u32, u32, u32, u32) {
-    (
-        u32::from_be_bytes(data[at..at + 4].try_into().unwrap()),
-        u32::from_be_bytes(data[at + 4..at + 8].try_into().unwrap()),
-        u32::from_be_bytes(data[at + 8..at + 12].try_into().unwrap()),
-        u32::from_be_bytes(data[at + 12..at + 16].try_into().unwrap()),
-    )
+fn struct_unpack_4(data: &[u8], at: usize) -> anyhow::Result<(u32, u32, u32, u32)> {
+    Ok((
+        struct_unpack_u32_be(data, at)?.0,
+        struct_unpack_u32_be(data, at.checked_add(4).context("offset overflow")?)?.0,
+        struct_unpack_u32_be(data, at.checked_add(8).context("offset overflow")?)?.0,
+        struct_unpack_u32_be(data, at.checked_add(12).context("offset overflow")?)?.0,
+    ))
 }
 
-fn struct_unpack_f64_be(data: &[u8], at: usize) -> (f64,) {
-    (f64::from_be_bytes(data[at..at + 8].try_into().unwrap()),)
+fn struct_unpack_f64_be(data: &[u8], at: usize) -> anyhow::Result<(f64,)> {
+    let end = at.checked_add(8).context("f64 offset overflow")?;
+    let bytes: [u8; 8] = data
+        .get(at..end)
+        .context("truncated f64 in OpcodeList3")?
+        .try_into()?;
+    Ok((f64::from_be_bytes(bytes),))
 }

@@ -75,7 +75,7 @@ pub struct StageTiming {
     pub total_nanos: u64,
 }
 
-pub(crate) use crate::rendering::cache::DiskCacheUsage;
+pub use crate::rendering::cache::DiskCacheUsage;
 
 impl StageTiming {
     pub fn average_nanos(self) -> u64 {
@@ -159,7 +159,10 @@ struct CacheWriter {
 impl CacheWriter {
     fn write(&self, mut write: CacheWrite, durable: bool, cancelled: &AtomicBool) {
         loop {
-            let guard = self.sender.lock().unwrap();
+            let guard = self
+                .sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(sender) = guard.as_ref() else {
                 return;
             };
@@ -188,8 +191,16 @@ impl CacheWriter {
 
 impl Drop for CacheWriter {
     fn drop(&mut self) {
-        self.sender.get_mut().unwrap().take();
-        if let Some(worker) = self.worker.get_mut().unwrap().take() {
+        self.sender
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
             let _ = worker.join();
         }
         if crate::scheduler::diagnostics_enabled() {
@@ -261,7 +272,10 @@ impl PermitPool {
         cancelled: &AtomicBool,
     ) -> Option<Permit<'_>> {
         let units = requested.min(self.capacity).max(1);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if interactive {
             state.waiting_interactive += 1;
         }
@@ -307,7 +321,11 @@ impl PermitPool {
             } else {
                 std::time::Duration::from_millis(20)
             };
-            state = self.wake.wait_timeout(state, poll).unwrap().0;
+            state = self
+                .wake
+                .wait_timeout(state, poll)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
             let waited = enqueued.elapsed();
             if !interactive
                 && waited >= std::time::Duration::from_secs(10)
@@ -327,7 +345,11 @@ impl PermitPool {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut state = self.pool.state.lock().unwrap();
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.available = (state.available + self.units).min(self.pool.capacity);
         drop(state);
         self.pool.wake.notify_all();
@@ -466,7 +488,7 @@ impl RenderPipeline {
         self.render_with_decode_cache(invocation, cancelled, true, None)
     }
 
-    pub(crate) fn render_analysis(
+    pub fn render_analysis(
         &self,
         invocation: RenderInvocation<'_>,
         cancelled: &Arc<AtomicBool>,
@@ -549,46 +571,97 @@ impl RenderPipeline {
         if cancelled.load(Ordering::Acquire) {
             return Err("render cancelled".into());
         }
-        let rendered = {
+        let decode_started = Instant::now();
+        let is_raw = plan.is_raw_decode();
+        let decode_with_permits = || {
             let Some(_permit) = self.cpu.acquire(1, interactive, cancelled) else {
-                return Err("render cancelled".into());
+                return Err(image::ImageError::Decoding(
+                    image::error::DecodingError::new(
+                        image::error::ImageFormatHint::Unknown,
+                        "render cancelled",
+                    ),
+                ));
             };
-            let _raw_permit = if plan.is_raw_decode() {
+            let _raw_permit = if is_raw {
                 let Some(permit) = self.raw_cpu.acquire(1, interactive, cancelled) else {
-                    return Err("render cancelled".into());
+                    return Err(image::ImageError::Decoding(
+                        image::error::DecodingError::new(
+                            image::error::ImageFormatHint::Unknown,
+                            "render cancelled",
+                        ),
+                    ));
                 };
                 Some(permit)
             } else {
                 None
             };
             if cancelled.load(Ordering::Acquire) {
-                return Err("render cancelled".into());
+                return Err(image::ImageError::Decoding(
+                    image::error::DecodingError::new(
+                        image::error::ImageFormatHint::Unknown,
+                        "render cancelled",
+                    ),
+                ));
             }
-            let decode_started = Instant::now();
-            let decoded = if cache_decoded_source && plan.caches_decoded_source() {
-                let key = identity.clone().map(|identity| DecodedSourceKey {
-                    path: path.clone(),
-                    identity,
-                });
-                match key {
-                    Some(key) => self.decoded_sources.get_or_decode(key, cancelled, || {
-                        self.raw_pool
-                            .install(|| self.backend.decode_source(&plan, cancelled))
-                    }),
-                    None => self
-                        .raw_pool
-                        .install(|| self.backend.decode_source(&plan, cancelled)),
-                }
+            if is_raw {
+                self.raw_pool
+                    .install(|| self.backend.decode_source(&plan, cancelled))
             } else {
                 self.backend.decode_source(&plan, cancelled)
-            };
-            self.metrics.source_decode.record(decode_started);
-            let transform_started = Instant::now();
-            let rendered =
-                decoded.and_then(|decoded| self.backend.render_source(&plan, decoded, cancelled));
-            self.metrics.derivative_transform.record(transform_started);
-            rendered
+            }
         };
+        // Acquire CPU/RAW decode permits ONLY inside the miss closure so
+        // concurrent waiters on `DecodedSourceCache::Loading` and cache hits
+        // never pin decode permits while waiting.
+        let decoded = if cache_decoded_source && plan.caches_decoded_source() {
+            let key = identity.clone().map(|identity| DecodedSourceKey {
+                path: path.clone(),
+                identity,
+            });
+            match key {
+                Some(key) => {
+                    self.decoded_sources
+                        .get_or_decode(key, cancelled, decode_with_permits)
+                }
+                None => decode_with_permits(),
+            }
+        } else {
+            decode_with_permits()
+        };
+        self.metrics.source_decode.record(decode_started);
+        let rendered = decoded.and_then(|decoded| {
+            let Some(_permit) = self.cpu.acquire(1, interactive, cancelled) else {
+                return Err(image::ImageError::Decoding(
+                    image::error::DecodingError::new(
+                        image::error::ImageFormatHint::Unknown,
+                        "render cancelled",
+                    ),
+                ));
+            };
+            let needs_raw_pool = decoded.raw_linear.is_some();
+            let _raw_permit = if needs_raw_pool {
+                let Some(permit) = self.raw_cpu.acquire(1, interactive, cancelled) else {
+                    return Err(image::ImageError::Decoding(
+                        image::error::DecodingError::new(
+                            image::error::ImageFormatHint::Unknown,
+                            "render cancelled",
+                        ),
+                    ));
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            let transform_started = Instant::now();
+            let result = if needs_raw_pool {
+                self.raw_pool
+                    .install(|| self.backend.render_source(&plan, decoded, cancelled))
+            } else {
+                self.backend.render_source(&plan, decoded, cancelled)
+            };
+            self.metrics.derivative_transform.record(transform_started);
+            result
+        });
         match rendered {
             Ok(rendered) => {
                 if cancelled.load(Ordering::Acquire) {

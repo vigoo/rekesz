@@ -9,12 +9,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-pub(crate) mod album_move;
-pub(crate) mod people;
-pub(crate) mod recognition;
+pub mod album_move;
+pub mod people;
+pub mod recognition;
 mod recognition_policy;
-pub(crate) mod repair;
-pub(crate) mod selections;
+#[cfg(test)]
+mod repair;
+pub mod selections;
 
 pub const CATALOG_DIR: &str = ".rekesz";
 const CATALOG_FILE: &str = "catalog.sqlite3";
@@ -387,15 +388,48 @@ pub struct RecipeEntry {
     pub digest: [u8; 32],
 }
 
+pub(crate) const DEFAULT_CATALOG_BUSY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+pub(crate) fn open_catalog_reader(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(DEFAULT_CATALOG_BUSY_TIMEOUT)?;
+    Ok(connection)
+}
+
+pub(crate) fn open_catalog_writer(
+    path: &Path,
+    busy_timeout: std::time::Duration,
+) -> Result<Connection> {
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(busy_timeout)?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+    Ok(connection)
+}
+
+/// Exclusive upper bound for B-tree prefix range scans on BLOB `scope_key`
+/// columns (`scope_key > prefix AND scope_key < upper`). Returns `None` only
+/// when every byte in `prefix` is `0xFF`.
+pub(crate) fn scope_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
 pub fn load_recipes(root: &Path) -> Result<HashMap<PathBuf, RecipeEntry>> {
     let path = catalog_path(root);
     if !path.is_file() {
         return Ok(HashMap::new());
     }
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = open_catalog_reader(&path)?;
     validate_schema(&connection)?;
     let mut query = connection.prepare(
         "SELECT assets.relative_path, recipe.recipe_json, recipe.recipe_digest \
@@ -434,10 +468,7 @@ pub fn load_hidden_subtrees(root: &Path) -> Result<HashSet<PathBuf>> {
     if !path.is_file() {
         return Ok(HashSet::new());
     }
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = open_catalog_reader(&path)?;
     validate_schema(&connection)?;
     let table_exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='hidden_subtrees')",
@@ -462,12 +493,12 @@ pub fn load_hidden_subtrees(root: &Path) -> Result<HashSet<PathBuf>> {
 /// half-moved state. The result says what became of the journal: a move that
 /// could not be resolved stays journaled, with the reason, and the caller
 /// must hold inventory scans back and tell the user.
-pub(crate) fn prepare_existing_catalog(root: &Path) -> Result<album_move::AlbumMoveRecovery> {
+pub fn prepare_existing_catalog(root: &Path) -> Result<album_move::AlbumMoveRecovery> {
     let path = catalog_path(root);
     if !path.is_file() {
         return Ok(album_move::AlbumMoveRecovery::default());
     }
-    let mut connection = Connection::open(path)?;
+    let mut connection = open_catalog_writer(&path, DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     initialize_schema(&mut connection)?;
     // Repair work. It failing must not cost the session its recipes, hidden
     // folders and selections — but nothing may then inventory the library.
@@ -501,7 +532,7 @@ pub(crate) fn prepare_existing_catalog(root: &Path) -> Result<album_move::AlbumM
 pub fn save_hidden_subtrees(root: &Path, hidden_subtrees: &HashSet<PathBuf>) -> Result<()> {
     let directory = catalog_dir(root);
     fs::create_dir_all(&directory)?;
-    let mut connection = Connection::open(catalog_path(root))?;
+    let mut connection = open_catalog_writer(&catalog_path(root), DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     initialize_schema(&mut connection)?;
     connection.execute(
         "CREATE TABLE IF NOT EXISTS hidden_subtrees(\
@@ -510,7 +541,8 @@ pub fn save_hidden_subtrees(root: &Path, hidden_subtrees: &HashSet<PathBuf>) -> 
          )",
         [],
     )?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     transaction.execute("DELETE FROM hidden_subtrees", [])?;
     for subtree in hidden_subtrees {
         let relative = subtree.strip_prefix(root).with_context(|| {
@@ -549,6 +581,7 @@ pub fn import_lightroom(root: &Path, lightroom_catalog: &Path) -> Result<ImportR
 /// distinguish "derives to no recipe" from "absent from the catalog".
 pub(crate) struct LightroomPlan {
     pub recipes: BTreeMap<Vec<u8>, DevelopRecipe>,
+    #[cfg(test)]
     pub matched_keys: HashSet<Vec<u8>>,
 }
 
@@ -559,6 +592,7 @@ fn plan_lightroom_recipes(
     report: &mut ImportReport,
 ) -> Result<LightroomPlan> {
     let mut planned = BTreeMap::<Vec<u8>, DevelopRecipe>::new();
+    #[cfg(test)]
     let mut matched_keys = HashSet::new();
     let mut query = lightroom.prepare(
         "SELECT root.absolutePath, folder.pathFromRoot, file.baseName, file.extension, \
@@ -612,6 +646,7 @@ fn plan_lightroom_recipes(
             let digest = blake3::hash(&relative_key);
             grain.seed = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());
         }
+        #[cfg(test)]
         matched_keys.insert(relative_key.clone());
         if recipe.is_empty() {
             report.empty_supported_recipes += 1;
@@ -629,6 +664,7 @@ fn plan_lightroom_recipes(
     drop(query);
     Ok(LightroomPlan {
         recipes: planned,
+        #[cfg(test)]
         matched_keys,
     })
 }
@@ -800,11 +836,11 @@ pub(crate) fn catalog_dir(root: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn catalog_path(root: &Path) -> PathBuf {
+pub fn catalog_path(root: &Path) -> PathBuf {
     catalog_dir(root).join(CATALOG_FILE)
 }
 
-pub(crate) fn scope_key(path: &Path) -> Result<Vec<u8>> {
+pub fn scope_key(path: &Path) -> Result<Vec<u8>> {
     let mut key = Vec::new();
     for component in path.components() {
         let std::path::Component::Normal(value) = component else {
@@ -1034,19 +1070,55 @@ fn backup_catalog_before_migration(connection: &Connection, source_version: i64)
     let backup_path = database_path.with_file_name(format!(
         "{file_name}.pre-v{source_version}-{attempt}-backup.sqlite3"
     ));
-    let escaped = backup_path.to_string_lossy().replace('\'', "''");
+    let backup_utf8 = backup_path
+        .to_str()
+        .context("pre-migration catalog backup path is not valid UTF-8")?;
     connection
-        .execute_batch(&format!("VACUUM main INTO '{escaped}'"))
+        .execute("VACUUM main INTO ?1", [backup_utf8])
         .with_context(|| {
             format!(
                 "cannot create pre-migration catalog backup {}",
                 backup_path.display()
             )
         })?;
-    let backup = Connection::open_with_flags(
+    let backup = match Connection::open_with_flags(
         &backup_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    ) {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = fs::remove_file(&backup_path);
+            return Err(error).with_context(|| {
+                format!(
+                    "pre-migration catalog backup is not recoverable: {}",
+                    backup_path.display()
+                )
+            });
+        }
+    };
+    let integrity: Result<String, _> =
+        backup.query_row("PRAGMA integrity_check", [], |row| row.get(0));
+    match integrity {
+        Ok(ref status) if status == "ok" => {}
+        Ok(status) => {
+            drop(backup);
+            let _ = fs::remove_file(&backup_path);
+            bail!(
+                "pre-migration catalog backup is not recoverable ({status}): {}",
+                backup_path.display()
+            );
+        }
+        Err(error) => {
+            drop(backup);
+            let _ = fs::remove_file(&backup_path);
+            return Err(error).with_context(|| {
+                format!(
+                    "pre-migration catalog backup is not recoverable: {}",
+                    backup_path.display()
+                )
+            });
+        }
+    }
     validate_migration_backup(connection, &backup, source_version).with_context(|| {
         format!(
             "pre-migration catalog backup is not recoverable: {}",
@@ -1223,7 +1295,7 @@ fn ensure_analysis_decoder_columns(connection: &Connection) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AssetInventorySync {
+pub struct AssetInventorySync {
     pub present: usize,
     pub added: usize,
     pub invalidated: usize,
@@ -1231,7 +1303,7 @@ pub(crate) struct AssetInventorySync {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InventoryIdentityMode {
+pub enum InventoryIdentityMode {
     MetadataFirst,
     VerifyContents,
 }
@@ -1239,7 +1311,7 @@ pub(crate) enum InventoryIdentityMode {
 /// Reconciles a complete, already-filtered discovery snapshot with the catalog.
 /// Callers own supported-format, hidden-subtree, and RAW/JPEG-pair policy; this
 /// boundary owns portable paths, stable asset ids, source identity, and removal.
-pub(crate) fn sync_asset_inventory(
+pub fn sync_asset_inventory(
     root: &Path,
     eligible_paths: &[PathBuf],
     detector_model_id: &str,
@@ -1256,7 +1328,7 @@ pub(crate) fn sync_asset_inventory(
     )
 }
 
-pub(crate) fn sync_asset_inventory_with_progress(
+pub fn sync_asset_inventory_with_progress(
     root: &Path,
     eligible_paths: &[PathBuf],
     detector_model_id: &str,
@@ -1266,7 +1338,7 @@ pub(crate) fn sync_asset_inventory_with_progress(
     mut checkpoint: impl FnMut() -> bool,
 ) -> Result<AssetInventorySync> {
     fs::create_dir_all(catalog_dir(root))?;
-    let mut connection = Connection::open(catalog_path(root))?;
+    let mut connection = open_catalog_writer(&catalog_path(root), DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     initialize_schema(&mut connection)?;
     let mut stored = HashMap::<Vec<u8>, (i64, i64, [u8; 32])>::new();
     if identity_mode == InventoryIdentityMode::MetadataFirst {
@@ -1804,9 +1876,7 @@ fn people_summary_schema() -> String {
        assignment_kind TEXT NOT NULL, provenance TEXT NOT NULL, confidence REAL,
        relative_path BLOB NOT NULL, left REAL NOT NULL, top REAL NOT NULL, right REAL NOT NULL,
        bottom REAL NOT NULL, origin TEXT NOT NULL,
-       PRIMARY KEY(build_epoch,scope_key,queue_kind,face_id,person_id));
-     CREATE INDEX IF NOT EXISTS people_scope_faces_page ON people_scope_faces
-       (build_epoch,scope_key,queue_kind,face_id,person_id);".to_owned();
+       PRIMARY KEY(build_epoch,scope_key,queue_kind,face_id,person_id));".to_owned();
     for table in [
         "face_assignments",
         "faces",
@@ -2149,8 +2219,8 @@ fn ensure_foreign_keys_valid(transaction: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn initialize_test_catalog(root: &Path) -> Result<()> {
+#[doc(hidden)]
+pub fn initialize_test_catalog(root: &Path) -> Result<()> {
     let directory = catalog_dir(root);
     fs::create_dir_all(&directory)?;
     let mut connection = Connection::open(directory.join(CATALOG_FILE))?;
@@ -2269,7 +2339,7 @@ fn resolve_relative_source(
 }
 
 #[cfg(unix)]
-pub(crate) fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
+pub fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt as _;
     if let Some(encoded) = encode_portable_path(path)? {
         return Ok(encoded);
@@ -2280,7 +2350,7 @@ pub(crate) fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-pub(crate) fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
+pub fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
     if encoded.first() == Some(&b'p') {
         return decode_portable_path(encoded);
@@ -2288,11 +2358,13 @@ pub(crate) fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
     if encoded.first() != Some(&b'u') {
         bail!("catalog path was created on an incompatible platform");
     }
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&encoded[1..])))
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&encoded[1..]));
+    validate_relative_path(&path)?;
+    Ok(path)
 }
 
 #[cfg(windows)]
-pub(crate) fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
+pub fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
     use std::os::windows::ffi::OsStrExt as _;
     if let Some(encoded) = encode_portable_path(path)? {
         return Ok(encoded);
@@ -2305,7 +2377,7 @@ pub(crate) fn encode_relative_path(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
+pub fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt as _;
     if encoded.first() == Some(&b'p') {
         return decode_portable_path(encoded);
@@ -2320,7 +2392,21 @@ pub(crate) fn decode_relative_path(encoded: &[u8]) -> Result<PathBuf> {
         .chunks(2)
         .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
         .collect::<Vec<_>>();
-    Ok(PathBuf::from(std::ffi::OsString::from_wide(&units)))
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&units));
+    validate_relative_path(&path)?;
+    Ok(path)
+}
+
+fn validate_relative_path(path: &Path) -> Result<()> {
+    if path.as_os_str().as_encoded_bytes().contains(&0)
+        || path.is_absolute()
+        || !path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        bail!("invalid catalog relative path");
+    }
+    Ok(())
 }
 
 fn encode_portable_path(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -2343,11 +2429,25 @@ fn decode_portable_path(encoded: &[u8]) -> Result<PathBuf> {
     let components: Vec<String> = serde_json::from_slice(&encoded[1..])?;
     let mut path = PathBuf::new();
     for component in components {
-        if component.is_empty() || component == "." || component == ".." {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('/')
+            || component.contains('\\')
+            || component.contains('\0')
+        {
+            bail!("invalid portable relative path component");
+        }
+        let candidate = Path::new(&component);
+        let mut parsed = candidate.components();
+        if !matches!(parsed.next(), Some(std::path::Component::Normal(_)))
+            || parsed.next().is_some()
+        {
             bail!("invalid portable relative path component");
         }
         path.push(component);
     }
+    validate_relative_path(&path)?;
     Ok(path)
 }
 
@@ -2799,14 +2899,28 @@ fn is_lightroom_default_tone_curve(curve: &[[f32; 2]]) -> bool {
         || (curve.len() == LEGACY_MEDIUM_CONTRAST.len() && matches(curve, &LEGACY_MEDIUM_CONTRAST))
 }
 
+const MAX_LUA_TABLE_DEPTH: usize = 64;
+
 fn flatten_property_paths(prefix: &str, value: &Value, output: &mut Vec<String>) {
+    flatten_property_paths_bounded(prefix, value, output, 0);
+}
+
+fn flatten_property_paths_bounded(
+    prefix: &str,
+    value: &Value,
+    output: &mut Vec<String>,
+    depth: usize,
+) {
     output.push(prefix.to_owned());
+    if depth >= MAX_LUA_TABLE_DEPTH {
+        return;
+    }
     let Value::Table(entries) = value else {
         return;
     };
     for (index, (key, value)) in entries.iter().enumerate() {
         let component = key.clone().unwrap_or_else(|| format!("[{index}]"));
-        flatten_property_paths(&format!("{prefix}.{component}"), value, output);
+        flatten_property_paths_bounded(&format!("{prefix}.{component}"), value, output, depth + 1);
     }
 }
 
@@ -2985,6 +3099,7 @@ fn nested_table<'a>(
 struct Parser<'a> {
     input: &'a [u8],
     offset: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -2992,6 +3107,7 @@ impl<'a> Parser<'a> {
         Self {
             input: input.as_bytes(),
             offset: 0,
+            depth: 0,
         }
     }
 
@@ -3030,6 +3146,16 @@ impl<'a> Parser<'a> {
     }
 
     fn table(&mut self) -> Result<Value> {
+        if self.depth >= MAX_LUA_TABLE_DEPTH {
+            bail!("recipe table nesting exceeds maximum depth");
+        }
+        self.depth += 1;
+        let result = self.table_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn table_inner(&mut self) -> Result<Value> {
         self.expect(b'{')?;
         let mut entries = Vec::new();
         loop {

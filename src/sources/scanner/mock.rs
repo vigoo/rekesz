@@ -12,19 +12,19 @@ use std::time::Duration;
 // Mock eSCL server
 // ---------------------------------------------------------------------------
 
-pub(crate) struct MockReply {
-    pub(crate) status: u16,
-    pub(crate) content_type: Option<String>,
-    pub(crate) location: Option<String>,
-    pub(crate) chunked: bool,
+pub struct MockReply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub location: Option<String>,
+    pub chunked: bool,
     /// Declare a larger Content-Length than the body written, then close:
     /// models a connection drop mid-transfer.
-    pub(crate) truncated: bool,
-    pub(crate) body: Vec<u8>,
+    pub truncated: bool,
+    pub body: Vec<u8>,
 }
 
 impl MockReply {
-    pub(crate) fn status(status: u16) -> Self {
+    pub fn status(status: u16) -> Self {
         Self {
             status,
             content_type: None,
@@ -35,7 +35,7 @@ impl MockReply {
         }
     }
 
-    pub(crate) fn created(location: &str) -> Self {
+    pub fn created(location: &str) -> Self {
         Self {
             status: 201,
             location: Some(location.to_string()),
@@ -43,7 +43,7 @@ impl MockReply {
         }
     }
 
-    pub(crate) fn image(content_type: &str, body: Vec<u8>) -> Self {
+    pub fn image(content_type: &str, body: Vec<u8>) -> Self {
         Self {
             status: 200,
             content_type: Some(content_type.to_string()),
@@ -52,25 +52,25 @@ impl MockReply {
         }
     }
 
-    pub(crate) fn xml(body: &str) -> Self {
+    pub fn xml(body: &str) -> Self {
         Self::image("text/xml", body.as_bytes().to_vec())
     }
 
-    pub(crate) fn chunked(mut self) -> Self {
+    pub fn chunked(mut self) -> Self {
         self.chunked = true;
         self
     }
 
-    pub(crate) fn truncated(mut self) -> Self {
+    pub fn truncated(mut self) -> Self {
         self.truncated = true;
         self
     }
 }
 
-pub(crate) type MockHandler = Box<dyn FnMut(&str, &str, &str, &[u8]) -> MockReply + Send>;
+pub type MockHandler = Box<dyn FnMut(&str, &str, &str, &[u8]) -> MockReply + Send>;
 
 /// Recorded requests of a mock server run: (method, path, Host header).
-pub(crate) type RecordedRequests = Arc<Mutex<Vec<(String, String, String)>>>;
+pub type RecordedRequests = Arc<Mutex<Vec<(String, String, String)>>>;
 
 /// Bind the mock listener, retrying: CI runners intermittently deny fresh
 /// loopback binds with `EPERM` — and the denial sticks to the caller (one
@@ -81,7 +81,7 @@ pub(crate) type RecordedRequests = Arc<Mutex<Vec<(String, String, String)>>>;
 /// every other CI timing budget: a storm on a loaded runner has been seen
 /// to outlast the unscaled ladder. The panic carries process diagnostics
 /// for the next hit.
-pub(crate) fn bind_listener() -> TcpListener {
+pub fn bind_listener() -> TcpListener {
     /// Growing pauses, repeating until the budget is spent.
     const LADDER_MS: [u64; 8] = [0, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
     /// The unscaled ladder's total (~95 s), the base for the scale factor.
@@ -141,7 +141,7 @@ pub(crate) fn bind_listener() -> TcpListener {
 /// per connection, `Connection: close` framing, correct Content-Length or
 /// chunked encoding — reqwest rejects sloppy replies, so the framing here
 /// is exact. Returns the eSCL base URL and the recorded requests.
-pub(crate) fn spawn_mock(handler: MockHandler) -> (String, RecordedRequests) {
+pub fn spawn_mock(handler: MockHandler) -> (String, RecordedRequests) {
     let listener = bind_listener();
     let address = listener.local_addr().unwrap();
     let recorded: RecordedRequests = Arc::new(Mutex::new(Vec::new()));

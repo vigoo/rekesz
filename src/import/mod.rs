@@ -162,7 +162,7 @@ fn is_supported_name(name: &str) -> bool {
 /// the browser's dedup (which keeps only the preferred half of a pair), both
 /// halves travel together here; any additional same-stem supported files
 /// remain standalone photos.
-pub(crate) fn pair_photos(
+pub fn pair_photos(
     relative: &str,
     mut files: Vec<ScannedFile>,
     preference: RawJpegPreference,
@@ -310,13 +310,14 @@ pub fn run_import(
         .iter()
         .map(|photo| 1 + usize::from(photo.companion.is_some()))
         .sum();
-    let total_bytes = plan
-        .photos
-        .iter()
-        .map(|photo| photo.primary.size + photo.companion.as_ref().map_or(0, |f| f.size))
-        .sum();
+    let total_bytes: u64 = plan.photos.iter().fold(0_u64, |acc, photo| {
+        acc.saturating_add(photo.primary.size)
+            .saturating_add(photo.companion.as_ref().map_or(0, |f| f.size))
+    });
     {
-        let mut progress = progress.lock().expect("import progress lock");
+        let mut progress = progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         progress.total_files = total_files;
         progress.total_bytes = total_bytes;
     }
@@ -328,9 +329,10 @@ pub fn run_import(
         directories: Vec::new(),
         failed: Vec::new(),
     };
-    // The layout applies inside the library root; a plan with a base
-    // outside it falls back to the root rather than escaping the library.
-    let destination_base = if plan.destination_base.starts_with(&plan.library_root) {
+    // The layout applies inside the library root; reject any `..` traversal
+    // components and check containment against normalized paths so a plan
+    // cannot escape the library root.
+    let destination_base = if path_stays_within_root(&plan.destination_base, &plan.library_root) {
         plan.destination_base.clone()
     } else {
         crate::trace::slow_event(&format!(
@@ -350,7 +352,7 @@ pub fn run_import(
     let mut directories = BTreeSet::new();
     let mut shared_copied_bytes = 0_u64;
     let mut successful_bytes = 0_u64;
-    let mut counter = 1_u32;
+    let mut counter = 1_u64;
     for photo in &plan.photos {
         if cancel.load(Ordering::Acquire) {
             break;
@@ -358,32 +360,35 @@ pub fn run_import(
         let date = destination::capture_date(&photo.primary);
         let directory = destination_base.join(plan.preset.directory_for(date));
         if let Err(error) = std::fs::create_dir_all(&directory) {
-            record_failure(
-                &mut report,
-                &photo.primary,
-                &progress,
-                &format!("cannot create {}: {error}", directory.display()),
-            );
+            let message = format!("cannot create {}: {error}", directory.display());
+            record_failure(&mut report, &photo.primary, &progress, &message);
+            if let Some(companion) = &photo.companion {
+                record_failure(&mut report, companion, &progress, &message);
+            }
             continue;
         }
         // The counter advances once per photo so RAW+JPEG pairs keep a
         // shared stem and still pair up in the library.
         let forced_stem = if plan.preset.uses_counter() {
             let files = std::iter::once(&photo.primary).chain(photo.companion.as_ref());
-            Some(loop {
+            let mut found = None;
+            while !cancel.load(Ordering::Acquire) {
                 let stem = format!("{:04}", counter);
-                counter = counter.wrapping_add(1);
+                counter = counter.saturating_add(1);
                 let taken = files.clone().any(|file| {
-                    let extension = Path::new(&file.name)
-                        .extension()
-                        .map(|extension| format!(".{}", extension.to_string_lossy()))
-                        .unwrap_or_default();
-                    directory.join(format!("{stem}{extension}")).exists()
+                    let candidate =
+                        sanitize_name(&format!("{stem}{}", sanitized_extension(&file.name)));
+                    directory.join(candidate).exists()
                 });
                 if !taken {
-                    break stem;
+                    found = Some(stem);
+                    break;
                 }
-            })
+            }
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            found
         } else {
             None
         };
@@ -449,27 +454,30 @@ fn copy_one(
     directories: &mut BTreeSet<PathBuf>,
 ) {
     {
-        let mut shared = progress.lock().expect("import progress lock");
+        let mut shared = progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         shared.current = file.name.clone();
     }
     let requested_name = match forced_stem {
-        Some(stem) => {
-            let extension = Path::new(&file.name)
-                .extension()
-                .map(|extension| format!(".{}", extension.to_string_lossy()))
-                .unwrap_or_default();
-            format!("{stem}{extension}")
-        }
+        Some(stem) => format!("{stem}{}", sanitized_extension(&file.name)),
         None => file.name.clone(),
     };
-    let (mut output, destination, renamed) = match open_destination(directory, &requested_name) {
-        Ok(opened) => opened,
-        Err((path, error)) => {
+    let mut temp = match tempfile::Builder::new()
+        .prefix(".rekesz-import-")
+        .suffix(".tmp")
+        .tempfile_in(directory)
+    {
+        Ok(temp) => temp,
+        Err(error) => {
             record_failure(
                 report,
                 file,
                 progress,
-                &format!("cannot create {}: {error}", path.display()),
+                &format!(
+                    "cannot create temporary file in {}: {error}",
+                    directory.display()
+                ),
             );
             return;
         }
@@ -477,19 +485,17 @@ fn copy_one(
     let base_bytes = *shared_copied_bytes;
     let mut copied_in_file = 0_u64;
     let progress_target = Arc::clone(progress);
-    let result = access.read_file(&file.backing, &mut output, cancel, &mut |copied| {
+    let result = access.read_file(&file.backing, temp.as_file_mut(), cancel, &mut |copied| {
         progress_target
             .lock()
-            .expect("import progress lock")
-            .copied_bytes = base_bytes + copied;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .copied_bytes = base_bytes.saturating_add(copied);
         copied_in_file = copied;
     });
     if let Err(error) = result {
         let cancelled = cancel.load(Ordering::Acquire);
-        // Never leave partial files behind.
-        drop(output);
-        let _ = std::fs::remove_file(&destination);
-        *shared_copied_bytes = base_bytes + copied_in_file;
+        drop(temp);
+        *shared_copied_bytes = base_bytes.saturating_add(copied_in_file);
         if cancelled {
             return;
         }
@@ -497,15 +503,15 @@ fn copy_one(
             report,
             file,
             progress,
-            &format!("writing {}: {error}", destination.display()),
+            &format!("writing {}: {error}", requested_name),
         );
         return;
     }
     if copied_in_file != file.size {
         // libmtp-rs returns Ok for interrupted device transfers; a short read
         // must not enter the library as a complete file.
-        drop(output);
-        let _ = std::fs::remove_file(&destination);
+        drop(temp);
+        *shared_copied_bytes = base_bytes.saturating_add(copied_in_file);
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -514,10 +520,8 @@ fn copy_one(
             file,
             progress,
             &format!(
-                "source delivered {} of {} bytes to {}",
-                copied_in_file,
-                file.size,
-                destination.display()
+                "source delivered {} of {} bytes for {}",
+                copied_in_file, file.size, requested_name
             ),
         );
         return;
@@ -525,11 +529,23 @@ fn copy_one(
     if let Some(modified) = file.modified {
         // Best effort: keeping the original mtime preserves capture order for
         // tools other than this app.
-        let _ = output.set_modified(modified);
+        let _ = temp.as_file().set_modified(modified);
     }
-    drop(output);
-    *shared_copied_bytes = base_bytes + copied_in_file;
-    *successful_bytes += copied_in_file;
+    let (destination, renamed) = match publish_temp_destination(temp, directory, &requested_name) {
+        Ok(published) => published,
+        Err((path, error)) => {
+            *shared_copied_bytes = base_bytes.saturating_add(copied_in_file);
+            record_failure(
+                report,
+                file,
+                progress,
+                &format!("cannot finalize {}: {error}", path.display()),
+            );
+            return;
+        }
+    };
+    *shared_copied_bytes = base_bytes.saturating_add(copied_in_file);
+    *successful_bytes = successful_bytes.saturating_add(copied_in_file);
     report.copied_files += 1;
     if renamed {
         report.renamed_files += 1;
@@ -547,7 +563,9 @@ fn copy_one(
         },
         bytes_label(copied_in_file)
     ));
-    let mut shared = progress.lock().expect("import progress lock");
+    let mut shared = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     shared.copied_files += 1;
     shared.copied_bytes = *shared_copied_bytes;
 }
@@ -566,16 +584,74 @@ fn record_failure(
         name: file.name.clone(),
         message: Arc::from(message),
     });
-    let mut shared = progress.lock().expect("import progress lock");
+    let mut shared = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     shared.failed_files += 1;
     shared.current = file.name.clone();
 }
 
-/// Open the destination for a new file, never overwriting: a suffix
-/// " (2)", " (3)", … is inserted before the extension when the name is
-/// taken. `create_new` keeps the check atomic (a dangling symlink at the
-/// destination name fails the open instead of being written through).
-/// Returns the opened file, its path, and whether a suffix was needed.
+/// Atomically publish a finished temp file into `directory` without ever
+/// overwriting an existing file: a suffix " (2)", " (3)", … is inserted before
+/// the extension when the name is taken. Falls back to `create_new` + `rename`
+/// on filesystems (e.g. FAT32/exFAT) where `persist_noclobber` (`link(2)`) is
+/// unsupported.
+fn publish_temp_destination(
+    mut temp: tempfile::NamedTempFile,
+    directory: &Path,
+    name: &str,
+) -> Result<(PathBuf, bool), (PathBuf, std::io::Error)> {
+    let name = sanitize_name(name);
+    let path = Path::new(&name);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut index = 1_u64;
+    loop {
+        let renamed = index > 1;
+        let candidate = if renamed {
+            directory.join(format!("{stem} ({index}){extension}"))
+        } else {
+            directory.join(&name)
+        };
+        match temp.persist_noclobber(&candidate) {
+            Ok(_) => return Ok((candidate, renamed)),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                temp = error.file;
+                index = index.saturating_add(1);
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.error.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Filesystems without hard-link support (FAT32/exFAT) reject
+                // `persist_noclobber`; reserve the unique slot with
+                // `create_new(true)` then atomically rename over it.
+                let temp = error.file;
+                let (reserved, final_path, renamed) = open_destination(directory, &name)?;
+                drop(reserved);
+                return temp
+                    .persist(&final_path)
+                    .map(|_| (final_path.clone(), renamed))
+                    .map_err(|persist_err| {
+                        let _ = std::fs::remove_file(&final_path);
+                        (final_path, persist_err.error)
+                    });
+            }
+            Err(error) => return Err((candidate, error.error)),
+        }
+    }
+}
+
 fn open_destination(
     directory: &Path,
     name: &str,
@@ -601,7 +677,7 @@ fn open_destination(
                 .extension()
                 .map(|extension| format!(".{}", extension.to_string_lossy()))
                 .unwrap_or_default();
-            for index in 2.. {
+            for index in 2_u64.. {
                 match open(directory.join(format!("{stem} ({index}){extension}"))) {
                     Ok((file, path, _)) => return Ok((file, path, true)),
                     Err((_, error)) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -612,6 +688,51 @@ fn open_destination(
         }
         Err((path, error)) => Err((path, error)),
     }
+}
+
+fn path_stays_within_root(candidate: &Path, root: &Path) -> bool {
+    if candidate
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(normalized_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    // Walk up to the deepest existing ancestor of `candidate` and canonicalize
+    // it so symlinks along any existing prefix cannot escape `root`, even when
+    // trailing subdirectories do not exist yet.
+    let mut existing = candidate;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return false;
+        };
+        tail.push(name);
+        let Some(parent) = existing.parent() else {
+            return false;
+        };
+        existing = parent;
+    }
+    let Ok(mut resolved) = std::fs::canonicalize(existing) else {
+        return false;
+    };
+    if !resolved.starts_with(&normalized_root) {
+        return false;
+    }
+    for component in tail.into_iter().rev() {
+        resolved.push(component);
+    }
+    resolved.starts_with(&normalized_root)
+}
+
+fn sanitized_extension(name: &str) -> String {
+    let cleaned = sanitize_name(name);
+    Path::new(&cleaned)
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default()
 }
 
 /// Where a file's bytes come from, for trace lines: the filesystem path for
@@ -655,21 +776,26 @@ fn bytes_label(bytes: u64) -> String {
 /// separators and Windows-reserved characters become underscores, and
 /// trailing dots/spaces (silently stripped by Win32) are removed.
 fn sanitize_name(name: &str) -> String {
-    let sanitized = name.replace(['/', '\\', ':', '<', '>', '"', '|', '?', '*'], "_");
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     let trimmed = sanitized.trim_end_matches(['.', ' ']);
     let trimmed = if trimmed.is_empty() { "_" } else { trimmed };
-    #[cfg(target_os = "windows")]
-    {
-        if is_windows_reserved_device_name(trimmed) {
-            return format!("_{trimmed}");
-        }
+    if is_windows_reserved_device_name(trimmed) {
+        return format!("_{trimmed}");
     }
     trimmed.to_owned()
 }
 
-#[cfg(target_os = "windows")]
 fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     const DEVICES: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",

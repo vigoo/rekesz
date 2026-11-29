@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
-use image::{Rgb, RgbImage};
+use image::RgbImage;
 
 use super::{PhotographicSettings, check_cancelled, tone_mapping};
 
@@ -39,11 +39,9 @@ pub(super) fn render_linear_rgb_with_exposure(
             (linear_to_srgb(mapped) * 255.0).round().clamp(0.0, 255.0) as u8
         }));
     }
-    Ok((
-        RgbImage::from_raw(width, height, bytes)
-            .unwrap_or_else(|| RgbImage::from_pixel(1, 1, Rgb([0; 3]))),
-        automatic.log2(),
-    ))
+    let image = RgbImage::from_raw(width, height, bytes)
+        .ok_or_else(|| format!("rendered RGB buffer length does not match {width}x{height}"))?;
+    Ok((image, automatic.log2()))
 }
 
 fn linear_to_srgb(value: f32) -> f32 {

@@ -37,7 +37,7 @@ fn device_lock() -> std::sync::MutexGuard<'static, ()> {
 
 pub(crate) fn detect_devices() -> Vec<DetectedDevice> {
     static CACHE: Mutex<Option<(Instant, Vec<DetectedDevice>)>> = Mutex::new(None);
-    {
+    let previous = {
         let cache = CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -46,7 +46,13 @@ pub(crate) fn detect_devices() -> Vec<DetectedDevice> {
         {
             return devices.clone();
         }
-    }
+        cache.as_ref().map(|(_, devices)| devices.clone())
+    };
+    // Do not block periodic source-list polling behind an in-flight MTP copy
+    // or listing: reuse the previous snapshot while DEVICE_LOCK is busy.
+    let Ok(_lock) = DEVICE_LOCK.try_lock() else {
+        return previous.unwrap_or_default();
+    };
     let devices = detect_devices_uncached();
     // A failed sweep must not blank the rail: keep the previous list.
     if !devices.is_empty()
@@ -58,7 +64,6 @@ pub(crate) fn detect_devices() -> Vec<DetectedDevice> {
 }
 
 fn detect_devices_uncached() -> Vec<DetectedDevice> {
-    let _lock = device_lock();
     let raw_devices = match detect_raw_devices() {
         Ok(raw_devices) => raw_devices,
         Err(error) => {
@@ -107,17 +112,6 @@ fn detect_devices_uncached() -> Vec<DetectedDevice> {
         .collect()
 }
 
-/// Directories first, then files, each case-insensitively ordered — the
-/// ordering contract documented on `SourceAccess`.
-fn sort_source_entries(mut entries: Vec<SourceDirEntry>) -> Vec<SourceDirEntry> {
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
-    entries
-}
-
 /// The reader for a detected device's contents.
 pub(crate) fn source_for(device_id: &Arc<str>) -> Option<Arc<dyn SourceAccess>> {
     Some(Arc::new(MtpSource::new(Arc::clone(device_id))))
@@ -139,6 +133,7 @@ impl MtpSource {
         &self,
         operation: impl FnOnce(&mut MtpDevice) -> io::Result<T>,
     ) -> io::Result<T> {
+        let _lock = device_lock();
         let target =
             parse_device_id(&self.device_id).ok_or_else(|| invalid("malformed device id"))?;
         let raw_devices =
@@ -167,10 +162,14 @@ impl SourceAccess for MtpSource {
             device
                 .update_storage(StorageSort::ByFreeSpace)
                 .map_err(mtp_io_error)?;
-            let object: u32 = reference
-                .object
-                .parse()
-                .map_err(|_| invalid("malformed object id"))?;
+            let object: u32 = if reference.object.is_empty() {
+                0
+            } else {
+                reference
+                    .object
+                    .parse()
+                    .map_err(|_| invalid("malformed object id"))?
+            };
             let pool = device.storage_pool();
             let storage = pool
                 .by_id(storage_id)
@@ -277,7 +276,7 @@ fn list_storage_dir(
             }
         })
         .collect();
-    sort_source_entries(entries)
+    crate::sources::sort_source_entries(entries)
 }
 
 fn storage_id_of(reference: &MtpObjectRef) -> io::Result<u32> {

@@ -143,7 +143,7 @@ pub(crate) fn detect_devices() -> Vec<DetectedDevice> {
     };
     // A download holds the device for its whole duration; sweeping would
     // only log EBUSY noise, so keep showing the previous list instead.
-    let devices = if DEVICE_LOCK.try_lock().is_ok() {
+    let devices = if let Ok(_lock) = DEVICE_LOCK.try_lock() {
         detect_devices_uncached()
     } else {
         previous
@@ -266,21 +266,10 @@ fn storage_infos(storages: &[gphoto2::filesys::StorageInfo]) -> Vec<StorageInfo>
                     .to_owned(),
             ),
             label: storage.label().unwrap_or_default().into_owned(),
-            total: storage.capacity_kb(),
-            available: storage.free_kb(),
+            total: storage.capacity_kb().map(|kb| kb.saturating_mul(1024)),
+            available: storage.free_kb().map(|kb| kb.saturating_mul(1024)),
         })
         .collect()
-}
-
-/// Directories first, then files, each case-insensitively ordered — the
-/// ordering contract documented on `SourceAccess`.
-fn sort_source_entries(mut entries: Vec<SourceDirEntry>) -> Vec<SourceDirEntry> {
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
-    entries
 }
 
 pub(crate) fn source_for(device_id: &Arc<str>) -> Option<Arc<dyn SourceAccess>> {
@@ -382,7 +371,7 @@ impl SourceAccess for PtpSource {
                     modified,
                 });
             }
-            Ok(sort_source_entries(entries))
+            Ok(crate::sources::sort_source_entries(entries))
         })
     }
 
@@ -400,7 +389,7 @@ impl SourceAccess for PtpSource {
                 poll_task(
                     filesystem.download(&reference.folder, &reference.name),
                     cancel,
-                    |_| {},
+                    &mut *progress,
                 ),
                 cancel,
             )?;
@@ -432,20 +421,27 @@ impl SourceAccess for PtpSource {
             Err(error) => return Some(Err(error)),
         };
         Some(self.with_camera(|camera, _context| {
-            let state: ProgressState = Arc::new(Mutex::new(0));
             let task = camera
                 .fs()
-                .download_to(&reference.folder, &reference.name, destination)
-                .with_progress_handler(ProgressRelay {
-                    state: Arc::clone(&state),
-                });
-            let result = poll_task(task, cancel, progress);
+                .download_to(&reference.folder, &reference.name, destination);
+            let result = poll_task(task, cancel, &mut *progress);
             match result {
                 // The handle owns the destination fd; drop it before the
                 // written-byte check so the size is settled.
-                Ok(_camera_file) => Ok(std::fs::metadata(destination)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0)),
+                Ok(camera_file) => {
+                    drop(camera_file);
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "import cancelled",
+                        ));
+                    }
+                    let written = std::fs::metadata(destination)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0);
+                    progress(written);
+                    Ok(written)
+                }
                 Err(error) => transfer_result(Err(error), cancel),
             }
         }))

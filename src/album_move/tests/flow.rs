@@ -131,10 +131,7 @@ fn perform_gives_up_when_the_folder_stays_in_use_and_changes_nothing() {
 
     assert!(trips.join("a.jpg").is_file());
     assert!(!archive.join("trips").exists());
-    assert_eq!(
-        asset_paths(&root),
-        vec![(1, PathBuf::from("trips/a.jpg"))]
-    );
+    assert_eq!(asset_paths(&root), vec![(1, PathBuf::from("trips/a.jpg"))]);
     assert!(journal(&root).is_empty());
 }
 
@@ -462,7 +459,10 @@ fn an_ancestor_of_an_unfinished_album_can_still_be_moved() {
     assert!(moved.join("a.jpg").is_file());
     assert!(!stuck.exists());
     // The journal row followed the folder, so the album is still findable.
-    assert_eq!(pending(&root), vec![path_pair("trips", "elsewhere/archive/trips")]);
+    assert_eq!(
+        pending(&root),
+        vec![path_pair("trips", "elsewhere/archive/trips")]
+    );
     Connection::open(catalog::catalog_path(&root))
         .unwrap()
         .execute("DELETE FROM assets WHERE id = 3", [])
@@ -528,11 +528,7 @@ fn non_utf8_album_names_are_kept_as_they_are() {
     );
 }
 
-fn rename_to(
-    root: &Path,
-    album: &Path,
-    new_name: &str,
-) -> Result<MoveOutcome, MoveProblem> {
+fn rename_to(root: &Path, album: &Path, new_name: &str) -> Result<MoveOutcome, MoveProblem> {
     rename_reporting(root, album, new_name, &mut Vec::new(), None)
 }
 
@@ -645,7 +641,11 @@ fn rename_moves_the_folder_and_the_catalog_under_its_parent() {
     let outcome = rename_to(&root, &root.join("The trip"), "Vol. 2 - the trip").unwrap();
     assert_eq!(outcome.to, PathBuf::from("Vol. 2 - the trip"));
     assert!(root.join("Vol. 2 - the trip/a.jpg").is_file());
-    assert!(catalog::album_move::pending_album_moves(&root).unwrap().is_empty());
+    assert!(
+        catalog::album_move::pending_album_moves(&root)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -675,7 +675,11 @@ fn rename_finishes_an_interrupted_move_of_another_album_on_the_way() {
             (2, PathBuf::from("archive/other/b.jpg")),
         ]
     );
-    assert!(catalog::album_move::pending_album_moves(&root).unwrap().is_empty());
+    assert!(
+        catalog::album_move::pending_album_moves(&root)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -688,16 +692,17 @@ fn rename_puts_the_name_back_when_the_catalog_cannot_follow() {
 
     // The rename shares the move's machinery: a failing commit rolls the
     // name back and clears the journal.
-    let problem = rename_reporting_with(&root, &album, "renamed", &effects, &mut Vec::new())
-        .unwrap_err();
+    let problem =
+        rename_reporting_with(&root, &album, "renamed", &effects, &mut Vec::new()).unwrap_err();
     assert_eq!(problem, MoveProblem::Catalog("catalog busy".to_owned()));
     assert!(root.join("trips/a.jpg").is_file());
     assert!(!root.join("renamed").exists());
-    assert_eq!(
-        asset_paths(&root),
-        vec![(1, PathBuf::from("trips/a.jpg"))]
+    assert_eq!(asset_paths(&root), vec![(1, PathBuf::from("trips/a.jpg"))]);
+    assert!(
+        catalog::album_move::pending_album_moves(&root)
+            .unwrap()
+            .is_empty()
     );
-    assert!(catalog::album_move::pending_album_moves(&root).unwrap().is_empty());
 }
 
 #[test]
@@ -710,8 +715,7 @@ fn rename_of_a_moved_album_uses_the_journal_paths() {
 
     // Renaming the album where it is now finishes the interrupted move
     // first, then renames.
-    let outcome =
-        rename_to(&root, &archive.join("trips"), "Italy 2024").unwrap();
+    let outcome = rename_to(&root, &archive.join("trips"), "Italy 2024").unwrap();
 
     assert_eq!(outcome.from, PathBuf::from("archive/trips"));
     assert_eq!(outcome.to, Path::new("archive").join("Italy 2024"));

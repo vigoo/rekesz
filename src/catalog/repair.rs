@@ -6,9 +6,7 @@
 //! keys, rawness) only exist in the .lrcat.
 //!
 //! Invoked through the env-gated live-acceptance test harness rather than
-//! the application: the shipped binary intentionally has no repair UI, so
-//! this module is dead code outside test builds.
-#![cfg_attr(not(test), allow(dead_code))]
+//! the application: the shipped binary intentionally has no repair UI.
 
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
@@ -105,7 +103,11 @@ pub fn repair_lightroom_defaults(
     lightroom.busy_timeout(std::time::Duration::from_secs(30))?;
 
     let mut rekesz = connect_rekesz(&destination, apply)?;
-    super::initialize_schema(&mut rekesz)?;
+    if apply {
+        super::initialize_schema(&mut rekesz)?;
+    } else {
+        super::validate_owned_catalog(&rekesz)?;
+    }
 
     // Every stored row must be a Lightroom import artifact. A NULL
     // imported_at would mean some other writer exists; refuse to guess.
@@ -329,15 +331,14 @@ fn stage_lightroom_catalog(lightroom_catalog: &Path) -> Result<tempfile::TempDir
     std::fs::copy(lightroom_catalog, staging.path().join(file_name))
         .with_context(|| format!("cannot stage {}", lightroom_catalog.display()))?;
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", lightroom_catalog.display()));
+        let mut sidecar_os = lightroom_catalog.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar = PathBuf::from(sidecar_os);
         if sidecar.exists() {
-            std::fs::copy(
-                &sidecar,
-                staging
-                    .path()
-                    .join(format!("{}{suffix}", file_name.to_string_lossy())),
-            )
-            .with_context(|| format!("cannot stage {}", sidecar.display()))?;
+            let mut staged_name = file_name.to_os_string();
+            staged_name.push(suffix);
+            std::fs::copy(&sidecar, staging.path().join(staged_name))
+                .with_context(|| format!("cannot stage {}", sidecar.display()))?;
         }
     }
     Ok(staging)

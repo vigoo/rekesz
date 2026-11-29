@@ -16,7 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pin ubuntu-24.04 to match ci.yml (ubuntu-25.10's libaom-dev breaks libheif-sys).
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             extension: ""
             archive: tar.gz
@@ -101,7 +102,7 @@ jobs:
           grep -A1 '^name = "rekesz"$' Cargo.lock
 
       - name: Build rekesz (release)
-        run: cargo build --release --bin rekesz
+        run: cargo build --locked --release --bin rekesz
 
       - name: Check the stamped version
         shell: bash
@@ -113,7 +114,13 @@ jobs:
         run: |
           set -euo pipefail
           NAME="rekesz-$VERSION-${{ matrix.target }}"
-          tar -czf "$NAME.tar.gz" -C target/release rekesz${{ matrix.extension }}
+          FILES=(rekesz${{ matrix.extension }})
+          for lib in target/release/libonnxruntime*.so* target/release/libonnxruntime*.dylib; do
+            if [ -e "$lib" ]; then
+              FILES+=("$(basename "$lib")")
+            fi
+          done
+          tar -chzf "$NAME.tar.gz" -C target/release "${FILES[@]}"
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
 
       - name: Package (zip)
@@ -121,8 +128,17 @@ jobs:
         shell: pwsh
         run: |
           $name = "rekesz-$env:VERSION-${{ matrix.target }}"
-          $binary = "rekesz" + "${{ matrix.extension }}"
-          tar -a -cf "$name.zip" -C target\release $binary
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -Path ("target\release\rekesz" + "${{ matrix.extension }}") -Destination $stage
+          Get-ChildItem -Path target\release -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            # Resolve symlinks created by ort-sys so the archive carries real DLL payloads.
+            $source = if ($_.LinkTarget) { $_.ResolvedTarget } else { $_.FullName }
+            Copy-Item -Path $source -Destination (Join-Path $stage $_.Name)
+          }
+          tar -a -cf "$name.zip" -C $stage .
+          Remove-Item -Recurse -Force $stage
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -NoNewline "$name.zip.sha256"
 

@@ -21,10 +21,19 @@ fn sanitize_component(value: &str) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "_".to_owned()
+    let trimmed = sanitized.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "_".to_owned();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+        format!("_{trimmed}")
     } else {
-        sanitized
+        trimmed.to_owned()
     }
 }
 
@@ -82,12 +91,31 @@ pub fn stage_file(
         // A stale or partial artifact from an earlier run.
         let _ = std::fs::remove_file(&destination);
     }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| std::io::Error::other("staged path has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    // Use a unique temporary path (preserving the full file name + atomic
+    // counter) so concurrent RAW+JPEG staging never collides on the same
+    // `.rekesz-part` file, and a drop guard guarantees cleanup on every error
+    // or cancellation return path.
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("staged");
+    let partial = parent.join(format!(
+        ".{file_name}.{}-{seq}.rekesz-part",
+        std::process::id()
+    ));
+    struct PartialCleanup<'a>(&'a Path);
+    impl Drop for PartialCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
     }
-    let partial = destination.with_extension("rekesz-part");
-    // A leftover part file from an earlier run must go: device transfers
-    // with a native to-path download refuse existing destinations.
+    let _cleanup = PartialCleanup(&partial);
     let _ = std::fs::remove_file(&partial);
     let written = if let Some(result) =
         access.read_file_to_path(&file.backing, &partial, cancel, &mut |_| {})
@@ -100,14 +128,12 @@ pub fn stage_file(
         written
     };
     if cancel.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&partial);
         return Err(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             "staging cancelled",
         ));
     }
     if written != file.size {
-        let _ = std::fs::remove_file(&partial);
         return Err(std::io::Error::other(format!(
             "staged {} bytes but the device reported {}",
             written, file.size

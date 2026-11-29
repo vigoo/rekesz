@@ -77,9 +77,12 @@ impl DiskRenderCache {
             .map_err(|error| error.to_string())?
             .decode()
             .map_err(|error| error.to_string())?;
+        // Keep a shared read lock while refreshing `.access` so concurrent
+        // readers do not serialize behind an exclusive write lock on every hit;
+        // `cleanup_lru` and `clear` still take `.write()` before removing files.
         let _guard = self
             .lock
-            .write()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.root.join(format!("{key}.{extension}")).is_file()
             && self.root.join(format!("{key}.json")).is_file()
@@ -180,9 +183,27 @@ impl DiskRenderCache {
             tempfile::NamedTempFile::new_in(&self.root).map_err(|error| error.to_string())?;
         {
             let mut writer = BufWriter::new(image_temp.as_file_mut());
-            rendered
-                .image
-                .write_to(&mut writer, cache_format(request.variant))
+            let format = cache_format(request.variant);
+            // QOI only supports Rgb8 and Rgba8; normalize 10/12-bit HEIF
+            // (Rgb16/Rgba16), grayscale (Luma8), and float previews so cache
+            // writes never silently fail with ImageError::Unsupported.
+            let converted;
+            let image_to_write = if format == ImageFormat::Qoi
+                && !matches!(
+                    rendered.image,
+                    image::DynamicImage::ImageRgb8(_) | image::DynamicImage::ImageRgba8(_)
+                ) {
+                converted = if rendered.image.color().has_alpha() {
+                    image::DynamicImage::ImageRgba8(rendered.image.to_rgba8())
+                } else {
+                    image::DynamicImage::ImageRgb8(rendered.image.to_rgb8())
+                };
+                &converted
+            } else {
+                &rendered.image
+            };
+            image_to_write
+                .write_to(&mut writer, format)
                 .map_err(|error| error.to_string())?;
             writer.flush().map_err(|error| error.to_string())?;
         }
@@ -230,14 +251,20 @@ impl DiskRenderCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut entries = Vec::new();
+        let mut live_keys = std::collections::HashSet::new();
+        let mut sidecars = Vec::new();
         let mut total = 0_u64;
         for entry in fs::read_dir(&self.root).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let path = entry.path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != "png" && extension != "qoi")
-            {
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            if matches!(extension, Some("json" | "access")) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    sidecars.push((stem.to_owned(), path));
+                }
+                continue;
+            }
+            if !matches!(extension, Some("png" | "qoi")) {
                 continue;
             }
             let image_size = entry.metadata().map_err(|error| error.to_string())?.len();
@@ -256,14 +283,35 @@ impl DiskRenderCache {
                 .and_then(|value| value.parse::<u128>().ok())
                 .unwrap_or(0);
             total = total.saturating_add(size);
-            entries.push((access, size, key.into_owned()));
+            let owned_key = key.into_owned();
+            live_keys.insert(owned_key.clone());
+            entries.push((access, size, owned_key));
         }
+        let orphan_sidecars: Vec<PathBuf> = sidecars
+            .into_iter()
+            .filter(|(stem, _)| !live_keys.contains(stem))
+            .map(|(_, path)| path)
+            .collect();
         drop(_guard);
-        entries.sort_by_key(|(access, _, _)| *access);
+        if total <= self.max_bytes && orphan_sidecars.is_empty() {
+            return Ok(());
+        }
+        if total > self.max_bytes {
+            entries.sort_by_key(|(access, _, _)| *access);
+        }
         let _guard = self
             .lock
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for orphan in orphan_sidecars {
+            // Re-verify under the write lock so a concurrent store is not removed.
+            if let Some(stem) = orphan.file_stem().and_then(|s| s.to_str())
+                && !self.root.join(format!("{stem}.png")).exists()
+                && !self.root.join(format!("{stem}.qoi")).exists()
+            {
+                let _ = fs::remove_file(orphan);
+            }
+        }
         for (access, size, key) in entries {
             if total <= self.max_bytes {
                 break;

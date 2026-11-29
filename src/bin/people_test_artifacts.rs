@@ -22,11 +22,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         else {
             continue;
         };
+        let is_lib = value
+            .pointer("/target/kind")
+            .and_then(|kinds| kinds.as_array())
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("lib")));
+        let key = if is_lib {
+            format!("{name}-lib")
+        } else {
+            name.to_owned()
+        };
         if artifacts
-            .insert(name.to_owned(), executable.to_owned())
+            .insert(key.clone(), executable.to_owned())
             .is_some()
         {
-            return Err(format!("duplicate test target in Cargo artifacts: {name}").into());
+            return Err(format!("duplicate test target in Cargo artifacts: {key}").into());
         }
     }
     for (name, executable) in artifacts {

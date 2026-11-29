@@ -35,11 +35,11 @@ log() { echo "[tour] $*"; }
 # --- Preconditions ----------------------------------------------------------
 
 [[ $SUITE == real || $SUITE == scratch ]] || die "usage: screenshot-tour.sh [real|scratch]"
-[[ -x $BIN ]] || die "missing $BIN — run: cargo build --release"
-# The captures must reflect the current sources: build (cargo's own
-# freshness check; ~1s when up to date).
-( cd "$REPO_ROOT" && cargo build --release >/dev/null 2>&1 ) \
-    || die "cargo build --release failed"
+# The captures must reflect the current sources with the tour harness enabled:
+# build (cargo's own freshness check; ~1s when up to date).
+( cd "$REPO_ROOT" && cargo build --release --bin rekesz --features screenshot-tour >/dev/null ) \
+    || die "cargo build --release --bin rekesz --features screenshot-tour failed"
+[[ -x $BIN ]] || die "missing $BIN — run: cargo build --release --bin rekesz --features screenshot-tour"
 pgrep -x rekesz >/dev/null && die "rekesz is already running; close it first"
 command -v spectacle >/dev/null || die "spectacle not found"
 command -v python3 >/dev/null || die "python3 not found"

@@ -81,8 +81,11 @@ fn apply_detail_controls(
             }
         }
     }
-    if recipe.texture.is_some() || recipe.dehaze.is_some() {
-        let scene_tone = |luma: f32| luma / (1.0 + luma);
+    if recipe.texture.is_some() || recipe.dehaze.is_some() || recipe.clarity.is_some() {
+        let scene_tone = |luma: f32| {
+            let positive = luma.max(0.0);
+            positive / (1.0 + positive)
+        };
         if let Some(dehaze) = recipe.dehaze {
             crate::rendering::presence::apply_dehaze(
                 pixels,
@@ -119,17 +122,20 @@ fn apply_detail_controls(
             if index % 4096 == 0 {
                 check_cancelled(cancelled)?;
             }
-            let max = pixel.iter().copied().fold(0.0_f32, f32::max);
-            let min = pixel.iter().copied().fold(f32::MAX, f32::min);
+            let r = pixel[0].max(0.0);
+            let g = pixel[1].max(0.0);
+            let b = pixel[2].max(0.0);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
             let delta = max - min;
             let hue = if delta <= 1e-6 {
                 0.0
-            } else if max == pixel[0] {
-                60.0 * ((pixel[1] - pixel[2]) / delta).rem_euclid(6.0)
-            } else if max == pixel[1] {
-                60.0 * ((pixel[2] - pixel[0]) / delta + 2.0)
+            } else if max == r {
+                60.0 * ((g - b) / delta).rem_euclid(6.0)
+            } else if max == g {
+                60.0 * ((b - r) / delta + 2.0)
             } else {
-                60.0 * ((pixel[0] - pixel[1]) / delta + 4.0)
+                60.0 * ((r - g) / delta + 4.0)
             };
             let sector = hue / 45.0;
             let left = sector.floor() as usize % 8;
@@ -174,40 +180,18 @@ fn blur(
     radius: u32,
     cancelled: &AtomicBool,
 ) -> Result<Vec<[f32; 3]>, String> {
-    let mut horizontal = vec![[0.0; 3]; pixels.len()];
-    for y in 0..height {
-        if y % 8 == 0 {
-            check_cancelled(cancelled)?;
-        }
-        for x in 0..width {
-            let mut sum = [0.0; 3];
-            let mut count = 0.0;
-            for sx in x.saturating_sub(radius)..=(x + radius).min(width - 1) {
-                let pixel = pixels[(y * width + sx) as usize];
-                for channel in 0..3 {
-                    sum[channel] += pixel[channel];
-                }
-                count += 1.0;
-            }
-            horizontal[(y * width + x) as usize] = sum.map(|value| value / count);
-        }
+    let w = width as usize;
+    let h = height as usize;
+    let r = radius as usize;
+    if w == 0 || h == 0 || pixels.len() != w.saturating_mul(h) {
+        return Ok(pixels.to_vec());
     }
     let mut output = vec![[0.0; 3]; pixels.len()];
-    for y in 0..height {
-        if y % 8 == 0 {
-            check_cancelled(cancelled)?;
-        }
-        for x in 0..width {
-            let mut sum = [0.0; 3];
-            let mut count = 0.0;
-            for sy in y.saturating_sub(radius)..=(y + radius).min(height - 1) {
-                let pixel = horizontal[(sy * width + x) as usize];
-                for channel in 0..3 {
-                    sum[channel] += pixel[channel];
-                }
-                count += 1.0;
-            }
-            output[(y * width + x) as usize] = sum.map(|value| value / count);
+    for channel in 0..3 {
+        let plane: Vec<f32> = pixels.iter().map(|pixel| pixel[channel]).collect();
+        let blurred = crate::rendering::filters::box_blur(&plane, w, h, r, cancelled)?;
+        for (dst, value) in output.iter_mut().zip(blurred) {
+            dst[channel] = value;
         }
     }
     Ok(output)
@@ -218,6 +202,20 @@ fn apply_tonal_controls(
     recipe: &DevelopRecipe,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if recipe.contrast.is_none()
+        && recipe.highlights.is_none()
+        && recipe.shadows.is_none()
+        && recipe.whites.is_none()
+        && recipe.blacks.is_none()
+        && recipe.saturation.is_none()
+        && recipe.vibrance.is_none()
+        && recipe.tone_curve.is_none()
+        && recipe.tone_curve_red.is_none()
+        && recipe.tone_curve_green.is_none()
+        && recipe.tone_curve_blue.is_none()
+    {
+        return Ok(());
+    }
     let contrast = recipe.contrast.unwrap_or(0.0) / 100.0;
     let highlights = recipe.highlights.unwrap_or(0.0) / 100.0;
     let shadows = recipe.shadows.unwrap_or(0.0) / 100.0;
@@ -225,36 +223,56 @@ fn apply_tonal_controls(
     let blacks = recipe.blacks.unwrap_or(0.0) / 100.0;
     let saturation = recipe.saturation.unwrap_or(0.0) / 100.0;
     let vibrance = recipe.vibrance.unwrap_or(0.0) / 100.0;
+    let has_tonal =
+        contrast != 0.0 || highlights != 0.0 || shadows != 0.0 || whites != 0.0 || blacks != 0.0;
+    let has_color = saturation != 0.0 || vibrance != 0.0;
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 4096 == 0 {
             check_cancelled(cancelled)?;
         }
-        let original_luma = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(1e-6);
-        let normalized = original_luma / (1.0 + original_luma);
-        let shadow_mask = (1.0 - normalized).powi(2);
-        let highlight_mask = normalized.powi(2);
-        let mut luma = original_luma;
-        luma *= 1.0 + shadows * shadow_mask * 0.5 + highlights * highlight_mask * 0.5;
-        luma *= 1.0 + blacks * shadow_mask * 0.25 + whites * highlight_mask * 0.25;
-        luma = 0.18 * (luma / 0.18).max(1e-6).powf(1.0 + contrast);
-        let ratio = luma.max(0.0) / original_luma;
-        for channel in pixel.iter_mut() {
-            *channel *= ratio;
+        if has_tonal {
+            let raw_luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+            if raw_luma > 1e-6 {
+                let normalized = raw_luma / (1.0 + raw_luma);
+                let shadow_mask = (1.0 - normalized).powi(2);
+                let highlight_mask = normalized.powi(2);
+                let mut luma = raw_luma;
+                luma *= 1.0 + shadows * shadow_mask * 0.5 + highlights * highlight_mask * 0.5;
+                luma *= 1.0 + blacks * shadow_mask * 0.25 + whites * highlight_mask * 0.25;
+                luma = 0.18 * (luma / 0.18).max(1e-6).powf(1.0 + contrast);
+                let ratio = luma.max(0.0) / raw_luma;
+                for channel in pixel.iter_mut() {
+                    *channel *= ratio;
+                }
+            }
         }
-        let chroma = pixel
-            .iter()
-            .map(|channel| (channel - luma).abs())
-            .fold(0.0_f32, f32::max);
-        let adaptive = (1.0 + saturation + vibrance * (1.0 - chroma.min(1.0))).max(0.0);
-        for channel in pixel.iter_mut() {
-            *channel = luma + (*channel - luma) * adaptive;
+        if has_color {
+            let luma = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
+            let chroma = pixel
+                .iter()
+                .map(|channel| (channel - luma).abs())
+                .fold(0.0_f32, f32::max);
+            let adaptive = (1.0 + saturation + vibrance * (1.0 - chroma.min(1.0))).max(0.0);
+            for channel in pixel.iter_mut() {
+                *channel = (luma + (*channel - luma) * adaptive).max(0.0);
+            }
         }
         if let Some(curve) = &recipe.tone_curve {
-            let before = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(1e-6);
-            let after = crate::rendering::develop::sample_curve(curve, before.clamp(0.0, 1.0));
-            let ratio = after.max(0.0) / before;
-            for channel in pixel.iter_mut() {
-                *channel *= ratio;
+            let before = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
+            if before > 1e-6 {
+                // Evaluate the curve in [0, 1] and preserve scene-linear
+                // highlight headroom above 1.0 by scaling smoothly from the
+                // curve's white endpoint instead of hard-clipping at 1.0.
+                let after = if before <= 1.0 {
+                    crate::rendering::develop::sample_curve(curve, before)
+                } else {
+                    let top = crate::rendering::develop::sample_curve(curve, 1.0);
+                    top + (before - 1.0)
+                };
+                let ratio = after.max(0.0) / before;
+                for channel in pixel.iter_mut() {
+                    *channel *= ratio;
+                }
             }
         }
         for (channel, curve) in [
@@ -266,8 +284,12 @@ fn apply_tonal_controls(
         .enumerate()
         {
             if let Some(curve) = curve {
-                pixel[channel] =
-                    crate::rendering::develop::sample_curve(curve, pixel[channel].clamp(0.0, 1.0));
+                let value = pixel[channel].max(0.0);
+                pixel[channel] = if value <= 1.0 {
+                    crate::rendering::develop::sample_curve(curve, value)
+                } else {
+                    crate::rendering::develop::sample_curve(curve, 1.0) + (value - 1.0)
+                };
             }
         }
     }

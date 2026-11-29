@@ -12,16 +12,15 @@ mod decode;
 mod decoded;
 mod develop;
 mod filters;
-mod photographic;
+pub mod photographic;
 
-/// Test access to the packaged lens profile (the module is private).
-#[cfg(test)]
-pub(crate) fn embedded_lens_profile_for_tests() -> Option<&'static photographic::lens::LensProfile>
-{
+/// Access to the packaged lens profile.
+#[doc(hidden)]
+pub fn embedded_lens_profile_for_tests() -> Option<&'static photographic::lens::LensProfile> {
     photographic::embedded_lens_profile()
 }
 /// Scheduling and resource-management entry point for blocking renders.
-pub(crate) mod pipeline;
+pub mod pipeline;
 mod plan;
 mod presence;
 mod resize;
@@ -38,7 +37,6 @@ use crate::catalog::DevelopRecipe;
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 
-#[allow(unused_imports)]
 pub use photographic::{AutoExposure, PhotographicSettings, ToneMapper};
 
 pub fn assert_hevc_decoder_available() -> anyhow::Result<()> {
@@ -62,7 +60,7 @@ pub(crate) const DECODER_MODEL_ID: &str = "renderer-6";
 static ANALYSIS_MEMORY_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(768 * 1024 * 1024);
 
-pub(crate) fn configure_analysis_memory_budget(bytes: u64) {
+pub fn configure_analysis_memory_budget(bytes: u64) {
     ANALYSIS_MEMORY_BUDGET.store(bytes.max(64 * 1024 * 1024), Ordering::Release);
 }
 
@@ -151,7 +149,7 @@ pub enum RenderVariant {
 }
 
 impl RenderVariant {
-    pub(crate) fn face_crop(face_id: i64, bounds: [f32; 4], width: u32) -> Self {
+    pub fn face_crop(face_id: i64, bounds: [f32; 4], width: u32) -> Self {
         let quantize = |value: f32| (value.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
         Self::FaceCrop {
             face_id,
@@ -165,7 +163,7 @@ impl RenderVariant {
         }
     }
 
-    pub(crate) fn face_context(width: u32) -> Self {
+    pub fn face_context(width: u32) -> Self {
         Self::FaceContext { width }
     }
 }
@@ -259,7 +257,7 @@ pub struct DevelopRenderMetadata {
 }
 
 #[derive(Clone)]
-pub(crate) struct RenderedImage {
+pub struct RenderedImage {
     pub image: DynamicImage,
     pub metadata: RenderMetadata,
 }
@@ -338,6 +336,9 @@ impl RenderBackend {
         let request_identity = plan.request().identity;
         let recipe = plan.recipe();
         let source_dimensions = decoded.source_dimensions;
+        let source_pipeline = decoded.source_pipeline;
+        let orientation_applied = decoded.orientation_applied;
+        let face_transform = decoded.face_transform;
         let (source_image, photographic, raw_preapplied, raw_fidelity) = match &decoded.raw_linear {
             Some(raw) => {
                 let (image, metadata) = photographic::render_raw(
@@ -356,7 +357,10 @@ impl RenderBackend {
                 let (actions, warnings) = plan.raw_metadata();
                 (image, Some(metadata), actions, warnings)
             }
-            None => (decoded.image.clone(), decoded.photographic, 0, 0),
+            None => match Arc::try_unwrap(decoded) {
+                Ok(owned) => (owned.image, owned.photographic, 0, 0),
+                Err(shared) => (shared.image.clone(), shared.photographic, 0, 0),
+            },
         };
         let source_image = resize::before_develop(source_image, plan.resize());
         let (developed, mut applied_actions, mut fidelity_warnings) = match plan.post_recipe() {
@@ -367,8 +371,7 @@ impl RenderBackend {
         };
         applied_actions |= raw_preapplied;
         fidelity_warnings |= raw_fidelity;
-        let developed =
-            apply_face_variant(developed, plan.request().variant, decoded.face_transform);
+        let developed = apply_face_variant(developed, plan.request().variant, face_transform);
         let image = resize::output(developed, plan.resize());
         if cancelled.load(Ordering::Acquire) {
             return Err(image::ImageError::Decoding(
@@ -382,13 +385,13 @@ impl RenderBackend {
         Ok(RenderedImage {
             image,
             metadata: RenderMetadata {
-                source_pipeline: decoded.source_pipeline,
+                source_pipeline,
                 photographic,
                 source_dimensions,
                 output_dimensions,
                 variant: plan.request().variant,
-                orientation_applied: decoded.orientation_applied,
-                face_transform: Some(decoded.face_transform),
+                orientation_applied,
+                face_transform: Some(face_transform),
                 develop: (request_identity.mode == RenderMode::Developed).then_some(
                     DevelopRenderMetadata {
                         identity: request_identity,
@@ -444,6 +447,9 @@ fn apply_face_variant(
         right_millionths as f32 / scale,
         bottom_millionths as f32 / scale,
     ]);
+    if image.width() == 0 || image.height() == 0 {
+        return image;
+    }
     let image_width = image.width() as f32;
     let image_height = image.height() as f32;
     let face_width = (bounds[2] - bounds[0]) * image_width;
@@ -485,16 +491,16 @@ fn apply_face_variant(
 pub struct FaceTransform([f32; 6]);
 
 impl FaceTransform {
-    pub(crate) const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
-    pub(crate) fn orientation(orientation: u8) -> Self {
+    pub fn orientation(orientation: u8) -> Self {
         let (x0, y0) = oriented_point(0.0, 0.0, orientation);
         let (x1, y1) = oriented_point(1.0, 0.0, orientation);
         let (x2, y2) = oriented_point(0.0, 1.0, orientation);
         Self([x1 - x0, x2 - x0, x0, y1 - y0, y2 - y0, y0])
     }
 
-    pub(crate) fn crop(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+    pub fn crop(left: f32, top: f32, right: f32, bottom: f32) -> Self {
         let width = (1.0 - left - right).max(f32::EPSILON);
         let height = (1.0 - top - bottom).max(f32::EPSILON);
         Self([
@@ -508,7 +514,7 @@ impl FaceTransform {
     }
 
     /// Returns `next(self(point))`.
-    pub(crate) fn then(self, next: Self) -> Self {
+    pub fn then(self, next: Self) -> Self {
         let [a, b, c, d, e, f] = self.0;
         let [g, h, i, j, k, l] = next.0;
         Self([
@@ -570,7 +576,7 @@ impl FaceTransform {
     }
 }
 
-pub(crate) fn oriented_face_bounds(bounds: [f32; 4], orientation: u8) -> [f32; 4] {
+pub fn oriented_face_bounds(bounds: [f32; 4], orientation: u8) -> [f32; 4] {
     let transform = |x: f32, y: f32| oriented_point(x, y, orientation);
     let corners = [
         transform(bounds[0], bounds[1]),

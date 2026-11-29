@@ -48,6 +48,7 @@ impl JobLimiter {
             state.waiting_foreground += 1;
         }
         let wait_started = std::time::Instant::now();
+        let mut next_heartbeat = Duration::from_secs(10);
         loop {
             if cancelled.load(Ordering::Acquire) {
                 if foreground {
@@ -82,20 +83,15 @@ impl JobLimiter {
                     limiter: self.clone(),
                 });
             }
-            let poll = if !foreground && grace_elapsed {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_millis(20)
-            };
             let (next, _) = wake
-                .wait_timeout(state, poll)
+                .wait_timeout(state, Duration::from_millis(20))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
             let waited = wait_started.elapsed();
-            if !foreground
-                && waited >= Duration::from_secs(10)
-                && waited - heartbeat_swap(waited) < poll
-            {
+            if !foreground && waited >= next_heartbeat {
+                while next_heartbeat <= waited {
+                    next_heartbeat += Duration::from_secs(10);
+                }
                 crate::trace::slow_event(&format!(
                     "job limiter: background STILL waiting after {} (available {} · foreground waiters {})",
                     crate::trace::secs(waited),
@@ -119,9 +115,3 @@ impl Drop for JobPermit {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-
-/// True exactly when `waited` crossed into a new 10-second bucket since the
-/// previous check, so a waiting loop can emit one heartbeat per bucket.
-fn heartbeat_swap(waited: Duration) -> Duration {
-    Duration::from_secs(waited.as_secs() / 10 * 10)
-}

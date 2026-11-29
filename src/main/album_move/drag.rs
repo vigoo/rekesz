@@ -84,13 +84,10 @@ impl TreeDrag {
     }
 }
 
-/// The row the pointer went down on, and where — so that the drag knows a
+/// Where the pointer went down on the tree — so that a drag knows a
 /// shook press from a real one.
 #[derive(Clone, Copy)]
 pub(super) struct PressedRow {
-    /// Kept for the shook-press click, which selects (or folds) by node.
-    #[allow(dead_code)]
-    node: NodeId,
     origin: Point<Pixels>,
 }
 
@@ -118,13 +115,10 @@ impl Render for AlbumDragPreview {
         let mouse_y = window.mouse_position().y;
         let fits_below =
             mouse_y + px(PREVIEW_OFFSET + PREVIEW_HEIGHT) < window.viewport_size().height;
-        let (top, align_end) = if fits_below {
-            (self.cursor_offset.y + px(PREVIEW_OFFSET), false)
+        let top = if fits_below {
+            self.cursor_offset.y + px(PREVIEW_OFFSET)
         } else {
-            (
-                self.cursor_offset.y - px(PREVIEW_OFFSET + PREVIEW_HEIGHT),
-                true,
-            )
+            self.cursor_offset.y - px(PREVIEW_OFFSET + PREVIEW_HEIGHT)
         };
         div()
             .flex_none()
@@ -148,7 +142,6 @@ impl Render for AlbumDragPreview {
                     .text_sm()
                     .text_color(rgb(ui::TEXT_EMPHASIS))
                     .whitespace_nowrap()
-                    .when(align_end, |chip| chip.bottom(px(2.0)))
                     .child(format!("📁 {}", self.name)),
             )
             .into_any_element()
@@ -202,11 +195,19 @@ impl PictureBrowser {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    // The row owns the press; a press on the expander glyph has
-                    // already said so.
-                    if !this.album_move.press.on_expander {
+                    // The row owns the press; if the expander glyph fired in
+                    // this same mouse-down (bubble phase), `on_expander` was
+                    // just set with this exact position — consume that handoff
+                    // so a stale expander click cannot corrupt later row clicks.
+                    let same_press = this.album_move.press.on_expander
+                        && this
+                            .album_move
+                            .press
+                            .pressed
+                            .is_some_and(|pressed| pressed.origin == event.position);
+                    if !same_press {
+                        this.album_move.press.on_expander = false;
                         this.album_move.press.pressed = Some(PressedRow {
-                            node,
                             origin: event.position,
                         });
                     }
@@ -231,17 +232,15 @@ impl PictureBrowser {
     /// The pointer went down on a row's expander glyph. The glyph's click
     /// still folds the folder; this only remembers it, so that a drag that
     /// starts here is not mistaken for a row selection.
-    pub(crate) fn album_expander_pressed(&mut self, node: NodeId, position: Point<Pixels>) {
+    pub(crate) fn album_expander_pressed(&mut self, _node: NodeId, position: Point<Pixels>) {
         self.album_move.press.on_expander = true;
-        self.album_move.press.pressed = Some(PressedRow {
-            node,
-            origin: position,
-        });
+        self.album_move.press.pressed = Some(PressedRow { origin: position });
     }
 
     /// A drag ended (or the press was taken over): forget the press.
     fn press_done(&mut self) {
         self.album_move.press.on_expander = false;
+        self.album_move.press.pressed = None;
         self.album_move.press.started = false;
     }
 
@@ -300,8 +299,8 @@ impl PictureBrowser {
             } else {
                 self.select(node, cx);
             }
-            self.press_done();
         }
+        self.press_done();
         if let Some(window) = window {
             window.focus(&self.tree_focus);
         }

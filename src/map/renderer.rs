@@ -51,7 +51,7 @@ struct PlaceStyle {
     maximum_scalerank: i64,
 }
 
-pub(crate) struct RenderedMap {
+pub struct RenderedMap {
     pub image: image::RgbaImage,
     pub network: NetworkStatsSnapshot,
     pub detail_tiles: usize,
@@ -223,8 +223,13 @@ fn visible_tiles(camera: Camera, viewport: (u32, u32), maximum_zoom: u8) -> Vec<
     let min_y = (((center_y - half_y) * source_scale).floor() as i64).clamp(0, count - 1);
     let max_y = (((center_y + half_y) * source_scale).floor() as i64).clamp(0, count - 1);
     let mut tiles = Vec::new();
+    let x_end = if max_x - min_x + 1 >= count {
+        min_x + count - 1
+    } else {
+        max_x
+    };
     for y in min_y..=max_y {
-        for x in min_x..=max_x {
+        for x in min_x..=x_end {
             tiles.push(TileId {
                 zoom,
                 x: x.rem_euclid(count) as u32,
@@ -264,26 +269,34 @@ fn download_tiles(
     }))
 }
 
-fn tile_point(projection: &Projection, tile: TileId, extent: f64, x: i32, y: i32) -> (f32, f32) {
+fn tile_origin(projection: &Projection, tile: TileId) -> (f64, f64, f64) {
     let count = f64::from(1_u32 << tile.zoom);
-    let world_x = (f64::from(tile.x) + f64::from(x) / extent) / count;
-    let world_y = (f64::from(tile.y) + f64::from(y) / extent) / count;
-    let wrapped_x = (world_x - projection.center.0 + 0.5).rem_euclid(1.0) - 0.5;
+    let tile_center_x = (f64::from(tile.x) + 0.5) / count;
+    let wrapped_center_x = (tile_center_x - projection.center.0 + 0.5).rem_euclid(1.0) - 0.5;
+    let tile_world_span = projection.world / count;
+    let origin_x =
+        projection.size.0 / 2.0 + wrapped_center_x * projection.world - 0.5 * tile_world_span;
+    let origin_y = projection.size.1 / 2.0
+        + (f64::from(tile.y) / count - projection.center.1) * projection.world;
+    (origin_x, origin_y, tile_world_span)
+}
+
+fn tile_point(origin: (f64, f64, f64), extent: f64, x: i32, y: i32) -> (f32, f32) {
+    let (origin_x, origin_y, span) = origin;
     (
-        (projection.size.0 / 2.0 + wrapped_x * projection.world) as f32,
-        (projection.size.1 / 2.0 + (world_y - projection.center.1) * projection.world) as f32,
+        (origin_x + (f64::from(x) / extent) * span) as f32,
+        (origin_y + (f64::from(y) / extent) * span) as f32,
     )
 }
 
 fn draw_mvt_line(
     builder: &mut PathBuilder,
     line: &fast_mvt::MvtLineString,
-    projection: &Projection,
-    tile: TileId,
+    origin: (f64, f64, f64),
     extent: f64,
 ) {
     for (index, coordinate) in line.0.iter().enumerate() {
-        let (x, y) = tile_point(projection, tile, extent, coordinate.x, coordinate.y);
+        let (x, y) = tile_point(origin, extent, coordinate.x, coordinate.y);
         if index == 0 {
             builder.move_to(x, y);
         } else {
@@ -300,6 +313,7 @@ fn draw_vector_tile(
     cancelled: &impl Fn() -> bool,
 ) -> Result<usize, String> {
     let reader = fast_mvt::MvtReaderRef::new(bytes).map_err(|error| error.to_string())?;
+    let origin = tile_origin(projection, tile);
     let mut painted_features = 0;
     for layer in reader.layers() {
         if cancelled() {
@@ -315,6 +329,9 @@ fn draw_vector_tile(
             "waterway" => ([54, 101, 122, 230], false, 1.0),
             _ => continue,
         };
+        if layer.extent() == 0 {
+            return Err("vector tile layer declared zero extent".to_owned());
+        }
         let extent = f64::from(layer.extent());
         for feature in layer.features() {
             if cancelled() {
@@ -324,27 +341,27 @@ fn draw_vector_tile(
             let mut builder = PathBuilder::new();
             match &geometry {
                 fast_mvt::MvtGeometry::LineString(line) => {
-                    draw_mvt_line(&mut builder, line, projection, tile, extent)
+                    draw_mvt_line(&mut builder, line, origin, extent)
                 }
                 fast_mvt::MvtGeometry::MultiLineString(lines) => {
                     for line in &lines.0 {
-                        draw_mvt_line(&mut builder, line, projection, tile, extent);
+                        draw_mvt_line(&mut builder, line, origin, extent);
                     }
                 }
                 fast_mvt::MvtGeometry::Polygon(polygon) => {
-                    draw_mvt_line(&mut builder, polygon.exterior(), projection, tile, extent);
+                    draw_mvt_line(&mut builder, polygon.exterior(), origin, extent);
                     builder.close();
                     for ring in polygon.interiors() {
-                        draw_mvt_line(&mut builder, ring, projection, tile, extent);
+                        draw_mvt_line(&mut builder, ring, origin, extent);
                         builder.close();
                     }
                 }
                 fast_mvt::MvtGeometry::MultiPolygon(polygons) => {
                     for polygon in &polygons.0 {
-                        draw_mvt_line(&mut builder, polygon.exterior(), projection, tile, extent);
+                        draw_mvt_line(&mut builder, polygon.exterior(), origin, extent);
                         builder.close();
                         for ring in polygon.interiors() {
-                            draw_mvt_line(&mut builder, ring, projection, tile, extent);
+                            draw_mvt_line(&mut builder, ring, origin, extent);
                             builder.close();
                         }
                     }
@@ -487,7 +504,7 @@ fn draw_places(
     Ok(())
 }
 
-pub(crate) fn render_map(
+pub fn render_map(
     width: u32,
     height: u32,
     camera: Camera,
@@ -813,8 +830,8 @@ mod tests {
             y: 1,
         };
         assert_eq!(
-            tile_point(&projection, left, 4096.0, 4096, 2048),
-            tile_point(&projection, right, 4096.0, 0, 2048)
+            tile_point(tile_origin(&projection, left), 4096.0, 4096, 2048),
+            tile_point(tile_origin(&projection, right), 4096.0, 0, 2048)
         );
     }
 

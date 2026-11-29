@@ -47,6 +47,14 @@ pub fn box_blur(
     Ok(output)
 }
 
+fn sanitize_f64(value: f32) -> f64 {
+    if value.is_finite() {
+        f64::from(value)
+    } else {
+        0.0
+    }
+}
+
 fn box_blur_horizontal(
     plane: &[f32],
     output: &mut [f32],
@@ -55,6 +63,9 @@ fn box_blur_horizontal(
     radius: usize,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
     let last = width - 1;
     for y in 0..height {
         if y % 16 == 0 {
@@ -62,17 +73,20 @@ fn box_blur_horizontal(
         }
         let row = &plane[y * width..(y + 1) * width];
         let out = &mut output[y * width..(y + 1) * width];
-        let mut sum = row[..=radius.min(last)].iter().sum::<f32>();
-        out[0] = sum / (radius.min(last) + 1) as f32;
+        let mut sum: f64 = row[..=radius.min(last)]
+            .iter()
+            .map(|&v| sanitize_f64(v))
+            .sum();
+        out[0] = (sum / (radius.min(last) + 1) as f64) as f32;
         for x in 1..width {
             if x + radius <= last {
-                sum += row[x + radius];
+                sum += sanitize_f64(row[x + radius]);
             }
             if x > radius {
-                sum -= row[x - radius - 1];
+                sum -= sanitize_f64(row[x - radius - 1]);
             }
             let count = (x + radius).min(last) - x.saturating_sub(radius) + 1;
-            out[x] = sum / count as f32;
+            out[x] = (sum / count as f64) as f32;
         }
     }
     Ok(())
@@ -86,17 +100,20 @@ fn box_blur_vertical(
     radius: usize,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
     let last = height - 1;
-    let mut sums = vec![0.0_f32; width];
+    let mut sums = vec![0.0_f64; width];
     for y in 0..=radius.min(last) {
         let row = &plane[y * width..(y + 1) * width];
-        for (sum, value) in sums.iter_mut().zip(row) {
-            *sum += value;
+        for (sum, &value) in sums.iter_mut().zip(row) {
+            *sum += sanitize_f64(value);
         }
     }
-    let first_count = radius.min(last) + 1;
-    for (output_value, sum) in output[..width].iter_mut().zip(&sums) {
-        *output_value = sum / first_count as f32;
+    let first_count = (radius.min(last) + 1) as f64;
+    for (output_value, &sum) in output[..width].iter_mut().zip(&sums) {
+        *output_value = (sum / first_count) as f32;
     }
     for y in 1..height {
         if y % 16 == 0 {
@@ -104,7 +121,7 @@ fn box_blur_vertical(
         }
         let out_row = &mut output[y * width..(y + 1) * width];
         let remove_index = y.checked_sub(radius + 1).map(|row| row * width);
-        let count = (y + radius).min(last) - y.saturating_sub(radius) + 1;
+        let count = ((y + radius).min(last) - y.saturating_sub(radius) + 1) as f64;
         let add_row = if y + radius <= last {
             Some((y + radius) * width)
         } else {
@@ -112,12 +129,12 @@ fn box_blur_vertical(
         };
         for x in 0..width {
             if let Some(add_row) = add_row {
-                sums[x] += plane[add_row + x];
+                sums[x] += sanitize_f64(plane[add_row + x]);
             }
             if let Some(remove_row) = remove_index {
-                sums[x] -= plane[remove_row + x];
+                sums[x] -= sanitize_f64(plane[remove_row + x]);
             }
-            out_row[x] = sums[x] / count as f32;
+            out_row[x] = (sums[x] / count) as f32;
         }
     }
     Ok(())
@@ -277,6 +294,12 @@ pub fn guided_smooth(
     eps: f32,
     cancelled: &AtomicBool,
 ) -> Result<Vec<f32>, String> {
+    if width == 0 || height == 0 || plane.is_empty() {
+        return Ok(Vec::new());
+    }
+    if plane.len() != width.saturating_mul(height) {
+        return Err("guided_smooth plane length does not match dimensions".to_owned());
+    }
     let short = width.min(height);
     let work_short = short.min(1080);
     let scale = work_short as f32 / short as f32;
@@ -286,12 +309,12 @@ pub fn guided_smooth(
     let (a_full, b_full) = if (work_width, work_height) == (width, height) {
         guided_coefficients(plane, width, height, radius, eps, cancelled)?
     } else {
-        let work_plane = resize_plane(plane, width, height, work_width, work_height);
+        let work_plane = resize_plane(plane, width, height, work_width, work_height)?;
         let (a, b) =
             guided_coefficients(&work_plane, work_width, work_height, radius, eps, cancelled)?;
         (
-            resize_plane(&a, work_width, work_height, width, height),
-            resize_plane(&b, work_width, work_height, width, height),
+            resize_plane(&a, work_width, work_height, width, height)?,
+            resize_plane(&b, work_width, work_height, width, height)?,
         )
     };
     let mut output = vec![0.0; plane.len()];
@@ -348,20 +371,15 @@ fn resize_plane(
     height: usize,
     new_width: usize,
     new_height: usize,
-) -> Vec<f32> {
-    debug_assert_eq!(plane.len(), width * height);
-    let Some(source) =
-        ImageBuffer::<Luma<f32>, Vec<f32>>::from_raw(width as u32, height as u32, plane.to_vec())
-    else {
-        return plane.to_vec();
-    };
-    let resized = image::imageops::resize(
-        &source,
-        new_width as u32,
-        new_height as u32,
-        FilterType::Triangle,
-    );
-    resized.into_raw()
+) -> Result<Vec<f32>, String> {
+    let w = u32::try_from(width).map_err(|_| "plane width exceeds u32".to_owned())?;
+    let h = u32::try_from(height).map_err(|_| "plane height exceeds u32".to_owned())?;
+    let nw = u32::try_from(new_width).map_err(|_| "target plane width exceeds u32".to_owned())?;
+    let nh = u32::try_from(new_height).map_err(|_| "target plane height exceeds u32".to_owned())?;
+    let source = ImageBuffer::<Luma<f32>, Vec<f32>>::from_raw(w, h, plane.to_vec())
+        .ok_or_else(|| "invalid plane buffer dimensions for resize".to_owned())?;
+    let resized = image::imageops::resize(&source, nw, nh, FilterType::Triangle);
+    Ok(resized.into_raw())
 }
 
 #[cfg(test)]

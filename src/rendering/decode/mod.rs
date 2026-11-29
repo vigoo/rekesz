@@ -27,6 +27,7 @@ pub(super) fn decode(
             plan.request().variant,
             scaled_jpeg,
             cancelled,
+            plan.analysis_memory_budget(),
         ),
     }
 }

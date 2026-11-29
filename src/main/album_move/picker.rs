@@ -304,6 +304,7 @@ impl PictureBrowser {
             return false;
         };
         if picker.new_folder.take().is_some() {
+            picker.error.clear();
             cx.notify();
             true
         } else {
@@ -359,9 +360,9 @@ impl PictureBrowser {
                 // part of a folder's name, and the card says so; control
                 // characters are not inserted.
                 if let Some(text) = &keystroke.key_char
-                    && text.contains('/')
+                    && (text.contains('/') || text.contains('\\'))
                 {
-                    *error = "Folder names can't contain \"/\" or \"\\\\\".".to_owned();
+                    *error = "Folder names can't contain \"/\" or \"\\\".".to_owned();
                 } else if let Some(text) = &keystroke.key_char
                     && text
                         .chars()
@@ -646,6 +647,7 @@ impl PictureBrowser {
                                 this.album_move.dialog.as_mut()
                             {
                                 picker.new_folder = None;
+                                picker.error.clear();
                             }
                             cx.notify();
                         })),
@@ -675,7 +677,7 @@ impl PictureBrowser {
         // Offered only where the album can go, and then as the one primary
         // action of the card; elsewhere it is a quiet button that does
         // nothing, and the reason for that is on screen above it.
-        let move_button = if hint.is_none() {
+        let move_button = if self.album_folder_picker_offers_move(picker) {
             ui::button(
                 "album-move-picker-move",
                 "Move here",

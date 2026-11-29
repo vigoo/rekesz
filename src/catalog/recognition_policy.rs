@@ -25,13 +25,15 @@ pub(crate) fn accepted_margin(
     nearest_exemplar_score: f32,
     second_centroid_score: Option<f32>,
 ) -> Option<f32> {
-    if centroid_score < policy.absolute_threshold
+    if !centroid_score.is_finite()
+        || centroid_score < policy.absolute_threshold
+        || !nearest_exemplar_score.is_finite()
         || nearest_exemplar_score < policy.nearest_exemplar_threshold
     {
         return None;
     }
     let margin = second_centroid_score.map_or(2.0, |second| centroid_score - second);
-    (margin >= policy.second_best_margin).then_some(margin)
+    (margin.is_finite() && margin >= policy.second_best_margin).then_some(margin)
 }
 
 pub(crate) fn normalize(values: &mut [f32]) -> Result<()> {

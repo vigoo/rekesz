@@ -94,15 +94,15 @@ impl ToneFit {
             }
         }
         luma_samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut l_bins = vec![0.0_f32; Self::BINS];
-        let mut j_means = vec![0.0_f32; Self::BINS];
+        let mut l_bins = Vec::new();
+        let mut j_means = Vec::new();
         if !luma_samples.is_empty() {
             let chunk = luma_samples.len().div_ceil(Self::BINS);
-            for (bin, group) in luma_samples.chunks(chunk).enumerate() {
+            for group in luma_samples.chunks(chunk) {
                 let l_mean = group.iter().map(|(l, _)| l).sum::<f32>() / group.len() as f32;
                 let j_mean = group.iter().map(|(_, j)| j).sum::<f32>() / group.len() as f32;
-                l_bins[bin] = l_mean;
-                j_means[bin] = j_mean;
+                l_bins.push(l_mean);
+                j_means.push(j_mean);
             }
             j_means = isotonic(&j_means);
         }
@@ -419,8 +419,8 @@ pub fn geometry_fit(pair: &Pair<'_>) -> GeometryFit {
             // (where the fit is extrapolating) silently drop out.
             for oy in -4_i32..=4 {
                 for ox in -4_i32..=4 {
-                    let sx = bx2 as i32 + seed_x as i32 / 2 + ox;
-                    let sy = by2 as i32 + seed_y as i32 / 2 + oy;
+                    let sx = bx2 as i32 + seed_x.round() as i32 + ox;
+                    let sy = by2 as i32 + seed_y.round() as i32 + oy;
                     if sx < 0 || sy < 0 || sx + 12 > dst.width as i32 || sy + 12 > dst.height as i32
                     {
                         continue;
@@ -480,7 +480,6 @@ pub fn geometry_fit(pair: &Pair<'_>) -> GeometryFit {
     let (cx, cy, r_max) = radius_map(dst_level.width, dst_level.height);
     let mut samples: Vec<(f32, f32)> = Vec::new();
     let mut tangential_samples: Vec<f32> = Vec::new();
-    let mut ones: Vec<()> = Vec::new();
     for &(bx, by, dx, dy) in &matches {
         let pdx = bx + 6.0 - cx;
         let pdy = by + 6.0 - cy;
@@ -499,10 +498,6 @@ pub fn geometry_fit(pair: &Pair<'_>) -> GeometryFit {
         // The measurement pair (r_src = t, r_dst = r_out) therefore fits
         // y = a(t) − 1 against x = t — not against the corrected radius.
         samples.push((r_src / r_max, r_dst / r_src - 1.0));
-        // The intercept (zoom) absorbs the camera's overall rectification
-        // resample; without it a constant scale error masquerades as
-        // uncorrectable radial displacement.
-        ones.push(());
         let (ux, uy) = (pdx / r_dst, pdy / r_dst);
         tangential_samples.push((-dx * uy + dy * ux).abs() / r_dst);
     }
@@ -519,7 +514,8 @@ pub fn geometry_fit(pair: &Pair<'_>) -> GeometryFit {
     // source/output ratio. This is what the runtime gathers with — no
     // polynomial extrapolation into unmeasured corners.
     let mut radial_bins: Vec<Vec<f32>> = vec![Vec::new(); super::VIGNETTE_LUT_LEN];
-    for &(r_out, y) in &samples {
+    for &(r_src_norm, y) in &samples {
+        let r_out = (r_src_norm * (1.0 + y)).clamp(0.0, 1.0);
         let bin = ((r_out * (super::VIGNETTE_LUT_LEN - 1) as f32).round() as usize)
             .min(super::VIGNETTE_LUT_LEN - 1);
         // The gather needs r_src / r_out; y was fitted as r_out / r_src − 1.
@@ -548,13 +544,14 @@ pub fn geometry_fit(pair: &Pair<'_>) -> GeometryFit {
     }
 }
 
-/// Parabola-vertex subpixel offset from three symmetric samples.
+/// Parabola-vertex subpixel offset from three symmetric samples around a
+/// local maximum (`center >= minus, plus`).
 fn subpixel_shift(minus: f32, center: f32, plus: f32) -> f32 {
-    let denom = minus - 2.0 * center + plus;
+    let denom = 2.0 * center - minus - plus;
     if denom <= 1e-9 {
         return 0.0;
     }
-    (0.5 * (minus - plus) / denom).clamp(-0.5, 0.5)
+    (0.5 * (plus - minus) / denom).clamp(-0.5, 0.5)
 }
 
 /// Radius-weighted least squares for
@@ -636,28 +633,6 @@ fn solve_2x2(m: &[[f32; 2]; 2], v: &[f32; 2]) -> Option<[f32; 2]> {
         (v[0] * m[1][1] - v[1] * m[0][1]) / det,
         (m[0][0] * v[1] - m[1][0] * v[0]) / det,
     ])
-}
-
-/// Cramer solver for a 3×3 system; `None` when singular.
-fn solve_3x3(m: &[[f32; 3]; 3], v: &[f32; 3]) -> Option<[f32; 3]> {
-    let det = |a: &[[f32; 3]; 3]| {
-        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-            - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-            + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
-    };
-    let d = det(m);
-    if d.abs() < 1e-12 {
-        return None;
-    }
-    let mut out = [0.0_f32; 3];
-    for index in 0..3 {
-        let mut modified = *m;
-        for (row, modified_row) in modified.iter_mut().enumerate() {
-            modified_row[index] = v[row];
-        }
-        out[index] = det(&modified) / d;
-    }
-    Some(out)
 }
 
 /// Per-channel radial scale of `raw`'s R and B channels relative to its G

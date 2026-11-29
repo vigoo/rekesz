@@ -3174,6 +3174,31 @@ fn people_resource_limit_parser_enforces_valid_missing_and_nonnumeric_fixtures()
     assert!(!exact("absent").success());
 
     let mapper = ensure_built("people-test-artifacts");
+    let mut disambiguated = std::process::Command::new(&mapper)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let stdin = disambiguated.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"reason":"compiler-artifact","target":{{"name":"rekesz","kind":["lib"]}},"profile":{{"test":true}},"executable":"/tmp/rekesz-lib"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"reason":"compiler-artifact","target":{{"name":"rekesz","kind":["bin"]}},"profile":{{"test":true}},"executable":"/tmp/rekesz-bin"}}"#
+        )
+        .unwrap();
+    }
+    let output = disambiguated.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("rekesz-lib=/tmp/rekesz-lib\n"));
+    assert!(stdout.contains("rekesz=/tmp/rekesz-bin\n"));
+
     let mut duplicate_mapper = std::process::Command::new(mapper)
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -7597,5 +7622,90 @@ fn v7_migration_rejects_disagreeing_version_markers_without_changes() {
     assert!(
         selections_table,
         "the rejected attempt must not change the schema"
+    );
+}
+
+#[test]
+fn merge_people_preserves_local_confirmations_and_reconciles_target_rejections() {
+    let root = tempfile::tempdir().unwrap();
+    initialize_test_catalog(root.path()).unwrap();
+    let connection = Connection::open(catalog_path(root.path())).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO assets(id, relative_path, scope_key)
+                 VALUES(1, X'75612E6A7067', 'a.jpg');
+             INSERT INTO faces(id, asset_id, provenance, source_key, left, top, right, bottom,
+                               origin, ignored, updated_at)
+                 VALUES(401, 1, 'rekesz', 'face-401', .1, .1, .3, .3, 'rekesz', 0, '2020-01-01'),
+                       (402, 1, 'rekesz', 'face-402', .4, .4, .6, .6, 'rekesz', 0, '2020-01-01');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let source = people::create_person_from_faces(root.path(), "Source", &[401]).unwrap();
+    let target = people::create_person_from_faces(root.path(), "Target", &[402]).unwrap();
+    // Simulate face 401 previously rejected for target, while confirmed locally on source.
+    people::apply_decisions(
+        root.path(),
+        &people::DecisionBatch {
+            id: "reject-401-target".to_owned(),
+            commands: vec![people::DecisionCommand {
+                face_id: 401,
+                person_id: Some(target),
+                action: people::DecisionAction::Reject,
+            }],
+        },
+    )
+    .unwrap();
+
+    people::merge_people(root.path(), source, target).unwrap();
+
+    let connection = Connection::open(catalog_path(root.path())).unwrap();
+    let confirmed: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM effective_face_assignments
+             WHERE face_id=401 AND person_id=?1 AND kind='confirmed'",
+            [target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let rejected: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM face_assignments
+             WHERE face_id=401 AND person_id=?1 AND kind='rejected'",
+            [target],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed, 1, "merged confirmation must not be lost");
+    assert_eq!(
+        rejected, 0,
+        "contradictory target rejection must be reconciled"
+    );
+}
+
+#[test]
+fn decode_relative_path_rejects_traversal_and_absolute_paths() {
+    for bad in [
+        b"u../escape.jpg".as_slice(),
+        b"u/etc/passwd".as_slice(),
+        b"ua/../b.jpg".as_slice(),
+        b"ua\0b.jpg".as_slice(),
+        b"u.".as_slice(),
+        b"p[\"..\"]".as_slice(),
+        b"p[\"a/b.jpg\"]".as_slice(),
+        b"p[\"a\\\\b.jpg\"]".as_slice(),
+        b"p[\"a\\u0000b.jpg\"]".as_slice(),
+    ] {
+        assert!(
+            decode_relative_path(bad).is_err(),
+            "expected decode_relative_path to reject {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    assert_eq!(decode_relative_path(b"u").unwrap(), PathBuf::new());
+    assert_eq!(
+        decode_relative_path(b"ualbum/photo.jpg").unwrap(),
+        PathBuf::from("album/photo.jpg")
     );
 }

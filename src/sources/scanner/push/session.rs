@@ -139,6 +139,7 @@ impl Session<'_> {
         // fail the read within the state budget — a blocking read with no
         // timeout would wedge the engine thread forever.
         let _ = stream.set_read_timeout(Some(STATE_BUDGET));
+        let _ = stream.set_write_timeout(Some(STATE_BUDGET));
         match self.drive(&mut stream) {
             Ok(image) => {
                 let _ = stream.shutdown(Shutdown::Write);
@@ -480,9 +481,17 @@ impl Machine<'_> {
     /// header ack, among others); any other unexpected frame fails the
     /// session fast, like the reference's dispatch.
     fn expect_kind(&mut self, kind: u16, label: &str) -> Result<Vec<u8>, SessionError> {
+        const MAX_EMPTY_ENVELOPES: usize = 64;
+        let mut skipped = 0;
         loop {
             let (frame_kind, payload) = self.read_frame(label)?;
             if frame_kind == wire::TYPE_PASSTHRU_REPLY && payload.is_empty() {
+                skipped += 1;
+                if skipped > MAX_EMPTY_ENVELOPES {
+                    return Err(SessionError::Failed(format!(
+                        "{label}: too many empty 0xa000 envelopes"
+                    )));
+                }
                 continue;
             }
             if frame_kind == kind {
@@ -543,7 +552,14 @@ impl Machine<'_> {
                 reply.cmd
             )));
         }
+        const MAX_TWO_PHASE_BODY: u32 = 1024 * 1024;
         let body = if reply.length > 0 {
+            if reply.length > MAX_TWO_PHASE_BODY {
+                return Err(SessionError::Failed(format!(
+                    "{name}: declared body length {} exceeds {MAX_TWO_PHASE_BODY} byte cap",
+                    reply.length
+                )));
+            }
             self.send(
                 &build_pureread_packet(reply.length),
                 &format!("{name}:pureread"),

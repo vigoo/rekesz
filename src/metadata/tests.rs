@@ -213,7 +213,12 @@ fn coordinate_cache_version_does_not_reuse_pre_coordinate_rows() {
     let loaded = loader.load_directory(vec![image], Arc::new(AtomicBool::new(false)));
     assert_eq!(loaded[0].coordinate, GeoCoordinate::new(47.5, 19.05));
     assert_eq!(fs::read(legacy).unwrap(), b"legacy cache remains isolated");
-    assert!(cache.path().join("metadata-v3.sqlite3").is_file());
+    assert!(
+        cache
+            .path()
+            .join(format!("{CACHE_VERSION}.sqlite3"))
+            .is_file()
+    );
 }
 
 #[test]
@@ -261,4 +266,27 @@ fn xmp_is_authoritative_and_persistently_cached() {
         loader.load_cached_directory(vec![image], Arc::new(AtomicBool::new(false)));
     assert!(missing.is_empty());
     assert!(cached[0].capture_time.is_some());
+}
+
+#[test]
+fn parses_iso8601_element_xmp_and_caches_pre_1970_timestamps() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let image = root.path().join("vintage.jpg");
+    fs::write(&image, b"vintage").unwrap();
+    fs::write(
+        root.path().join("vintage.jpg.xmp"),
+        br#"<rdf:Description><exif:DateTimeOriginal>1965-07-20T14:30:00Z</exif:DateTimeOriginal></rdf:Description>"#,
+    )
+    .unwrap();
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let first = loader.load_directory(vec![image.clone()], Arc::new(AtomicBool::new(false)));
+    let capture = first[0]
+        .capture_time
+        .expect("ISO-8601 element XMP time should parse");
+    assert!(capture < UNIX_EPOCH, "1965 timestamp must precede 1970");
+    let (cached, missing) =
+        loader.load_cached_directory(vec![image], Arc::new(AtomicBool::new(false)));
+    assert!(missing.is_empty());
+    assert_eq!(cached[0].capture_time, Some(capture));
 }

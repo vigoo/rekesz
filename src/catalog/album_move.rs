@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{
     begin_people_summary_bulk, catalog_dir, catalog_path, decode_relative_path,
@@ -43,7 +43,7 @@ type Encoded = Vec<u8>;
 
 /// What [`commit_album_move`] changed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct AlbumMoveRewrite {
+pub struct AlbumMoveRewrite {
     /// Assets whose path moved.
     pub assets: usize,
     pub hidden_subtrees: usize,
@@ -54,7 +54,7 @@ pub(crate) struct AlbumMoveRewrite {
 /// A journal row: the album's path before and after the move, relative to
 /// the library root.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingAlbumMove {
+pub struct PendingAlbumMove {
     pub from: PathBuf,
     pub to: PathBuf,
 }
@@ -63,18 +63,22 @@ impl PendingAlbumMove {
     /// Whether `album` is this unfinished move's own folder, or lies below
     /// either of its ends. Such a move has to wait until this one is
     /// resolved: its records are not where its folder is.
-    pub(crate) fn involves(&self, album: &Path) -> bool {
+    pub fn involves(&self, album: &Path) -> bool {
         album.starts_with(&self.from) || album.starts_with(&self.to)
     }
 
-    /// Whether a destination lies at or below either end of this unfinished
-    /// move. Moving something in there would tangle it with the repair.
-    pub(crate) fn contains(&self, destination: &Path) -> bool {
-        destination.starts_with(&self.from) || destination.starts_with(&self.to)
+    /// Whether a destination overlaps either end of this unfinished move
+    /// (at, below, or enclosing either endpoint). Moving something there
+    /// would tangle it with the repair.
+    pub fn contains(&self, destination: &Path) -> bool {
+        destination.starts_with(&self.from)
+            || destination.starts_with(&self.to)
+            || self.from.starts_with(destination)
+            || self.to.starts_with(destination)
     }
 
     /// `“trips” to “archive/trips”`, for messages.
-    pub(crate) fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         format!("“{}” to “{}”", self.from.display(), self.to.display())
     }
 }
@@ -82,7 +86,7 @@ impl PendingAlbumMove {
 /// Records that already live below a destination path. The destination
 /// folder does not exist on disk, so they describe files that are not there.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OccupiedDestination {
+pub struct OccupiedDestination {
     pub assets: usize,
     pub hidden_subtrees: usize,
     pub selections: usize,
@@ -90,18 +94,18 @@ pub(crate) struct OccupiedDestination {
 }
 
 impl OccupiedDestination {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    pub(crate) fn photos(&self) -> usize {
+    pub fn photos(&self) -> usize {
         self.assets
     }
 }
 
 /// Outcome of [`begin_album_move`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BeginAlbumMove {
+pub enum BeginAlbumMove {
     Journaled,
     /// The destination path still has records; nothing was journaled.
     Occupied(OccupiedDestination),
@@ -109,7 +113,7 @@ pub(crate) enum BeginAlbumMove {
 
 /// What [`recover_album_moves`] did with the journal.
 #[derive(Debug, Default, Eq, PartialEq)]
-pub(crate) struct AlbumMoveRecovery {
+pub struct AlbumMoveRecovery {
     /// Moves whose rename had completed: the catalog now follows the folder.
     pub committed: Vec<(PendingAlbumMove, AlbumMoveRewrite)>,
     /// Moves whose rename never completed; there was nothing to finish.
@@ -121,7 +125,7 @@ pub(crate) struct AlbumMoveRecovery {
 /// Create the journal table on new and existing catalogs alike. Additive,
 /// so it needs no schema-version bump (ownership validation ignores extra
 /// tables).
-pub(crate) fn ensure_album_move_journal(connection: &Connection) -> Result<()> {
+pub fn ensure_album_move_journal(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS album_move_journal(
              from_path BLOB PRIMARY KEY,
@@ -134,7 +138,7 @@ pub(crate) fn ensure_album_move_journal(connection: &Connection) -> Result<()> {
 /// Journal a move before anything touches the filesystem. Refuses, in the
 /// same transaction, a destination that still has records. `from` and `to`
 /// are the album's paths relative to the library root, before and after.
-pub(crate) fn begin_album_move(root: &Path, from: &Path, to: &Path) -> Result<BeginAlbumMove> {
+pub fn begin_album_move(root: &Path, from: &Path, to: &Path) -> Result<BeginAlbumMove> {
     portable_relative(from)?;
     portable_relative(to)?;
     let mut connection = open_writer(root)?;
@@ -155,7 +159,7 @@ pub(crate) fn begin_album_move(root: &Path, from: &Path, to: &Path) -> Result<Be
 }
 
 /// Forget a journaled move whose rename did not happen.
-pub(crate) fn cancel_album_move(root: &Path, from: &Path) -> Result<()> {
+pub fn cancel_album_move(root: &Path, from: &Path) -> Result<()> {
     if !catalog_path(root).is_file() {
         return Ok(());
     }
@@ -171,7 +175,7 @@ pub(crate) fn cancel_album_move(root: &Path, from: &Path) -> Result<()> {
 
 /// Whether a move of `from` is still journaled. Reads only; a library
 /// without a catalog journals nothing.
-pub(crate) fn is_journaled(root: &Path, from: &Path) -> Result<bool> {
+pub fn is_journaled(root: &Path, from: &Path) -> Result<bool> {
     let from = encode_relative_path(from)?;
     Ok(journal_rows(root)?
         .iter()
@@ -185,7 +189,7 @@ pub(crate) fn is_journaled(root: &Path, from: &Path) -> Result<bool> {
 /// Refuses a move that was never journaled. After a commit the album's own
 /// rows sit at the destination; the journal row — removed in this same
 /// transaction — is what tells a first commit from a repeated one.
-pub(crate) fn commit_album_move(
+pub fn commit_album_move(
     root: &Path,
     from: &Path,
     to: &Path,
@@ -220,12 +224,19 @@ pub(crate) fn commit_album_move(
             crate::album_move::JOB_PHASE_CATALOG,
             std::sync::atomic::Ordering::Release,
         );
-        let total: i64 = transaction.query_row(
-            "SELECT count(*) FROM assets
-              WHERE length(scope_key) > ?1 AND substr(scope_key, 1, ?1) = ?2",
-            params![scope.len() as i64, scope],
-            |row| row.get(0),
-        )?;
+        let total: i64 = if let Some(upper) = super::scope_prefix_upper_bound(&scope) {
+            transaction.query_row(
+                "SELECT count(*) FROM assets WHERE scope_key > ?1 AND scope_key < ?2",
+                params![scope.as_slice(), upper.as_slice()],
+                |row| row.get(0),
+            )?
+        } else {
+            transaction.query_row(
+                "SELECT count(*) FROM assets WHERE scope_key > ?1",
+                params![scope.as_slice()],
+                |row| row.get(0),
+            )?
+        };
         progress
             .total
             .store(total as usize, std::sync::atomic::Ordering::Release);
@@ -267,66 +278,142 @@ pub(crate) fn commit_album_move(
 
 /// Resolve every move an earlier run left in the journal. A row that cannot
 /// be resolved stays journaled and is reported, never dropped.
-pub(crate) fn recover_album_moves(root: &Path) -> Result<AlbumMoveRecovery> {
+pub fn recover_album_moves(root: &Path) -> Result<AlbumMoveRecovery> {
     let mut recovery = AlbumMoveRecovery::default();
-    for (encoded_from, encoded_to) in journal_rows(root)? {
-        let pending = match (
-            decode_relative_path(&encoded_from),
-            decode_relative_path(&encoded_to),
-        ) {
-            (Ok(from), Ok(to)) => PendingAlbumMove { from, to },
-            (Err(error), _) | (_, Err(error)) => {
-                // A row that cannot be read can never resolve, and keeping
-                // it would shadow every later move of the same album. What
-                // it said stays in the trace in case it is ever needed.
-                forget_row(root, &encoded_from)?;
-                crate::trace::slow_event(&format!(
-                    "album move recovery: dropped a journal row that cannot be read ({error:#}); it was {} -> {}",
-                    hex(&encoded_from),
-                    hex(&encoded_to)
-                ));
-                continue;
-            }
-        };
-        let location = where_is_the_album(root, &pending)
-            .unwrap_or_else(|error| Location::Unknown(format!("{error:#}")));
-        let resolution = match location {
-            // The rename completed; the catalog still points at the old path.
-            Location::Destination => {
-                match commit_album_move(root, &pending.from, &pending.to, None) {
-                    Ok(rewrite) => Resolution::Committed(rewrite),
+    // Iterate until a full pass makes zero commits/discards. When committing a
+    // parent move relocates a child's journal row via `relocate_journal`, we
+    // re-evaluate remaining rows in a fresh pass so stale pre-relocation paths
+    // are never left in `recovery.unresolved`.
+    loop {
+        let mut progress = false;
+        let mut pass_unresolved = Vec::new();
+        for (encoded_from, encoded_to) in journal_rows(root)? {
+            let pending = match (
+                decode_relative_path(&encoded_from),
+                decode_relative_path(&encoded_to),
+            ) {
+                (Ok(from), Ok(to)) => PendingAlbumMove { from, to },
+                (Err(error), _) | (_, Err(error)) => {
+                    // A row that cannot be read can never resolve, and keeping
+                    // it would shadow every later move of the same album. What
+                    // it said stays in the trace in case it is ever needed.
+                    forget_row(root, &encoded_from)?;
+                    crate::trace::slow_event(&format!(
+                        "album move recovery: dropped a journal row that cannot be read ({error:#}); it was {} -> {}",
+                        hex(&encoded_from),
+                        hex(&encoded_to)
+                    ));
+                    progress = true;
+                    break;
+                }
+            };
+            let location = where_is_the_album(root, &pending)
+                .unwrap_or_else(|error| Location::Unknown(format!("{error:#}")));
+            let resolution = match location {
+                // The rename completed; the catalog still points at the old path.
+                Location::Destination => {
+                    match commit_album_move(root, &pending.from, &pending.to, None) {
+                        Ok(rewrite) => Resolution::Committed(rewrite),
+                        Err(error) => Resolution::Unresolved(format!("{error:#}")),
+                    }
+                }
+                // The rename never completed and the catalog is already right,
+                // whatever else sits at the destination.
+                Location::Source => match cancel_album_move(root, &pending.from) {
+                    Ok(()) => Resolution::Discarded,
                     Err(error) => Resolution::Unresolved(format!("{error:#}")),
+                },
+                // Possibly a disk that is not connected right now: only a later
+                // start can tell.
+                Location::Nowhere => {
+                    Resolution::Unresolved("its photos are on neither of the two paths".to_owned())
+                }
+                Location::Both => {
+                    Resolution::Unresolved("its photos are on both of the two paths".to_owned())
+                }
+                Location::Unknown(why) => Resolution::Unresolved(why),
+            };
+            match resolution {
+                Resolution::Committed(rewrite) => {
+                    recovery.committed.push((pending, rewrite));
+                    progress = true;
+                    // Re-read the journal immediately so any child rows
+                    // relocated by `commit_album_move` are visited with their
+                    // updated paths.
+                    break;
+                }
+                Resolution::Discarded => {
+                    recovery.discarded.push(pending);
+                    progress = true;
+                    break;
+                }
+                Resolution::Unresolved(why) => {
+                    pass_unresolved.push((pending, why));
                 }
             }
-            // The rename never completed and the catalog is already right,
-            // whatever else sits at the destination.
-            Location::Source => match cancel_album_move(root, &pending.from) {
-                Ok(()) => Resolution::Discarded,
-                Err(error) => Resolution::Unresolved(format!("{error:#}")),
-            },
-            // Possibly a disk that is not connected right now: only a later
-            // start can tell.
-            Location::Nowhere => {
-                Resolution::Unresolved("its photos are on neither of the two paths".to_owned())
-            }
-            Location::Both => {
-                Resolution::Unresolved("its photos are on both of the two paths".to_owned())
-            }
-            Location::Unknown(why) => Resolution::Unresolved(why),
-        };
-        match resolution {
-            Resolution::Committed(rewrite) => recovery.committed.push((pending, rewrite)),
-            Resolution::Discarded => recovery.discarded.push(pending),
-            Resolution::Unresolved(why) => {
+        }
+        if !progress {
+            for (pending, why) in pass_unresolved {
                 crate::trace::slow_event(&format!(
                     "album move recovery: {} stays journaled: {why}",
                     pending.describe()
                 ));
                 recovery.unresolved.push((pending, why));
             }
+            break;
         }
     }
     Ok(recovery)
+}
+
+/// True when `a` and `b` resolve to the exact same directory on disk (such as a
+/// case-only rename `"Trips"` -> `"trips"` on a case-insensitive filesystem).
+pub fn same_directory(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+            return false;
+        };
+        ma.is_dir() && mb.is_dir() && ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+/// Checks whether `path`'s parent directory contains an entry with the exact
+/// case-sensitive file name of `path`. Used to disambiguate case-only renames
+/// on case-insensitive filesystems (APFS/NTFS).
+pub fn exact_entry_present(path: &Path) -> Option<bool> {
+    let (Some(parent), Some(expected)) = (path.parent(), path.file_name()) else {
+        return None;
+    };
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_name() == expected {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn disambiguate_case_only_location(source: &Path, destination: &Path) -> Option<Location> {
+    if source == destination || !same_directory(source, destination) {
+        return None;
+    }
+    match (
+        exact_entry_present(source),
+        exact_entry_present(destination),
+    ) {
+        (Some(true), Some(false)) => Some(Location::Source),
+        (Some(false), Some(true)) => Some(Location::Destination),
+        _ => None,
+    }
 }
 
 /// Where the photos of a half-moved album are. Whether a folder exists at a
@@ -351,7 +438,9 @@ fn where_is_the_album(root: &Path, pending: &PendingAlbumMove) -> Result<Locatio
         // there is to go by is whether the folders exist.
         return Ok(match (lookup(&source), lookup(&destination)) {
             (Look::Unreadable(why), _) | (_, Look::Unreadable(why)) => Location::Unknown(why),
-            (Look::There, Look::There) => Location::Both,
+            (Look::There, Look::There) => {
+                disambiguate_case_only_location(&source, &destination).unwrap_or(Location::Both)
+            }
             (Look::There, Look::Missing) => Location::Source,
             (Look::Missing, Look::There) => Location::Destination,
             (Look::Missing, Look::Missing) => Location::Nowhere,
@@ -362,22 +451,32 @@ fn where_is_the_album(root: &Path, pending: &PendingAlbumMove) -> Result<Locatio
     Ok(match (source_holds, destination_holds) {
         (true, false) => Location::Source,
         (false, true) => Location::Destination,
-        (true, true) => Location::Both,
+        (true, true) => {
+            disambiguate_case_only_location(&source, &destination).unwrap_or(Location::Both)
+        }
         (false, false) => Location::Nowhere,
     })
 }
 
-/// Whether `folder` holds every one of the sampled photos. A folder that
-/// cannot be inspected is an error: it must not pass for one without them.
+/// Whether `folder` exists and holds at least one of the sampled cataloged
+/// photos. Requiring any (rather than all) avoids stranding recovery if a
+/// single sampled file was removed externally before a crash, while still
+/// refusing an unrelated folder that holds none of the album's photos.
 fn holds(folder: &Path, evidence: &[PathBuf]) -> Result<bool> {
+    match lookup(folder) {
+        Look::There => {}
+        Look::Missing => return Ok(false),
+        Look::Unreadable(why) => bail!(why),
+    }
+    let mut found = false;
     for rest in evidence {
         match lookup(&folder.join(rest)) {
-            Look::There => {}
-            Look::Missing => return Ok(false),
+            Look::There => found = true,
+            Look::Missing => {}
             Look::Unreadable(why) => bail!(why),
         }
     }
-    Ok(true)
+    Ok(found)
 }
 
 /// A few of the album's cataloged photos, as paths below the album.
@@ -386,18 +485,31 @@ fn cataloged_photos(root: &Path, from: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     };
     let scope = scope_key(from)?;
-    let mut query = connection.prepare(
-        "SELECT relative_path FROM assets
-          WHERE length(scope_key) > ?1 AND substr(scope_key, 1, ?1) = ?2
-          ORDER BY id LIMIT ?3",
-    )?;
-    let rows = query.query_map(
-        params![scope.len() as i64, scope, EVIDENCE_SAMPLE as i64],
-        |row| row.get::<_, Encoded>(0),
-    )?;
     let mut evidence = Vec::new();
-    for encoded in rows {
-        let relative = decode_relative_path(&encoded?)?;
+    let encoded_rows: Vec<Encoded> = if let Some(upper) = super::scope_prefix_upper_bound(&scope) {
+        let mut query = connection.prepare(
+            "SELECT relative_path FROM assets
+              WHERE scope_key > ?1 AND scope_key < ?2
+              ORDER BY id LIMIT ?3",
+        )?;
+        let rows = query.query_map(
+            params![scope.as_slice(), upper.as_slice(), EVIDENCE_SAMPLE as i64],
+            |row| row.get::<_, Encoded>(0),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut query = connection.prepare(
+            "SELECT relative_path FROM assets
+              WHERE scope_key > ?1
+              ORDER BY id LIMIT ?2",
+        )?;
+        let rows = query.query_map(params![scope.as_slice(), EVIDENCE_SAMPLE as i64], |row| {
+            row.get::<_, Encoded>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for encoded in encoded_rows {
+        let relative = decode_relative_path(&encoded)?;
         if let Ok(rest) = relative.strip_prefix(from) {
             evidence.push(rest.to_path_buf());
         }
@@ -439,13 +551,13 @@ fn lookup(path: &Path) -> Look {
 
 /// Only "there is nothing here" counts as absent. Shared with the engine,
 /// which must not take a rename error for a folder that is still there.
-pub(crate) fn absent(path: &Path) -> bool {
+pub fn absent(path: &Path) -> bool {
     matches!(lookup(path), Look::Missing)
 }
 
 /// Every move an earlier run left in the journal. The UI asks this at
 /// startup to hold inventory scans back while a move is unresolved.
-pub(crate) fn pending_album_moves(root: &Path) -> Result<Vec<PendingAlbumMove>> {
+pub fn pending_album_moves(root: &Path) -> Result<Vec<PendingAlbumMove>> {
     journal_rows(root)?
         .into_iter()
         .map(|(from, to)| {
@@ -460,7 +572,7 @@ pub(crate) fn pending_album_moves(root: &Path) -> Result<Vec<PendingAlbumMove>> 
 /// Records that already live below `relative`, for a destination that is
 /// about to be offered to the user. Reads only; a library without a catalog
 /// has no records.
-pub(crate) fn destination_records(root: &Path, relative: &Path) -> Result<OccupiedDestination> {
+pub fn destination_records(root: &Path, relative: &Path) -> Result<OccupiedDestination> {
     portable_relative(relative)?;
     let Some(connection) = open_reader(root)? else {
         return Ok(OccupiedDestination::default());
@@ -474,10 +586,7 @@ fn open_reader(root: &Path) -> Result<Option<Connection>> {
     if !path.is_file() {
         return Ok(None);
     }
-    Ok(Some(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?))
+    Ok(Some(super::open_catalog_reader(&path)?))
 }
 
 /// The journal as stored. A library without a catalog has no journal, and
@@ -517,10 +626,8 @@ fn forget_row(root: &Path, encoded_from: &[u8]) -> Result<()> {
 
 fn open_writer(root: &Path) -> Result<Connection> {
     fs::create_dir_all(catalog_dir(root))?;
-    let mut connection = Connection::open(catalog_path(root))?;
-    connection.busy_timeout(MOVE_BUSY_TIMEOUT)?;
+    let mut connection = super::open_catalog_writer(&catalog_path(root), MOVE_BUSY_TIMEOUT)?;
     initialize_schema(&mut connection)?;
-    connection.execute_batch("PRAGMA foreign_keys=ON")?;
     Ok(connection)
 }
 
@@ -549,12 +656,19 @@ fn portable_relative(path: &Path) -> Result<()> {
 /// the prefix match is exact: `trips` never matches `trips-2024`.
 fn destination_occupied(connection: &Connection, relative: &Path) -> Result<OccupiedDestination> {
     let scope = scope_key(relative)?;
-    let assets: i64 = connection.query_row(
-        "SELECT count(*) FROM assets
-          WHERE length(scope_key) > ?1 AND substr(scope_key, 1, ?1) = ?2",
-        params![scope.len() as i64, scope],
-        |row| row.get(0),
-    )?;
+    let assets: i64 = if let Some(upper) = super::scope_prefix_upper_bound(&scope) {
+        connection.query_row(
+            "SELECT count(*) FROM assets WHERE scope_key > ?1 AND scope_key < ?2",
+            params![scope.as_slice(), upper.as_slice()],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row(
+            "SELECT count(*) FROM assets WHERE scope_key > ?1",
+            params![scope.as_slice()],
+            |row| row.get(0),
+        )?
+    };
     let hidden_subtrees = count_below(
         connection,
         "SELECT relative_path FROM hidden_subtrees",
@@ -615,12 +729,21 @@ fn relocate_assets(
     scope: &[u8],
     progress: Option<&crate::album_move::AlbumJobProgress>,
 ) -> Result<usize> {
-    let rows = {
+    let rows = if let Some(upper) = super::scope_prefix_upper_bound(scope) {
         let mut query = transaction.prepare(
             "SELECT id, relative_path FROM assets
-             WHERE length(scope_key) > ?1 AND substr(scope_key, 1, ?1) = ?2 ORDER BY id",
+             WHERE scope_key > ?1 AND scope_key < ?2 ORDER BY id",
         )?;
-        let rows = query.query_map(params![scope.len() as i64, scope], |row| {
+        let rows = query.query_map(params![scope, upper.as_slice()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Encoded>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut query = transaction.prepare(
+            "SELECT id, relative_path FROM assets
+             WHERE scope_key > ?1 ORDER BY id",
+        )?;
+        let rows = query.query_map(params![scope], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Encoded>(1)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -787,7 +910,7 @@ thread_local! {
 /// Make the next commit fail after it relocated everything and before it
 /// removed the journal row: none of that may survive.
 #[cfg(test)]
-pub(crate) fn fail_next_commit_after_relocation(message: &'static str) {
+pub fn fail_next_commit_after_relocation(message: &'static str) {
     BEFORE_JOURNAL_REMOVAL.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || bail!("{message}")));
     });

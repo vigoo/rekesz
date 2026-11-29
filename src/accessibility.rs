@@ -106,10 +106,17 @@ impl PeopleAccessibilitySnapshot {
 
     pub fn append_controls(&mut self, controls: &[ControlAccessibilityItem]) {
         let mut ids = Vec::with_capacity(controls.len());
+        let mut seen = std::collections::HashSet::with_capacity(controls.len());
         for control in controls {
             let mut hasher = DefaultHasher::new();
             control.action.hash(&mut hasher);
-            let id = NodeId(hasher.finish() | (1 << 62));
+            // Keep bit 63 cleared so control IDs never collide with `stable_node`
+            // IDs (`| (1 << 63)`), and bit 62 set so they never collide with
+            // fixed structural IDs (`1..=3`).
+            let id = NodeId((hasher.finish() & !(1 << 63)) | (1 << 62));
+            if !seen.insert(id) {
+                continue;
+            }
             let mut node = actionable(
                 control.role,
                 control.label.clone(),
@@ -362,7 +369,7 @@ impl accesskit::ActivationHandler for Activation {
         Some(
             self.0
                 .lock()
-                .expect("accessibility snapshot poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .update
                 .clone(),
         )
@@ -380,11 +387,11 @@ impl accesskit::ActionHandler for Actions {
         let generation = self
             .latest
             .lock()
-            .expect("accessibility snapshot poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .generation;
         self.requests
             .lock()
-            .expect("accessibility actions poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(QueuedRequest {
                 generation,
                 request,
@@ -401,6 +408,7 @@ impl accesskit::DeactivationHandler for Deactivation {
 
 pub struct PeopleAccessibilityBridge {
     latest: Arc<Mutex<PeopleAccessibilitySnapshot>>,
+    recent: Mutex<std::collections::VecDeque<PeopleAccessibilitySnapshot>>,
     requests: Arc<Mutex<Vec<QueuedRequest>>>,
     #[cfg(target_os = "linux")]
     adapter: Mutex<Option<accesskit_unix::Adapter>>,
@@ -408,10 +416,14 @@ pub struct PeopleAccessibilityBridge {
 
 impl PeopleAccessibilityBridge {
     pub fn new() -> Self {
-        let latest = Arc::new(Mutex::new(people_overview_snapshot(&[])));
+        let initial = people_overview_snapshot(&[]);
+        let latest = Arc::new(Mutex::new(initial.clone()));
+        let mut recent = std::collections::VecDeque::with_capacity(4);
+        recent.push_back(initial);
         let requests = Arc::new(Mutex::new(Vec::new()));
         Self {
             latest,
+            recent: Mutex::new(recent),
             requests,
             #[cfg(target_os = "linux")]
             adapter: Mutex::new(None),
@@ -419,14 +431,33 @@ impl PeopleAccessibilityBridge {
     }
 
     pub fn update(&self, snapshot: PeopleAccessibilitySnapshot, window_focused: bool) {
-        *self.latest.lock().expect("accessibility snapshot poisoned") = snapshot.clone();
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        {
+            let mut recent = self
+                .recent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if recent.back().map(|s| s.generation) == Some(snapshot.generation) {
+                recent.pop_back();
+            }
+            recent.push_back(snapshot.clone());
+            while recent.len() > 4 {
+                recent.pop_front();
+            }
+        }
         // The focus state only feeds the Linux adapter; keep the parameter
         // "used" on other platforms.
         #[cfg(not(target_os = "linux"))]
         let _ = window_focused;
         #[cfg(target_os = "linux")]
         {
-            let mut adapter = self.adapter.lock().expect("accessibility adapter poisoned");
+            let mut adapter = self
+                .adapter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let adapter = adapter.get_or_insert_with(|| {
                 accesskit_unix::Adapter::new(
                     Activation(Arc::clone(&self.latest)),
@@ -447,15 +478,26 @@ impl PeopleAccessibilityBridge {
             &mut *self
                 .requests
                 .lock()
-                .expect("accessibility actions poisoned"),
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        let latest = self.latest.lock().expect("accessibility snapshot poisoned");
+        let recent = self
+            .recent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         requests
             .into_iter()
             .filter(|queued| queued.request.action == Action::Click)
             .filter_map(|queued| {
-                latest
-                    .action_for(queued.request.target_node)
+                recent
+                    .iter()
+                    .rev()
+                    .find(|snap| snap.generation == queued.generation)
+                    .and_then(|snap| snap.action_for(queued.request.target_node))
+                    .or_else(|| latest.action_for(queued.request.target_node))
                     .map(|action| (queued.generation, action))
             })
             .collect()
@@ -464,13 +506,13 @@ impl PeopleAccessibilityBridge {
     pub fn deactivate(&self) {
         self.requests
             .lock()
-            .expect("accessibility actions poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         #[cfg(target_os = "linux")]
         {
             self.adapter
                 .lock()
-                .expect("accessibility adapter poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
         }
     }

@@ -89,40 +89,78 @@ fn txt_value<'a>(txt: &'a [(String, String)], key: &str) -> Option<&'a str> {
 pub fn device_key(txt: &[(String, String)], instance_name: &str) -> Arc<str> {
     match txt_value(txt, "uuid")
         .map(str::trim)
+        .map(|uuid| uuid.strip_prefix("uuid:").unwrap_or(uuid).trim())
         .filter(|uuid| !uuid.is_empty())
     {
-        Some(uuid) => Arc::from(uuid.strip_prefix("uuid:").unwrap_or(uuid)),
+        Some(uuid) => Arc::from(uuid),
         None => Arc::from(format!("name:{instance_name}")),
     }
 }
 
 /// eSCL URI prefix from the TXT `rs` key, trimmed of slashes; "eSCL" when
-/// absent (the convention sane-airscan applies).
+/// absent (the convention sane-airscan applies). Rejects control chars,
+/// query/fragment delimiters, and path traversal.
 pub fn resource_prefix(txt: &[(String, String)]) -> String {
-    let prefix = txt_value(txt, "rs").unwrap_or("eSCL");
-    prefix.trim_matches('/').to_string()
+    let raw = txt_value(txt, "rs").unwrap_or("eSCL").trim_matches('/');
+    if raw.is_empty()
+        || raw.len() > 128
+        || raw.contains("..")
+        || raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#' | '@' | '\\' | ' '))
+    {
+        return "eSCL".to_string();
+    }
+    raw.to_string()
+}
+
+fn is_usable_scanner_ip(address: &IpAddr) -> bool {
+    // Allow loopback (required by USB-over-eSCL bridges like `ipp-usb` and
+    // local test servers), while rejecting unspecified, multicast, broadcast,
+    // and link-local addresses (including cloud metadata 169.254.0.0/16 and
+    // IPv4-mapped IPv6 forms like `::ffff:169.254.169.254`).
+    if address.is_unspecified() || address.is_multicast() {
+        return false;
+    }
+    match address {
+        IpAddr::V4(v4) => !v4.is_broadcast() && !v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return !mapped.is_unspecified()
+                    && !mapped.is_multicast()
+                    && !mapped.is_broadcast()
+                    && !mapped.is_link_local();
+            }
+            !is_link_local_v6(address)
+        }
+    }
 }
 
 /// The address an endpoint talks to, applying the reachability rules: IPv4
-/// preferred, link-local IPv6 skipped (its interface scope is lost in
-/// DNS-SD resolution — such a device would look discovered forever and
-/// never answer).
+/// preferred, unspecified/multicast/broadcast/link-local addresses skipped.
 pub fn endpoint_address(addresses: &[IpAddr]) -> Option<IpAddr> {
     addresses
         .iter()
-        .find(|address| matches!(address, IpAddr::V4(_)))
-        .or_else(|| addresses.iter().find(|address| !is_link_local_v6(address)))
+        .find(|address| matches!(address, IpAddr::V4(_)) && is_usable_scanner_ip(address))
+        .or_else(|| {
+            addresses
+                .iter()
+                .find(|address| is_usable_scanner_ip(address))
+        })
         .copied()
 }
 
 /// Base URL of an endpoint, or None when the service resolved no usable
-/// address.
+/// address or advertised port 0.
 pub fn endpoint_base_url(
     tls: bool,
     addresses: &[IpAddr],
     port: u16,
     prefix: &str,
 ) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
     let address = endpoint_address(addresses)?;
     let host = match address {
         IpAddr::V4(v4) => v4.to_string(),
@@ -144,6 +182,8 @@ fn is_link_local_v6(address: &IpAddr) -> bool {
 /// Insert or refresh an advertisement in the snapshot. A second advertisement
 /// of the same device on the other transport adds an endpoint; re-seeing one
 /// refreshes its `last_seen`. TLS endpoints sort first.
+const MAX_DISCOVERED_SCANNERS: usize = 128;
+
 pub fn note_service(
     map: &mut HashMap<Arc<str>, ScannerDevice>,
     service: &DiscoveredService,
@@ -158,9 +198,14 @@ pub fn note_service(
         return;
     };
     let key = device_key(&service.txt, &service.instance_name);
+    if !map.contains_key(&key) && map.len() >= MAX_DISCOVERED_SCANNERS {
+        return;
+    }
     let name = txt_value(&service.txt, "ty")
         .unwrap_or(&service.instance_name)
-        .to_string();
+        .chars()
+        .take(256)
+        .collect::<String>();
     let device = map.entry(key.clone()).or_insert_with(|| ScannerDevice {
         key,
         name: name.clone(),
@@ -191,12 +236,17 @@ pub fn note_service(
         .sort_by_key(|endpoint| std::cmp::Reverse(endpoint.tls));
 }
 
-/// Drop devices not re-seen within [`EXPIRY`] of `now`.
+/// Drop endpoints and devices not re-seen within [`EXPIRY`] of `now`.
 pub fn expire_devices(map: &mut HashMap<Arc<str>, ScannerDevice>, now: Instant) {
     let Some(cutoff) = now.checked_sub(EXPIRY) else {
         return;
     };
-    map.retain(|_, device| device.last_seen >= cutoff);
+    map.retain(|_, device| {
+        device
+            .endpoints
+            .retain(|endpoint| endpoint.last_seen >= cutoff);
+        device.last_seen >= cutoff && !device.endpoints.is_empty()
+    });
 }
 
 /// `EPSON L3160 Series._uscans._tcp.local.` -> `EPSON L3160 Series`. The
@@ -247,7 +297,7 @@ fn service_from_resolved(service_type: &str, resolved: &ResolvedService) -> Disc
 /// mdns-sd does not re-query an existing browse on human timescales — and a
 /// browse whose bounded channel fills silently unsubscribes, so events are
 /// drained continuously and the receivers are dropped at sweep end.
-fn sweep(daemon: &ServiceDaemon) {
+fn sweep(daemon: &ServiceDaemon) -> bool {
     let mut receivers = Vec::new();
     for service_type in [SERVICE_TLS, SERVICE_PLAIN] {
         match daemon.browse(service_type) {
@@ -256,18 +306,33 @@ fn sweep(daemon: &ServiceDaemon) {
         }
     }
     if receivers.is_empty() {
-        return;
+        return false;
     }
+    let mut disconnected = false;
     let deadline = Instant::now() + SCAN_WINDOW;
     while Instant::now() < deadline {
         for (service_type, receiver) in &receivers {
-            while let Ok(event) = receiver.try_recv() {
-                if let ServiceEvent::ServiceResolved(resolved) = event {
-                    let service = service_from_resolved(service_type, &resolved);
-                    let mut map = SCANNERS.lock().expect("scanner registry lock");
-                    note_service(&mut map, &service, Instant::now());
+            loop {
+                match receiver.try_recv() {
+                    Ok(ServiceEvent::ServiceResolved(resolved)) => {
+                        let service = service_from_resolved(service_type, &resolved);
+                        let mut map = SCANNERS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        note_service(&mut map, &service, Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        if receiver.is_disconnected() {
+                            disconnected = true;
+                        }
+                        break;
+                    }
                 }
             }
+        }
+        if disconnected {
+            break;
         }
         // Floor sleep: keeps the drain thread idle-paced even under constant
         // mDNS chatter instead of busy-spinning.
@@ -276,16 +341,27 @@ fn sweep(daemon: &ServiceDaemon) {
     for (service_type, _) in &receivers {
         let _ = daemon.stop_browse(service_type);
     }
+    !disconnected
 }
 
 fn daemon_loop() {
-    let Ok(daemon) = ServiceDaemon::new() else {
-        return;
+    let mut daemon = match ServiceDaemon::new() {
+        Ok(daemon) => daemon,
+        Err(_) => return,
     };
     loop {
-        sweep(&daemon);
+        if !sweep(&daemon) {
+            let _ = daemon.shutdown();
+            std::thread::sleep(SWEEP_INTERVAL);
+            let Ok(recreated) = ServiceDaemon::new() else {
+                continue;
+            };
+            daemon = recreated;
+        }
         {
-            let mut map = SCANNERS.lock().expect("scanner registry lock");
+            let mut map = SCANNERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             expire_devices(&mut map, Instant::now());
         }
         std::thread::sleep(SWEEP_INTERVAL);

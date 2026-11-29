@@ -126,7 +126,7 @@ fn cancelled_waiter_exits_and_failed_decode_is_removed() {
 }
 
 #[test]
-fn hits_preserve_insertion_order_eviction_policy() {
+fn hits_promote_entry_in_lru_eviction_policy() {
     let cache = DecodedSourceCache::new(2);
     let cancelled = AtomicBool::new(false);
     for (name, value) in [("a", 1), ("b", 2)] {
@@ -142,15 +142,50 @@ fn hits_preserve_insertion_order_eviction_policy() {
         .unwrap();
     assert_eq!(cache.hits(), 1);
     cache
-        .get_or_decode(key("b"), &cancelled, || panic!("b should remain cached"))
+        .get_or_decode(key("a"), &cancelled, || panic!("a should remain cached"))
         .unwrap();
-    let a_decodes = AtomicUsize::new(0);
+    let b_decodes = AtomicUsize::new(0);
     cache
-        .get_or_decode(key("a"), &cancelled, || {
-            a_decodes.fetch_add(1, Ordering::Relaxed);
+        .get_or_decode(key("b"), &cancelled, || {
+            b_decodes.fetch_add(1, Ordering::Relaxed);
             Ok(source(4))
         })
         .unwrap();
-    assert_eq!(a_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(b_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(cache.hits(), 2);
+}
+
+#[test]
+fn decode_panic_clears_loading_slot_and_unblocks_waiters() {
+    let cache = Arc::new(DecodedSourceCache::new(2));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let panicking = {
+        let cache = cache.clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cache.get_or_decode(key("panic"), &AtomicBool::new(false), || {
+                    entered.wait();
+                    release.wait();
+                    panic!("simulated decode panic");
+                });
+            }));
+        })
+    };
+    entered.wait();
+    let waiter = {
+        let cache = cache.clone();
+        std::thread::spawn(move || {
+            cache
+                .get_or_decode(key("panic"), &AtomicBool::new(false), || Ok(source(42)))
+                .unwrap()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    release.wait();
+    panicking.join().unwrap();
+    let recovered = waiter.join().unwrap();
+    assert_eq!(recovered.image.to_rgb8().get_pixel(0, 0)[0], 42);
 }

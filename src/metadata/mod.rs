@@ -1,19 +1,22 @@
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     fs,
-    io::BufReader,
+    io::{BufReader, Read as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::jobs::JobLimiter;
-use chrono::{Local, NaiveDateTime, TimeZone as _};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone as _};
 use rayon::prelude::*;
 
-const CACHE_VERSION: &str = "metadata-v3";
+const CACHE_VERSION: &str = "metadata-v4";
+const MAX_XMP_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoCoordinate {
@@ -57,8 +60,9 @@ pub struct MetadataLoader {
     limiter: JobLimiter,
 }
 
+#[derive(Clone, Copy)]
 struct CachedMetadata {
-    capture_unix_seconds: Option<u64>,
+    capture_unix_seconds: Option<i64>,
     coordinate: Option<GeoCoordinate>,
 }
 
@@ -83,19 +87,29 @@ impl MetadataLoader {
         paths: Vec<PathBuf>,
         cancelled: Arc<AtomicBool>,
     ) -> Vec<ImageOrderingMetadata> {
-        let (metadata, pending): (Vec<_>, Vec<_>) = self.pool.install(|| {
-            paths
+        let (cached_entries, missing) =
+            self.load_cached_directory_internal(paths, &cancelled, false);
+        let (resolved_missing, pending): (Vec<_>, Vec<_>) = self.pool.install(|| {
+            missing
                 .into_par_iter()
-                .filter_map(|path| {
+                .filter_map(|(path, fallback_time, xmp_path, key)| {
                     if cancelled.load(Ordering::Acquire) {
                         return None;
                     }
                     let _permit = self.limiter.acquire(false, &cancelled)?;
-                    Some(self.resolve(path, &cancelled))
+                    Some(resolve_uncached(
+                        path,
+                        fallback_time,
+                        xmp_path,
+                        key,
+                        &cancelled,
+                    ))
                 })
                 .unzip()
         });
         self.store_batch(pending.into_iter().flatten());
+        let mut metadata = cached_entries;
+        metadata.extend(resolved_missing);
         metadata
     }
 
@@ -104,191 +118,238 @@ impl MetadataLoader {
         paths: Vec<PathBuf>,
         cancelled: Arc<AtomicBool>,
     ) -> (Vec<ImageOrderingMetadata>, Vec<PathBuf>) {
-        let results: Vec<_> = self.pool.install(|| {
+        let (cached_entries, missing) =
+            self.load_cached_directory_internal(paths, &cancelled, true);
+        let mut entries = cached_entries;
+        let mut missing_paths = Vec::with_capacity(missing.len());
+        for (path, fallback_time, _, _) in missing {
+            missing_paths.push(path.clone());
+            entries.push(ImageOrderingMetadata {
+                path,
+                capture_time: None,
+                fallback_time,
+                coordinate: None,
+            });
+        }
+        (entries, missing_paths)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_cached_directory_internal(
+        &self,
+        paths: Vec<PathBuf>,
+        cancelled: &AtomicBool,
+        interactive: bool,
+    ) -> (
+        Vec<ImageOrderingMetadata>,
+        Vec<(PathBuf, Option<SystemTime>, Option<PathBuf>, Option<String>)>,
+    ) {
+        let prepared: Vec<_> = self.pool.install(|| {
             paths
                 .into_par_iter()
                 .filter_map(|path| {
                     if cancelled.load(Ordering::Acquire) {
                         return None;
                     }
-                    let _permit = self.limiter.acquire(true, &cancelled)?;
-                    Some(self.resolve_cached(path))
+                    let _permit = self.limiter.acquire(interactive, cancelled)?;
+                    let source_metadata = fs::metadata(&path).ok();
+                    let fallback_time = source_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.modified().ok());
+                    let xmp_path = adjacent_xmp(&path);
+                    let key = metadata_cache_key(&path, xmp_path.as_deref()).ok();
+                    Some((path, fallback_time, xmp_path, key))
                 })
                 .collect()
         });
-        let mut entries = Vec::with_capacity(results.len());
+        let keys: Vec<&str> = prepared
+            .iter()
+            .filter_map(|(_, _, _, key)| key.as_deref())
+            .collect();
+        let cached_map = self.load_cache_batch(&keys);
+        let mut cached_entries = Vec::new();
         let mut missing = Vec::new();
-        for (entry, cached) in results {
-            if !cached {
-                missing.push(entry.path.clone());
-            }
-            entries.push(entry);
-        }
-        (entries, missing)
-    }
-
-    fn resolve(
-        &self,
-        path: PathBuf,
-        cancelled: &AtomicBool,
-    ) -> (ImageOrderingMetadata, Option<(String, CachedMetadata)>) {
-        let (cached_entry, cached) = self.resolve_cached(path);
-        if cached {
-            return (cached_entry, None);
-        }
-        let ImageOrderingMetadata {
-            path,
-            fallback_time,
-            ..
-        } = cached_entry;
-        let xmp_path = adjacent_xmp(&path);
-        let key = metadata_cache_key(&path, xmp_path.as_deref()).ok();
-        let capture_time = xmp_path.as_deref().and_then(xmp_capture_time).or_else(|| {
-            if cancelled.load(Ordering::Acquire) {
-                None
-            } else {
-                embedded_capture_time(&path)
-            }
-        });
-        let coordinate = xmp_path.as_deref().and_then(xmp_coordinate).or_else(|| {
-            if cancelled.load(Ordering::Acquire) {
-                None
-            } else {
-                embedded_coordinate(&path)
-            }
-        });
-        let pending = (!cancelled.load(Ordering::Acquire))
-            .then(|| {
-                key.map(|key| {
-                    (
-                        key,
-                        CachedMetadata {
-                            capture_unix_seconds: capture_time.and_then(to_unix_seconds),
-                            coordinate,
-                        },
-                    )
-                })
-            })
-            .flatten();
-        (
-            ImageOrderingMetadata {
-                path,
-                capture_time,
-                fallback_time,
-                coordinate,
-            },
-            pending,
-        )
-    }
-
-    fn resolve_cached(&self, path: PathBuf) -> (ImageOrderingMetadata, bool) {
-        let source_metadata = fs::metadata(&path).ok();
-        let fallback_time = source_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok());
-        let xmp_path = adjacent_xmp(&path);
-        let key = metadata_cache_key(&path, xmp_path.as_deref()).ok();
-        if let Some(cached) = key.as_deref().and_then(|key| self.load_cache(key)) {
-            return (
-                ImageOrderingMetadata {
+        for (path, fallback_time, xmp_path, key) in prepared {
+            if let Some(cached) = key.as_deref().and_then(|k| cached_map.get(k)) {
+                cached_entries.push(ImageOrderingMetadata {
                     path,
-                    capture_time: cached.capture_unix_seconds.map(unix_time),
+                    capture_time: cached.capture_unix_seconds.and_then(unix_time),
                     fallback_time,
                     coordinate: cached.coordinate,
-                },
-                true,
-            );
+                });
+            } else {
+                missing.push((path, fallback_time, xmp_path, key));
+            }
         }
-        (
-            ImageOrderingMetadata {
-                path,
-                capture_time: None,
-                fallback_time,
-                coordinate: None,
-            },
-            false,
-        )
+        (cached_entries, missing)
     }
 
-    fn load_cache(&self, key: &str) -> Option<CachedMetadata> {
-        let cache = self.cache.as_ref()?.lock().ok()?;
-        cache
-            .query_row(
-                "SELECT capture_unix_seconds, latitude, longitude FROM image_metadata WHERE identity = ?1",
-                [key],
-                |row| {
-                    Ok(CachedMetadata {
-                        capture_unix_seconds: row
-                            .get::<_, Option<i64>>(0)?
-                            .and_then(|value| value.try_into().ok()),
-                        coordinate: match (row.get(1)?, row.get(2)?) {
-                            (Some(latitude), Some(longitude)) => {
-                                GeoCoordinate::new(latitude, longitude)
-                            }
-                            _ => None,
-                        },
-                    })
-                },
-            )
-            .ok()
+    fn load_cache_batch(&self, keys: &[&str]) -> HashMap<String, CachedMetadata> {
+        let mut results = HashMap::new();
+        if keys.is_empty() {
+            return results;
+        }
+        let Some(cache) = &self.cache else {
+            return results;
+        };
+        let cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut statement = match cache.prepare_cached(
+            "SELECT capture_unix_seconds, latitude, longitude FROM image_metadata WHERE identity = ?1",
+        ) {
+            Ok(statement) => statement,
+            Err(error) => {
+                crate::trace::slow_event(&format!("metadata cache query prepare failed: {error}"));
+                return results;
+            }
+        };
+        for &key in keys {
+            if let Ok(cached) = statement.query_row([key], |row| {
+                Ok(CachedMetadata {
+                    capture_unix_seconds: row.get::<_, Option<i64>>(0)?,
+                    coordinate: match (row.get(1)?, row.get(2)?) {
+                        (Some(latitude), Some(longitude)) => {
+                            GeoCoordinate::new(latitude, longitude)
+                        }
+                        _ => None,
+                    },
+                })
+            }) {
+                results.insert(key.to_owned(), cached);
+            }
+        }
+        results
     }
 
     fn store_batch(&self, metadata: impl Iterator<Item = (String, CachedMetadata)>) {
         let Some(cache) = &self.cache else {
             return;
         };
-        let Ok(mut cache) = cache.lock() else {
-            return;
-        };
-        let Ok(transaction) = cache.transaction() else {
-            return;
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let transaction = match cache
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                crate::trace::slow_event(&format!("metadata cache transaction failed: {error}"));
+                return;
+            }
         };
         {
-            let Ok(mut statement) = transaction.prepare_cached(
+            let mut statement = match transaction.prepare_cached(
                 "INSERT INTO image_metadata(identity, capture_unix_seconds, latitude, longitude) VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(identity) DO UPDATE SET capture_unix_seconds = excluded.capture_unix_seconds, \
                  latitude = excluded.latitude, longitude = excluded.longitude",
-            ) else {
-                return;
+            ) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    crate::trace::slow_event(&format!("metadata cache insert prepare failed: {error}"));
+                    return;
+                }
             };
             for (key, metadata) in metadata {
-                let _ = statement.execute(rusqlite::params![
+                if let Err(error) = statement.execute(rusqlite::params![
                     key,
-                    metadata
-                        .capture_unix_seconds
-                        .and_then(|value| i64::try_from(value).ok()),
+                    metadata.capture_unix_seconds,
                     metadata.coordinate.map(GeoCoordinate::latitude),
                     metadata.coordinate.map(GeoCoordinate::longitude),
-                ]);
+                ]) {
+                    crate::trace::slow_event(&format!("metadata cache insert failed: {error}"));
+                }
             }
         }
-        let _ = transaction.commit();
+        if let Err(error) = transaction.commit() {
+            crate::trace::slow_event(&format!("metadata cache commit failed: {error}"));
+        }
     }
 }
 
+fn resolve_uncached(
+    path: PathBuf,
+    fallback_time: Option<SystemTime>,
+    xmp_path: Option<PathBuf>,
+    key: Option<String>,
+    cancelled: &AtomicBool,
+) -> (ImageOrderingMetadata, Option<(String, CachedMetadata)>) {
+    let (xmp_time, xmp_coord) = xmp_path
+        .as_deref()
+        .map(xmp_metadata)
+        .unwrap_or((None, None));
+    let (embedded_time, embedded_coord) =
+        if (xmp_time.is_none() || xmp_coord.is_none()) && !cancelled.load(Ordering::Acquire) {
+            embedded_metadata(&path)
+        } else {
+            (None, None)
+        };
+    let capture_time = xmp_time.or(embedded_time);
+    let coordinate = xmp_coord.or(embedded_coord);
+    let pending = (!cancelled.load(Ordering::Acquire))
+        .then(|| {
+            key.map(|key| {
+                (
+                    key,
+                    CachedMetadata {
+                        capture_unix_seconds: capture_time.and_then(to_unix_seconds),
+                        coordinate,
+                    },
+                )
+            })
+        })
+        .flatten();
+    (
+        ImageOrderingMetadata {
+            path,
+            capture_time,
+            fallback_time,
+            coordinate,
+        },
+        pending,
+    )
+}
+
 fn open_cache(path: &Path) -> Option<rusqlite::Connection> {
-    fs::create_dir_all(path.parent()?).ok()?;
-    let connection = rusqlite::Connection::open(path).ok()?;
-    connection
-        .execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS image_metadata (
-                 identity TEXT PRIMARY KEY NOT NULL,
-                 capture_unix_seconds INTEGER,
-                 latitude REAL,
-                 longitude REAL
-             ) WITHOUT ROWID;",
-        )
-        .ok()?;
+    if let Err(error) = fs::create_dir_all(path.parent()?) {
+        crate::trace::slow_event(&format!("metadata cache dir create failed: {error}"));
+        return None;
+    }
+    let connection = match rusqlite::Connection::open(path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            crate::trace::slow_event(&format!("metadata cache open failed: {error}"));
+            return None;
+        }
+    };
+    if let Err(error) = connection.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;
+         CREATE TABLE IF NOT EXISTS image_metadata (
+             identity TEXT PRIMARY KEY NOT NULL,
+             capture_unix_seconds INTEGER,
+             latitude REAL,
+             longitude REAL
+         ) WITHOUT ROWID;",
+    ) {
+        crate::trace::slow_event(&format!("metadata cache init failed: {error}"));
+        return None;
+    }
     Some(connection)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
 }
 
 fn adjacent_xmp(path: &Path) -> Option<PathBuf> {
     [
-        PathBuf::from(format!("{}.xmp", path.to_string_lossy())),
+        append_suffix(path, ".xmp"),
         path.with_extension("xmp"),
-        PathBuf::from(format!("{}.XMP", path.to_string_lossy())),
+        append_suffix(path, ".XMP"),
         path.with_extension("XMP"),
     ]
     .into_iter()
@@ -307,7 +368,7 @@ fn metadata_cache_key(path: &Path, xmp: Option<&Path>) -> Result<String, std::io
 
 fn hash_file_identity(hasher: &mut blake3::Hasher, path: &Path) -> Result<(), std::io::Error> {
     let metadata = fs::metadata(path)?;
-    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(path.as_os_str().as_encoded_bytes());
     hasher.update(&metadata.len().to_le_bytes());
     let modified = metadata
         .modified()
@@ -319,31 +380,53 @@ fn hash_file_identity(hasher: &mut blake3::Hasher, path: &Path) -> Result<(), st
     Ok(())
 }
 
-fn xmp_capture_time(path: &Path) -> Option<SystemTime> {
-    let text = fs::read_to_string(path).ok()?;
-    let value = text
-        .split_once("exif:DateTimeOriginal=\"")?
-        .1
-        .split_once('"')?
-        .0;
-    parse_exif_time(value)
+fn read_bounded_xmp(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_XMP_BYTES).read_to_end(&mut buf).ok()?;
+    match String::from_utf8(buf) {
+        Ok(text) => Some(text),
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            // `MAX_XMP_BYTES` split a trailing multi-byte UTF-8 codepoint: keep
+            // the valid UTF-8 prefix instead of dropping the whole sidecar.
+            let valid_up_to = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
 }
 
-fn xmp_coordinate(path: &Path) -> Option<GeoCoordinate> {
-    let text = fs::read_to_string(path).ok()?;
-    let latitude = xmp_attribute(&text, "exif:GPSLatitude")?;
-    let longitude = xmp_attribute(&text, "exif:GPSLongitude")?;
-    GeoCoordinate::new(
-        parse_xmp_angle(latitude, ['N', 'S'])?,
-        parse_xmp_angle(longitude, ['E', 'W'])?,
-    )
+fn xmp_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
+    let Some(text) = read_bounded_xmp(path) else {
+        return (None, None);
+    };
+    let capture_time = xmp_field(&text, "exif:DateTimeOriginal").and_then(parse_exif_time);
+    let coordinate = (|| {
+        let latitude = xmp_field(&text, "exif:GPSLatitude")?;
+        let longitude = xmp_field(&text, "exif:GPSLongitude")?;
+        GeoCoordinate::new(
+            parse_xmp_angle(latitude, ['N', 'S'])?,
+            parse_xmp_angle(longitude, ['E', 'W'])?,
+        )
+    })();
+    (capture_time, coordinate)
 }
 
-fn xmp_attribute<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.split_once(&format!("{name}=\""))?
-        .1
-        .split_once('"')
-        .map(|v| v.0)
+fn xmp_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    // Support both XML attribute (`name="value"`) and element (`<name>value</name>`) forms.
+    if let Some((_, rest)) = text.split_once(&format!("{name}=\""))
+        && let Some((value, _)) = rest.split_once('"')
+    {
+        return Some(value.trim());
+    }
+    if let Some((_, rest)) = text.split_once(&format!("<{name}>"))
+        && let Some((value, _)) = rest.split_once(&format!("</{name}>"))
+    {
+        return Some(value.trim());
+    }
+    None
 }
 
 fn parse_xmp_angle(value: &str, allowed_directions: [char; 2]) -> Option<f64> {
@@ -387,11 +470,27 @@ fn parse_xmp_angle(value: &str, allowed_directions: [char; 2]) -> Option<f64> {
     Some(sign * magnitude)
 }
 
-fn embedded_capture_time(path: &Path) -> Option<SystemTime> {
+fn embedded_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
     if crate::formats::is_raw(path) {
-        raw_capture_time(path).or_else(|| exif_capture_time(path))
+        let (raw_time, raw_coord) = raw_metadata(path);
+        if raw_time.is_some() && raw_coord.is_some() {
+            return (raw_time, raw_coord);
+        }
+        let (exif_time, exif_coord) = exif_metadata(path);
+        (raw_time.or(exif_time), raw_coord.or(exif_coord))
+    } else if path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "heic" | "heif"))
+    {
+        let (heif_time, heif_coord) = heif_metadata(path);
+        if heif_time.is_some() && heif_coord.is_some() {
+            return (heif_time, heif_coord);
+        }
+        let (exif_time, exif_coord) = exif_metadata(path);
+        (heif_time.or(exif_time), heif_coord.or(exif_coord))
     } else {
-        exif_capture_time(path)
+        exif_metadata(path)
     }
 }
 
@@ -401,62 +500,86 @@ fn embedded_capture_time(path: &Path) -> Option<SystemTime> {
 pub fn file_capture_time(path: &Path) -> Option<SystemTime> {
     adjacent_xmp(path)
         .as_deref()
-        .and_then(xmp_capture_time)
-        .or_else(|| embedded_capture_time(path))
+        .and_then(|xmp| xmp_metadata(xmp).0)
+        .or_else(|| embedded_metadata(path).0)
 }
 
-fn embedded_coordinate(path: &Path) -> Option<GeoCoordinate> {
-    if crate::formats::is_raw(path) {
-        raw_coordinate(path).or_else(|| exif_coordinate(path))
-    } else if path
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "heic" | "heif"))
-    {
-        heif_coordinate(path).or_else(|| exif_coordinate(path))
-    } else {
-        exif_coordinate(path)
-    }
-}
-
-fn heif_coordinate(path: &Path) -> Option<GeoCoordinate> {
-    let bytes = fs::read(path).ok()?;
-    let context = libheif_rs::HeifContext::read_from_bytes(&bytes).ok()?;
-    let handle = context.primary_image_handle().ok()?;
+fn heif_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
+    let Ok(bytes) = fs::read(path) else {
+        return (None, None);
+    };
+    let Ok(context) = libheif_rs::HeifContext::read_from_bytes(&bytes) else {
+        return (None, None);
+    };
+    let Ok(handle) = context.primary_image_handle() else {
+        return (None, None);
+    };
     let mut ids = vec![0; handle.number_of_metadata_blocks(b"Exif").max(0) as usize];
     let count = handle.metadata_block_ids(&mut ids, b"Exif");
     ids.truncate(count);
-    ids.into_iter()
-        .find_map(|id| heif_exif_coordinate(&handle.metadata(id).ok()?))
+    let mut time = None;
+    let mut coord = None;
+    for id in ids {
+        if let Ok(data) = handle.metadata(id) {
+            let (t, c) = heif_exif_metadata(&data);
+            time = time.or(t);
+            coord = coord.or(c);
+            if time.is_some() && coord.is_some() {
+                break;
+            }
+        }
+    }
+    (time, coord)
 }
 
-fn heif_exif_coordinate(data: &[u8]) -> Option<GeoCoordinate> {
-    let offset = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    let tiff = data.get(4_usize.checked_add(offset)?..)?;
-    let exif = exif::Reader::new().read_raw(tiff.to_vec()).ok()?;
-    coordinate_from_exif(&exif)
+fn heif_exif_metadata(data: &[u8]) -> (Option<SystemTime>, Option<GeoCoordinate>) {
+    let Some(header) = data.get(..4).and_then(|slice| slice.try_into().ok()) else {
+        return (None, None);
+    };
+    let offset = u32::from_be_bytes(header) as usize;
+    let Some(start) = 4_usize.checked_add(offset) else {
+        return (None, None);
+    };
+    let Some(tiff) = data.get(start..) else {
+        return (None, None);
+    };
+    let Ok(exif) = exif::Reader::new().read_raw(tiff.to_vec()) else {
+        return (None, None);
+    };
+    (capture_time_from_exif(&exif), coordinate_from_exif(&exif))
 }
 
-fn raw_coordinate(path: &Path) -> Option<GeoCoordinate> {
+fn raw_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
     use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
 
-    let source = RawSource::new(path).ok()?;
-    let decoder = rawler::global_loader().get_decoder(&source).ok()?;
-    let metadata = decoder
-        .raw_metadata(&source, &RawDecodeParams::default())
-        .ok()?;
-    let gps = metadata.exif.gps?;
-    let latitude = raw_dms(
-        gps.gps_latitude?,
-        gps.gps_latitude_ref.as_deref()?,
-        ['N', 'S'],
-    )?;
-    let longitude = raw_dms(
-        gps.gps_longitude?,
-        gps.gps_longitude_ref.as_deref()?,
-        ['E', 'W'],
-    )?;
-    GeoCoordinate::new(latitude, longitude)
+    let Ok(source) = RawSource::new(path) else {
+        return (None, None);
+    };
+    let Ok(decoder) = rawler::global_loader().get_decoder(&source) else {
+        return (None, None);
+    };
+    let Ok(metadata) = decoder.raw_metadata(&source, &RawDecodeParams::default()) else {
+        return (None, None);
+    };
+    let capture_time = metadata
+        .exif
+        .date_time_original
+        .as_deref()
+        .and_then(parse_exif_time);
+    let coordinate = metadata.exif.gps.and_then(|gps| {
+        let latitude = raw_dms(
+            gps.gps_latitude?,
+            gps.gps_latitude_ref.as_deref()?,
+            ['N', 'S'],
+        )?;
+        let longitude = raw_dms(
+            gps.gps_longitude?,
+            gps.gps_longitude_ref.as_deref()?,
+            ['E', 'W'],
+        )?;
+        GeoCoordinate::new(latitude, longitude)
+    });
+    (capture_time, coordinate)
 }
 
 fn raw_dms(
@@ -473,12 +596,25 @@ fn raw_dms(
     dms_coordinate(values, direction, allowed_directions)
 }
 
-fn exif_coordinate(path: &Path) -> Option<GeoCoordinate> {
-    let file = fs::File::open(path).ok()?;
-    let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
-        .ok()?;
-    coordinate_from_exif(&exif)
+fn exif_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
+    let Ok(file) = fs::File::open(path) else {
+        return (None, None);
+    };
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut BufReader::new(file)) else {
+        return (None, None);
+    };
+    (capture_time_from_exif(&exif), coordinate_from_exif(&exif))
+}
+
+fn capture_time_from_exif(exif: &exif::Exif) -> Option<SystemTime> {
+    let field = exif.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)?;
+    let exif::Value::Ascii(values) = &field.value else {
+        return None;
+    };
+    std::str::from_utf8(values.first()?)
+        .ok()
+        .map(|value| value.trim_matches(['\0', ' ']))
+        .and_then(parse_exif_time)
 }
 
 fn coordinate_from_exif(exif: &exif::Exif) -> Option<GeoCoordinate> {
@@ -548,51 +684,69 @@ fn dms_coordinate(values: [f64; 3], direction: &str, allowed_directions: [char; 
     Some(sign * (values[0] + values[1] / 60.0 + values[2] / 3600.0))
 }
 
-fn raw_capture_time(path: &Path) -> Option<SystemTime> {
-    use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
-
-    let source = RawSource::new(path).ok()?;
-    let decoder = rawler::global_loader().get_decoder(&source).ok()?;
-    let metadata = decoder
-        .raw_metadata(&source, &RawDecodeParams::default())
-        .ok()?;
-    metadata
-        .exif
-        .date_time_original
-        .as_deref()
-        .and_then(parse_exif_time)
-}
-
-fn exif_capture_time(path: &Path) -> Option<SystemTime> {
-    let file = fs::File::open(path).ok()?;
-    let exif = exif::Reader::new()
-        .read_from_container(&mut BufReader::new(file))
-        .ok()?;
-    let field = exif.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)?;
-    let exif::Value::Ascii(values) = &field.value else {
-        return None;
-    };
-    std::str::from_utf8(values.first()?)
-        .ok()
-        .map(|value| value.trim_matches(['\0', ' ']))
-        .and_then(parse_exif_time)
-}
-
 fn parse_exif_time(value: &str) -> Option<SystemTime> {
-    let value = value.get(..19).unwrap_or(value);
-    let naive = NaiveDateTime::parse_from_str(value, "%Y:%m:%d %H:%M:%S").ok()?;
-    let local = Local.from_local_datetime(&naive).earliest()?;
-    Some(local.into())
+    let trimmed = value.trim();
+    if let Ok(rfc3339) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(rfc3339.into());
+    }
+    let prefix = trimmed.get(..19).unwrap_or(trimmed);
+    for format in [
+        "%Y:%m:%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(prefix, format)
+            && let Some(local) = Local.from_local_datetime(&naive).earliest()
+        {
+            return Some(local.into());
+        }
+    }
+    None
 }
 
-fn to_unix_seconds(time: SystemTime) -> Option<u64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|value| value.as_secs())
+#[cfg(test)]
+fn embedded_capture_time(path: &Path) -> Option<SystemTime> {
+    embedded_metadata(path).0
 }
 
-fn unix_time(seconds: u64) -> SystemTime {
-    UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+#[cfg(test)]
+fn embedded_coordinate(path: &Path) -> Option<GeoCoordinate> {
+    embedded_metadata(path).1
+}
+
+#[cfg(test)]
+fn exif_coordinate(path: &Path) -> Option<GeoCoordinate> {
+    exif_metadata(path).1
+}
+
+#[cfg(test)]
+fn heif_coordinate(path: &Path) -> Option<GeoCoordinate> {
+    heif_metadata(path).1
+}
+
+#[cfg(test)]
+fn heif_exif_coordinate(data: &[u8]) -> Option<GeoCoordinate> {
+    heif_exif_metadata(data).1
+}
+
+fn to_unix_seconds(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).ok(),
+        Err(before) => {
+            let secs = before.duration().as_secs();
+            i64::try_from(secs)
+                .ok()
+                .and_then(|value| value.checked_neg())
+        }
+    }
+}
+
+fn unix_time(seconds: i64) -> Option<SystemTime> {
+    if seconds >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))
+    }
 }
 
 #[cfg(test)]

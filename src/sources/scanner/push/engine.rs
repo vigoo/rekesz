@@ -225,6 +225,7 @@ pub fn armed_now(input: &EngineInput, now: Instant) -> bool {
 
 /// Announcement dedupe: (source, seq) → first seen. Repeat announcements of
 /// the same burst (the printer sends each 3×) answer once.
+#[derive(Default)]
 pub struct AnnounceDedupe {
     seen: HashMap<(std::net::IpAddr, u8), Instant>,
 }

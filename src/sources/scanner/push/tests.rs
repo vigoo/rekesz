@@ -1226,3 +1226,15 @@ fn session_fails_fast_on_unexpected_frames() {
             .expect_err("an unexpected frame must stop the session");
     assert!(error.to_string().contains("unexpected 0xa300"), "{error}");
 }
+
+#[test]
+fn announce_parse_handles_non_utf8_pid_without_panicking() {
+    let mut packet = vec![
+        0x02, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,
+    ];
+    packet.extend_from_slice(b"PID \xff\xfe\xfd\x00PID 1157");
+    let parsed = announce::parse_announcement(&packet, "192.0.2.10".parse().unwrap())
+        .expect("announcement with invalid UTF-8 bytes before valid PID should parse");
+    assert_eq!(parsed.seq, 7);
+    assert_eq!(parsed.pid.as_deref(), Some("1157"));
+}

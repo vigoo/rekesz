@@ -9,7 +9,6 @@ use gpui::RenderImage;
 use image::{DynamicImage, Frame};
 
 use crate::rendering::pipeline::RenderPipeline as CoreRenderPipeline;
-#[cfg(test)]
 use crate::rendering::{RenderIdentity, RenderVariant};
 
 use crate::rendering::pipeline::RenderInvocation;
@@ -19,7 +18,7 @@ pub use cache::{DecodedPreview, PreviewCache, PreviewCacheStats, PreviewState};
 /// image; this layer performs the GPUI conversion and exposes preview state.
 #[derive(Clone)]
 pub struct PreviewRenderer {
-    pub(crate) pipeline: CoreRenderPipeline,
+    pub pipeline: CoreRenderPipeline,
 }
 
 impl PreviewRenderer {
@@ -55,7 +54,6 @@ impl PreviewRenderer {
         self.pipeline.set_source_cache_capacity(capacity);
     }
 
-    #[cfg(test)]
     pub fn render(
         &self,
         path: PathBuf,
@@ -83,20 +81,37 @@ impl PreviewRenderer {
         cancelled: &Arc<AtomicBool>,
     ) -> PreviewState {
         match self.pipeline.render_with_recipe(invocation, cancelled) {
-            Ok(rendered) => {
-                let image = Arc::new(render_image(&rendered.image));
-                PreviewState::Loaded(Arc::new(DecodedPreview {
-                    image,
-                    metadata: rendered.metadata.clone(),
-                }))
-            }
+            Ok(rendered) => match Arc::try_unwrap(rendered) {
+                Ok(owned) => {
+                    let image = Arc::new(render_image_owned(owned.image));
+                    PreviewState::Loaded(Arc::new(DecodedPreview {
+                        image,
+                        metadata: owned.metadata,
+                    }))
+                }
+                Err(shared) => {
+                    let image = Arc::new(render_image(&shared.image));
+                    PreviewState::Loaded(Arc::new(DecodedPreview {
+                        image,
+                        metadata: shared.metadata.clone(),
+                    }))
+                }
+            },
             Err(error) => PreviewState::Error(error),
         }
     }
 }
 
-pub(crate) fn render_image(decoded: &DynamicImage) -> RenderImage {
+pub fn render_image(decoded: &DynamicImage) -> RenderImage {
     let mut buffer = decoded.to_rgba8();
+    for pixel in buffer.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    RenderImage::new(smallvec::smallvec![Frame::new(buffer)])
+}
+
+fn render_image_owned(decoded: DynamicImage) -> RenderImage {
+    let mut buffer = decoded.into_rgba8();
     for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

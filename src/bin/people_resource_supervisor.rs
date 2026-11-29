@@ -163,12 +163,29 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     }
                 }
             }
-            if libc::write(readiness[1], b"R".as_ptr().cast(), 1) != 1 {
+            loop {
+                let written = libc::write(readiness[1], b"R".as_ptr().cast(), 1);
+                if written == 1 {
+                    break;
+                }
+                if written < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
                 libc::_exit(126);
             }
             libc::close(readiness[1]);
-            libc::dup2(pipe[1], libc::STDOUT_FILENO);
-            libc::dup2(pipe[1], libc::STDERR_FILENO);
+            for target_fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                loop {
+                    let result = libc::dup2(pipe[1], target_fd);
+                    if result >= 0 {
+                        break;
+                    }
+                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    libc::_exit(126);
+                }
+            }
             libc::close(pipe[1]);
             let mut pointers = command
                 .iter()
@@ -184,14 +201,26 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         libc::close(readiness[1]);
     }
     let mut ready = 0_u8;
-    let ready_count = unsafe { libc::read(readiness[0], (&mut ready as *mut u8).cast(), 1) };
+    let ready_count = loop {
+        let count = unsafe { libc::read(readiness[0], (&mut ready as *mut u8).cast(), 1) };
+        if count < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break count;
+    };
     unsafe { libc::close(readiness[0]) };
     if ready_count != 1 || ready != b'R' {
         unsafe {
             libc::kill(-child, libc::SIGKILL);
             libc::kill(child, libc::SIGKILL);
             libc::close(pipe[0]);
-            libc::waitpid(child, std::ptr::null_mut(), 0);
+            loop {
+                let waited = libc::waitpid(child, std::ptr::null_mut(), 0);
+                if waited < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
         }
         return Err("child exited before process-group readiness".into());
     }
@@ -202,7 +231,11 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         let mut stdout = io::stdout().lock();
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let count = source.read(&mut buffer)?;
+            let count = match source.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if count == 0 {
                 break;
             }

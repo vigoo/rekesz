@@ -36,7 +36,14 @@ fn catalog_recipe_uses_fixed_baseline_and_applies_authored_exposure_before_curve
     .unwrap();
     assert_ne!(baseline_anchor, 1.0);
     assert_eq!(developed_anchor, 1.0);
-    assert!((developed[0][0] - 1.0).abs() < 0.001);
+    // Exposure (+1.0 EV + 1.25 baseline stops) lifts 0.25 to ~1.1892 before
+    // the curve; the curve preserves scene-linear highlight headroom above 1.0.
+    let expected = 0.25 * 2.0_f32.powf(2.25);
+    assert!(
+        (developed[0][0] - expected).abs() < 0.001,
+        "expected {expected}, got {}",
+        developed[0][0]
+    );
 }
 
 #[test]
@@ -147,6 +154,10 @@ fn every_scene_linear_recipe_group_changes_pixels() {
         },
         crate::catalog::DevelopRecipe {
             monochrome: Some(crate::catalog::MonochromeRecipe { mixer: [20.0; 8] }),
+            ..Default::default()
+        },
+        crate::catalog::DevelopRecipe {
+            clarity: Some(60.0),
             ..Default::default()
         },
         crate::catalog::DevelopRecipe {

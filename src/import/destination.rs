@@ -77,8 +77,10 @@ fn date_from(time: Option<SystemTime>) -> Option<NaiveDate> {
     // Pre-epoch timestamps (scans of old media) keep their own date instead
     // of collapsing into "today"; out-of-range values yield None.
     let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(ahead) => ahead.as_secs() as i64,
-        Err(error) => -(error.duration().as_secs() as i64),
+        Ok(ahead) => i64::try_from(ahead.as_secs()).ok()?,
+        Err(error) => i64::try_from(error.duration().as_secs())
+            .ok()
+            .and_then(i64::checked_neg)?,
     };
     Some(Local.timestamp_opt(seconds, 0).single()?.date_naive())
 }

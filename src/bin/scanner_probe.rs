@@ -4,21 +4,13 @@
 //! Also carries the push-scan dialect probe (`push-probe`, stage 0 of
 //! scanner-push-scan-plan.md).
 
-#[path = "../sources/scanner/discover.rs"]
-mod discover;
-#[path = "../sources/scanner/escl.rs"]
-mod escl;
-// The wire codec carries the full protocol constant set; the probe uses the
-// subset its stage-0 exchange needs, the rest lands with later stages.
-#[allow(dead_code)]
-#[path = "../sources/scanner/push/wire.rs"]
-mod wire;
-
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use rekesz::sources::scanner::{discover, escl, push::wire};
 
 use discover::SCANNERS;
 use escl::{
@@ -89,15 +81,37 @@ fn color_mode(name: &str) -> Option<ColorMode> {
     }
 }
 
-fn main() {
+fn validate_region(x0: f64, y0: f64, x1: f64, y1: f64) -> Result<()> {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        bail!("scan region coordinates must be finite numbers");
+    }
+    if !(0.0..=1.0).contains(&x0)
+        || !(0.0..=1.0).contains(&x1)
+        || !(0.0..=1.0).contains(&y0)
+        || !(0.0..=1.0).contains(&y1)
+        || x0 >= x1
+        || y0 >= y1
+    {
+        bail!(
+            "invalid scan region ({x0}, {y0})..({x1}, {y1}): require 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0"
+        );
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
     match Args::parse().command {
         Command::Discover { seconds } => {
             discover::ensure_daemon();
-            let deadline = Instant::now() + Duration::from_secs(seconds);
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(seconds))
+                .context("discover duration overflows Instant")?;
             let mut seen = 0_usize;
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(500));
-                let map = SCANNERS.lock().expect("scanner registry lock");
+                let map = SCANNERS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for device in map.values() {
                     println!("{}  {}", device.key, device.name);
                     for endpoint in &device.endpoints {
@@ -117,10 +131,8 @@ fn main() {
             println!("{seen} advertisements observed");
         }
         Command::Capabilities { url } => {
-            let client = EsclClient::new(&url).unwrap_or_else(|error| panic!("{error}"));
-            let caps = client
-                .capabilities()
-                .unwrap_or_else(|error| panic!("{error}"));
+            let client = EsclClient::new(&url)?;
+            let caps = client.capabilities()?;
             println!(
                 "platen: {}x{} (min {}x{}) in 1/300-inch units = {:.0}x{:.0} mm",
                 caps.platen.max_width,
@@ -152,16 +164,16 @@ fn main() {
             x1,
             y1,
         } => {
+            validate_region(x0, y0, x1, y1)?;
             let color_mode =
-                color_mode(&color).unwrap_or_else(|| panic!("unknown color mode {color}"));
-            let client = EsclClient::new(&url).unwrap_or_else(|error| panic!("{error}"));
-            let caps = client
-                .capabilities()
-                .unwrap_or_else(|error| panic!("{error}"));
+                color_mode(&color).with_context(|| format!("unknown color mode {color}"))?;
+            let client = EsclClient::new(&url)?;
+            let caps = client.capabilities()?;
             if !caps.resolutions.contains(&dpi) {
-                panic!(
+                bail!(
                     "{} dpi not advertised; use one of {:?}",
-                    dpi, caps.resolutions
+                    dpi,
+                    caps.resolutions
                 );
             }
             let region = region_from_fractions(&caps.platen, x0, y0, x1, y1);
@@ -191,14 +203,14 @@ fn main() {
                 &mut |phase| {
                     eprintln!("[{:>5.1}s] {phase:?}", started.elapsed().as_secs_f32());
                 },
-            )
-            .unwrap_or_else(|error| panic!("{error}"));
+            )?;
             println!("{} bytes -> {}", size, out.display());
         }
         Command::PushProbe { ip, out } => {
-            push_probe::run(&ip, out);
+            push_probe::run(&ip, out)?;
         }
     }
+    Ok(())
 }
 
 /// Push-scan dialect probe: plain-TCP first (the ET-2810 class in the
@@ -576,13 +588,13 @@ mod push_probe {
         Ok("LOCK, INIT1 (INFO/CAPA/FIN), INIT2 (INFO/CAPA/RESA/FIN)".to_string())
     }
 
-    pub(super) fn run(ip: &str, out: Option<PathBuf>) {
+    pub(super) fn run(ip: &str, out: Option<PathBuf>) -> anyhow::Result<()> {
         match run_inner(ip, out.as_ref()) {
-            Ok(summary) => println!("{summary}"),
-            Err(error) => {
-                eprintln!("probe failed: {error}");
-                std::process::exit(1);
+            Ok(summary) => {
+                println!("{summary}");
+                Ok(())
             }
+            Err(error) => anyhow::bail!("probe failed: {error}"),
         }
     }
 }

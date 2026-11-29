@@ -27,9 +27,7 @@ use reqwest::header::{CONTENT_TYPE, LOCATION};
 /// one unit to one pixel.
 pub const UNITS_PER_INCH: f64 = 300.0;
 
-/// Millimetres to scan-region units; the inverse of [`units_to_mm`], which
-/// the scan panel (Stage 3) uses to show the picked region in mm.
-#[allow(dead_code)]
+/// Millimetres to scan-region units; the inverse of [`units_to_mm`].
 pub fn mm_to_units(mm: f64) -> f64 {
     mm * UNITS_PER_INCH / 25.4
 }
@@ -76,6 +74,15 @@ impl fmt::Display for EsclError {
             Self::Xml(message) => write!(f, "malformed scanner response: {message}"),
             Self::Io(error) => write!(f, "scan transfer failed: {error}"),
             Self::Canceled => write!(f, "scan cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for EsclError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
         }
     }
 }
@@ -151,9 +158,14 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, EsclError> {
         }
     }
 
+    const MAX_XML_DEPTH: usize = 64;
+
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(start)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(EsclError::Xml("XML nesting depth exceeded".to_string()));
+                }
                 let name = local_name(start.name().as_ref()).to_string();
                 if name == "PlatenInputCaps" {
                     platen = Some(InputCaps {
@@ -211,17 +223,18 @@ pub fn parse_capabilities(xml: &str) -> Result<ScannerCapabilities, EsclError> {
                         "XResolution"
                             if in_platen_section && stack_has(&stack, "DiscreteResolution") =>
                         {
-                            if let Ok(resolution) = value.parse()
+                            if let Ok(resolution) = value.parse::<u32>()
+                                && resolution > 0
                                 && !discrete_resolutions.contains(&resolution)
                             {
                                 discrete_resolutions.push(resolution);
                             }
                         }
                         "Min" if in_platen_section && stack_has(&stack, "ResolutionRange") => {
-                            range[0] = value.parse().ok();
+                            range[0] = value.parse().ok().filter(|&v| v > 0);
                         }
                         "Max" if in_platen_section && stack_has(&stack, "ResolutionRange") => {
-                            range[1] = value.parse().ok();
+                            range[1] = value.parse().ok().filter(|&v| v > 0);
                         }
                         "Step" if in_platen_section && stack_has(&stack, "ResolutionRange") => {
                             range[2] = value.parse().ok();
@@ -365,9 +378,7 @@ pub struct ScanRegion {
 }
 
 impl ScanRegion {
-    /// Consumed by the main-crate tests and the Stage 3 scan panel; the
-    /// `scanner-probe` bin builds regions from fractions instead.
-    #[allow(dead_code)]
+    /// Full-platen scan region covering the entire advertised input surface.
     pub fn full_platen(caps: &InputCaps) -> Self {
         Self {
             x_offset: 0,
@@ -484,6 +495,21 @@ impl EsclClient {
     pub fn new(base_url: &str) -> Result<Self, EsclError> {
         let url =
             Url::parse(base_url).map_err(|error| EsclError::InvalidBaseUrl(error.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(EsclError::InvalidBaseUrl(
+                "eSCL URL must use http or https".to_string(),
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(EsclError::InvalidBaseUrl(
+                "eSCL URL must not include credentials".to_string(),
+            ));
+        }
+        if url.host_str().is_none() {
+            return Err(EsclError::InvalidBaseUrl(
+                "eSCL URL is missing a host".to_string(),
+            ));
+        }
         let origin = format!("{}://{}", url.scheme(), url.authority());
         let base_path = url.path().trim_end_matches('/').to_string();
         Ok(Self {
@@ -543,6 +569,7 @@ impl EsclClient {
     /// `None` when the read or parse fails — callers treat that as unknown
     /// and keep waiting.
     pub fn scanner_state(&self) -> Option<String> {
+        const MAX_XML_BYTES: u64 = 2 * 1024 * 1024;
         let response = self
             .http
             .get(self.url_for_endpoint("ScannerStatus"))
@@ -551,11 +578,13 @@ impl EsclClient {
         if response.status().as_u16() != 200 {
             return None;
         }
-        parse_scanner_state(&response.text().ok()?)
+        let body = read_bounded_text(response, MAX_XML_BYTES).ok()?;
+        parse_scanner_state(&body)
     }
 
     /// Fetch and parse the ScannerCapabilities document.
     pub fn capabilities(&self) -> Result<ScannerCapabilities, EsclError> {
+        const MAX_XML_BYTES: u64 = 2 * 1024 * 1024;
         let response = self
             .http
             .get(self.url_for_endpoint("ScannerCapabilities"))
@@ -568,9 +597,7 @@ impl EsclClient {
                 message: "GET ScannerCapabilities".to_string(),
             });
         }
-        let body = response
-            .text()
-            .map_err(|error| EsclError::Transport(error.to_string()))?;
+        let body = read_bounded_text(response, MAX_XML_BYTES)?;
         parse_capabilities(&body)
     }
 
@@ -669,9 +696,20 @@ impl EsclClient {
                 let first_read = response.read(&mut buffer).map_err(EsclError::Io)?;
                 let looks_like_xml = content_type.contains("xml")
                     || (first_read > 0 && !content_type.starts_with("image/") && buffer[0] == b'<');
+                const MAX_XML_BYTES: u64 = 2 * 1024 * 1024;
+                const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
                 if looks_like_xml {
                     let mut body = buffer[..first_read].to_vec();
-                    response.read_to_end(&mut body).map_err(EsclError::Io)?;
+                    let remaining = MAX_XML_BYTES.saturating_sub(body.len() as u64);
+                    response
+                        .take(remaining + 1)
+                        .read_to_end(&mut body)
+                        .map_err(EsclError::Io)?;
+                    if body.len() as u64 > MAX_XML_BYTES {
+                        return Err(EsclError::Xml(
+                            "scanner status response exceeded size limit".to_string(),
+                        ));
+                    }
                     return Ok(NextDocument::JobStatus(parse_job_state(
                         &String::from_utf8_lossy(&body),
                     )));
@@ -690,8 +728,13 @@ impl EsclClient {
                     if read == 0 {
                         break;
                     }
+                    total = total.saturating_add(read as u64);
+                    if total > MAX_DOCUMENT_BYTES {
+                        return Err(EsclError::Xml(
+                            "scanner document exceeded maximum size limit".to_string(),
+                        ));
+                    }
                     out.write_all(&buffer[..read]).map_err(EsclError::Io)?;
-                    total += read as u64;
                     progress(total);
                 }
                 if total == 0 {
@@ -717,10 +760,7 @@ impl EsclClient {
     }
 }
 
-/// Human-readable byte count for status lines ("12.0 KB", "1.5 MB"). Used
-/// by the scan panel; the `scanner-probe` bin (which shares this file)
-/// never calls it.
-#[allow(dead_code)]
+/// Human-readable byte count for scanner status lines ("12.0 KB", "1.5 MB").
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [(u64, &str); 5] = [
         (1 << 40, "TB"),
@@ -753,20 +793,43 @@ pub enum NextDocument {
     Gone,
 }
 
+fn read_bounded_text(
+    response: reqwest::blocking::Response,
+    limit: u64,
+) -> Result<String, EsclError> {
+    let mut bytes = Vec::new();
+    response
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(EsclError::Io)?;
+    if bytes.len() as u64 > limit {
+        return Err(EsclError::Xml(
+            "scanner XML response exceeded size limit".to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The `Location` header of a job POST reduced to its path component:
 /// absolute URLs keep only the path (scheme, host, and port of the header
-/// are never trusted — sane-airscan behavior), relative references get a
-/// leading slash.
+/// are never trusted — sane-airscan behavior), relative references strip
+/// query/fragment and trailing slashes and get a leading slash.
 pub fn job_path_from_location(location: &str) -> String {
-    if let Ok(url) = Url::parse(location)
+    let trimmed = location.trim();
+    if let Ok(url) = Url::parse(trimmed)
         && url.host().is_some()
     {
-        return url.path().to_string();
+        return url.path().trim_end_matches('/').to_string();
     }
-    if location.starts_with('/') {
-        location.to_string()
+    let path = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if path.starts_with('/') {
+        path.to_string()
     } else {
-        format!("/{location}")
+        format!("/{path}")
     }
 }
 
@@ -832,6 +895,8 @@ impl fmt::Display for ScanJobError {
         }
     }
 }
+
+impl std::error::Error for ScanJobError {}
 
 /// How many consecutive busy polls may pass before ScannerStatus is
 /// consulted, and how often a genuinely lost job is recreated (max 2
@@ -916,11 +981,9 @@ pub fn run_scan_job(
                     transport_failures = 0;
                 }
                 Err(_) => {
-                    // No answer is no liveness: the idle guard measures from
-                    // the job start again. Consecutive failures are counted
-                    // so a device answering with garbage cannot poll
-                    // forever, while isolated hiccups stay cheap.
-                    last_activity = started;
+                    // No answer is no liveness: leave `last_activity` at the
+                    // last genuine response so isolated hiccups stay cheap
+                    // while prolonged silence still trips `timings.guard`.
                     transport_failures += 1;
                 }
             }

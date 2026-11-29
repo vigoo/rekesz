@@ -1,20 +1,20 @@
 use crate::config::OnlineMapPermission;
 use crate::metadata::GeoCoordinate;
 
-pub(crate) mod network;
-pub(crate) mod renderer;
+pub mod network;
+pub mod renderer;
 
-pub(crate) const TILEJSON_ENDPOINT: &str = "https://tiles.openfreemap.org/planet";
-pub(crate) const ATTRIBUTION: &str =
+pub const TILEJSON_ENDPOINT: &str = "https://tiles.openfreemap.org/planet";
+pub const ATTRIBUTION: &str =
     "Natural Earth · OpenFreeMap © OpenMapTiles · Data from OpenStreetMap contributors";
-pub(crate) const USER_AGENT: &str = concat!("Rekesz/", env!("CARGO_PKG_VERSION"));
-pub(crate) const BUNDLED_DETAIL_MAX_ZOOM: f64 = 5.0;
-pub(crate) const PROVIDER_MAX_ZOOM: f64 = 14.0;
+pub const USER_AGENT: &str = concat!("Rekesz/", env!("CARGO_PKG_VERSION"));
+pub const BUNDLED_DETAIL_MAX_ZOOM: f64 = 5.0;
+pub const PROVIDER_MAX_ZOOM: f64 = 14.0;
 
 /// Proof that the user has granted online-map access. Network code accepts this
 /// capability instead of a boolean so `Unknown` and `Disabled` cannot request even TileJSON.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OnlineMapAccess(());
+pub struct OnlineMapAccess(());
 
 impl OnlineMapAccess {
     pub fn from_permission(permission: OnlineMapPermission) -> Option<Self> {
@@ -35,7 +35,7 @@ impl OnlineMapAccess {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Camera {
+pub struct Camera {
     pub center: GeoCoordinate,
     pub zoom: f64,
 }
@@ -139,7 +139,7 @@ fn normalize_longitude(longitude: f64) -> f64 {
     (longitude + 180.0).rem_euclid(360.0) - 180.0
 }
 
-pub(crate) fn mercator_project(coordinate: GeoCoordinate) -> (f64, f64) {
+pub fn mercator_project(coordinate: GeoCoordinate) -> (f64, f64) {
     let latitude = coordinate
         .latitude()
         .clamp(-85.051_13, 85.051_13)
@@ -150,7 +150,7 @@ pub(crate) fn mercator_project(coordinate: GeoCoordinate) -> (f64, f64) {
     )
 }
 
-pub(crate) fn mercator_unproject(x: f64, y: f64) -> Option<GeoCoordinate> {
+pub fn mercator_unproject(x: f64, y: f64) -> Option<GeoCoordinate> {
     let longitude = normalize_longitude(x * 360.0 - 180.0);
     let latitude = (std::f64::consts::PI * (1.0 - 2.0 * y.clamp(0.0, 1.0)))
         .sinh()
@@ -160,7 +160,7 @@ pub(crate) fn mercator_unproject(x: f64, y: f64) -> Option<GeoCoordinate> {
 }
 
 /// Restricts every renderer request and redirect target to the provider's fixed HTTPS host.
-pub(crate) fn is_allowed_provider_resource(resource: &str) -> bool {
+pub fn is_allowed_provider_resource(resource: &str) -> bool {
     if resource
         .strip_prefix("https://")
         .and_then(|rest| rest.split_once('/'))
@@ -201,7 +201,7 @@ pub(crate) fn is_allowed_provider_resource(resource: &str) -> bool {
         )
 }
 
-pub(crate) fn immutable_tile_template(resource: &str) -> bool {
+pub fn immutable_tile_template(resource: &str) -> bool {
     if !is_allowed_provider_resource(resource) {
         return false;
     }
@@ -220,13 +220,13 @@ pub(crate) fn immutable_tile_template(resource: &str) -> bool {
         && template == "{z}/{x}/{y}.pbf"
 }
 
-pub(crate) struct PhotoClusters {
+pub struct PhotoClusters {
     index: Option<supercluster::Supercluster>,
     coordinates: Vec<GeoCoordinate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ClusterMarker {
+pub struct ClusterMarker {
     pub coordinate: GeoCoordinate,
     pub photo_indices: Vec<usize>,
     pub cluster_id: Option<usize>,
@@ -376,8 +376,15 @@ impl PhotoClusters {
         let Some(index) = &self.index else {
             return Vec::new();
         };
-        index
-            .get_leaves(cluster_id, limit, offset)
+        if cluster_id < self.coordinates.len() {
+            return Vec::new();
+        }
+        let Ok(leaves) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index.get_leaves(cluster_id, limit, offset)
+        })) else {
+            return Vec::new();
+        };
+        leaves
             .into_iter()
             .filter_map(|leaf| match leaf.id? {
                 geojson_legacy::feature::Id::String(id) => id.parse().ok(),

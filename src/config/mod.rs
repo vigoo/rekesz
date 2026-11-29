@@ -9,22 +9,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::discovery::RawJpegPreference;
 
-pub(crate) const DEFAULT_IMAGE_CACHE_SIZE: usize = 8;
-pub(crate) const DEFAULT_MAP_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
-pub(crate) const DEFAULT_FACE_WORKER_MEMORY_BYTES: u64 = 768 * 1024 * 1024;
+pub const DEFAULT_IMAGE_CACHE_SIZE: usize = 8;
+pub const DEFAULT_MAP_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_FACE_WORKER_MEMORY_BYTES: u64 = 768 * 1024 * 1024;
 const RAW_MEMORY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 const ESTIMATED_RAW_WORKING_SET_BYTES: u64 = 768 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum PairPreference {
+pub enum PairPreference {
     Raw,
     Jpeg,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum OnlineMapPermission {
+pub enum OnlineMapPermission {
     #[default]
     Unknown,
     Enabled,
@@ -33,7 +33,7 @@ pub(crate) enum OnlineMapPermission {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum MapSwitcherPlacement {
+pub enum MapSwitcherPlacement {
     #[default]
     Header,
     Floating,
@@ -41,7 +41,7 @@ pub(crate) enum MapSwitcherPlacement {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum FaceCropDiskCachePolicy {
+pub enum FaceCropDiskCachePolicy {
     #[default]
     MemoryOnly,
     Disk,
@@ -53,7 +53,7 @@ pub(crate) enum FaceCropDiskCachePolicy {
 /// latency-bound GPU can lose to the CPU); `Off` pins the CPU.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum FaceGpuPolicy {
+pub enum FaceGpuPolicy {
     #[default]
     Auto,
     Off,
@@ -78,7 +78,7 @@ impl From<RawJpegPreference> for PairPreference {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub(crate) struct AppSettings {
+pub struct AppSettings {
     pub root: PathBuf,
     pub image_cache_size: usize,
     pub pair_preference: PairPreference,
@@ -148,7 +148,7 @@ fn default_scan_dpi() -> u32 {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Config {
+pub struct Config {
     pub settings: AppSettings,
     pub settings_path: PathBuf,
 }
@@ -179,11 +179,11 @@ struct Cli {
 }
 
 #[cfg(test)]
-pub(crate) fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Config> {
+pub fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Config> {
     from_args_with_dirs(args, project_dirs()?)
 }
 
-pub(crate) fn from_env() -> Result<Config> {
+pub fn from_env() -> Result<Config> {
     from_cli(Cli::parse(), project_dirs()?)
 }
 
@@ -235,7 +235,7 @@ fn from_cli(cli: Cli, dirs: directories::ProjectDirs) -> Result<Config> {
     })
 }
 
-pub(crate) fn save(path: &std::path::Path, settings: &AppSettings) -> Result<()> {
+pub fn save(path: &std::path::Path, settings: &AppSettings) -> Result<()> {
     let mut validated = settings.clone();
     validate(&mut validated)?;
     let parent = path
@@ -243,8 +243,19 @@ pub(crate) fn save(path: &std::path::Path, settings: &AppSettings) -> Result<()>
         .context("settings path has no parent directory")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("cannot create settings directory {}", parent.display()))?;
-    fs::write(path, serde_json::to_vec_pretty(&validated)?)
-        .with_context(|| format!("cannot write settings to {}", path.display()))?;
+    let bytes = serde_json::to_vec_pretty(&validated)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".settings-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| format!("cannot create temporary settings in {}", parent.display()))?;
+    use std::io::Write as _;
+    temp.write_all(&bytes)
+        .and_then(|_| temp.as_file().sync_all())
+        .with_context(|| format!("cannot write temporary settings for {}", path.display()))?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("cannot persist settings to {}", path.display()))?;
     Ok(())
 }
 
@@ -294,6 +305,9 @@ fn validate(settings: &mut AppSettings) -> Result<()> {
     if settings.face_worker_memory_bytes < 64 * 1024 * 1024 {
         bail!("face worker memory limit must be at least 64 MiB");
     }
+    if settings.import_scan_dpi == 0 {
+        bail!("scan DPI must be at least 1");
+    }
     settings.face_workers = settings.face_workers.min(settings.job_parallelism);
     settings.raw_parallelism = settings.raw_parallelism.min(settings.job_parallelism);
     settings.root = absolute(settings.root.clone())?;
@@ -330,8 +344,12 @@ fn project_dirs() -> Result<directories::ProjectDirs> {
         .context("cannot determine the platform configuration directory")
 }
 
-pub(crate) fn default_raw_parallelism(job_parallelism: usize) -> usize {
-    let system = sysinfo::System::new_all();
+pub fn default_raw_parallelism(job_parallelism: usize) -> usize {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing()
+            .with_cpu(sysinfo::CpuRefreshKind::nothing())
+            .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
+    );
     recommended_raw_parallelism(
         system.cpus().len(),
         system.available_memory(),
@@ -339,7 +357,7 @@ pub(crate) fn default_raw_parallelism(job_parallelism: usize) -> usize {
     )
 }
 
-pub(crate) fn recommended_raw_parallelism(
+pub fn recommended_raw_parallelism(
     logical_cpus: usize,
     available_memory_bytes: u64,
     job_parallelism: usize,

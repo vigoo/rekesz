@@ -49,7 +49,7 @@ pub struct TriggerRequest {
 /// silent, oversized, or unparseable — the connection is simply dropped,
 /// like the reference's over-cap path.
 pub fn read_request(stream: &mut TcpStream) -> Option<TriggerRequest> {
-    let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
+    let deadline = std::time::Instant::now() + IDLE_TIMEOUT;
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
     let header_end;
@@ -61,6 +61,11 @@ pub fn read_request(stream: &mut TcpStream) -> Option<TriggerRequest> {
         if buffer.len() > MAX_REQUEST_BYTES {
             return None;
         }
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let read = stream.read(&mut chunk).ok()?;
         if read == 0 {
             return None;
@@ -78,6 +83,11 @@ pub fn read_request(stream: &mut TcpStream) -> Option<TriggerRequest> {
         return None;
     }
     while buffer.len() < header_end + content_length {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let read = stream.read(&mut chunk).ok()?;
         if read == 0 {
             return None;
@@ -160,7 +170,6 @@ fn element_present(body: &str, tag: &str) -> bool {
 /// must not match: walk back over the prefix and require a literal `<`
 /// before the name, like the reference's regex.
 pub fn extract_element_from(body: &str, tag: &str) -> Option<(String, usize)> {
-    let open_len = tag.len() + 2; // '<' + tag + '>'
     let bytes = body.as_bytes();
     let mut search_from = 0;
     loop {
@@ -183,7 +192,12 @@ pub fn extract_element_from(body: &str, tag: &str) -> Option<(String, usize)> {
             let close_end = close_start + body[close_start..].find('>')? + 1;
             return Some((value, close_end));
         }
-        search_from = absolute + open_len.max(1);
+        // `after` is guaranteed to lie on a UTF-8 char boundary because `tag`
+        // matched at `absolute`.
+        search_from = after.max(search_from + 1);
+        while search_from < body.len() && !body.is_char_boundary(search_from) {
+            search_from += 1;
+        }
         if search_from >= body.len() {
             return None;
         }
@@ -215,6 +229,26 @@ pub fn build_response(
     xuid: &str,
     capabilities: &[String],
 ) -> String {
+    let sanitize_header = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect()
+    };
+    let escape_xml = |value: &str| -> String {
+        let mut out = String::with_capacity(value.len());
+        for c in value.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                _ => out.push(c),
+            }
+        }
+        out
+    };
     let mut body = format!(
         "<?xml version=\"1.0\" ?>\r\n\
          <s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\">\r\n\
@@ -224,8 +258,9 @@ pub fn build_response(
     );
     if status == "OK" {
         for capability in capabilities {
+            let escaped = escape_xml(capability);
             body.push_str(&format!(
-                "      <CapabilityOut>{capability}</CapabilityOut>\r\n"
+                "      <CapabilityOut>{escaped}</CapabilityOut>\r\n"
             ));
         }
     }
@@ -243,17 +278,17 @@ pub fn build_response(
          \r\n\
          {body}",
         body.len(),
-        protocol_version,
-        xuid
+        sanitize_header(protocol_version),
+        sanitize_header(xuid)
     )
 }
 
-/// The trigger listener: accept on TCP 2968 and answer each connection on
-/// its own short-lived thread. SO_REUSEADDR is set pre-bind (socket2) so a
-/// restart within the TIME_WAIT window of a finished push does not strand
-/// the feature — on Windows the option is skipped: its TCP semantics allow
-/// hijacking a live listener, which is worse than a delayed restart.
+/// Cap concurrent trigger-connection handler threads so an abusive LAN peer
+/// cannot exhaust OS threads.
+const MAX_TRIGGER_CONNECTIONS: usize = 4;
+
 pub fn run_trigger_loop(input: Arc<Mutex<EngineInput>>, output: Arc<Mutex<EngineOutput>>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let listener = match bind_trigger_listener() {
         Ok(listener) => listener,
         Err(error) => {
@@ -262,22 +297,53 @@ pub fn run_trigger_loop(input: Arc<Mutex<EngineInput>>, output: Arc<Mutex<Engine
         }
     };
     trace::event("push: trigger listener up (tcp 2968)");
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
+            std::thread::sleep(Duration::from_millis(50));
             continue;
         };
-        let peer = stream
-            .peer_addr()
-            .map(|address| address.to_string())
-            .unwrap_or_else(|_| "<unknown>".to_string());
-        trace::event(&format!("push: trigger connection accepted from {peer}"));
+        let Ok(peer_addr) = stream.peer_addr() else {
+            continue;
+        };
+        let from_selected = input
+            .lock()
+            .map(|input| input.scanner_ips.contains(&peer_addr.ip()))
+            .unwrap_or(false);
+        if !from_selected {
+            trace::event(&format!(
+                "push: trigger from unselected peer {} — dropped before spawn",
+                peer_addr.ip()
+            ));
+            continue;
+        }
+        if active.load(Ordering::Acquire) >= MAX_TRIGGER_CONNECTIONS {
+            trace::slow_event("push: trigger connection dropped (concurrency limit reached)");
+            continue;
+        }
+        trace::event(&format!(
+            "push: trigger connection accepted from {peer_addr}"
+        ));
+        active.fetch_add(1, Ordering::AcqRel);
+        let active_guard = Arc::clone(&active);
         let input = Arc::clone(&input);
         let output = Arc::clone(&output);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("push-trigger-conn".to_string())
             .spawn(move || {
+                struct ActiveCount(Arc<AtomicUsize>);
+                impl Drop for ActiveCount {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = ActiveCount(active_guard);
                 handle_connection(stream, &input, &output);
-            });
+            })
+            .is_err()
+        {
+            active.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -334,10 +400,10 @@ pub fn handle_connection(
         request.action,
         request.capabilities.len()
     ));
-    let (status, capabilities, reserved) = match request.kind {
+    let (status, capabilities, reserved_session) = match request.kind {
         TriggerKind::PushScan => {
             let now = std::time::Instant::now();
-            let decision = match (input.lock(), output.lock()) {
+            let (decision, snapshot) = match (input.lock(), output.lock()) {
                 (Ok(input), Ok(mut output)) => {
                     let decision = engine::admit_push_scan(
                         &input,
@@ -345,28 +411,32 @@ pub fn handle_connection(
                         output.scan_active,
                         now,
                     );
-                    if decision == Admission::Accept {
-                        // Reserve the session slot now; abandoned below if
-                        // the response never goes out.
+                    let snapshot = if decision == Admission::Accept {
+                        // Reserve the session slot and snapshot scan settings
+                        // atomically under the same lock so a concurrent UI
+                        // clear cannot fail after we answer "OK".
                         output.scan_active = true;
-                    }
-                    decision
+                        Some((input.scan, input.scan_dir.clone()))
+                    } else {
+                        None
+                    };
+                    (decision, snapshot)
                 }
-                _ => Admission::Refuse,
+                _ => (Admission::Refuse, None),
             };
             match decision {
-                Admission::Accept => ("OK", Vec::new(), true),
-                Admission::OkNoSession => ("OK", Vec::new(), false),
+                Admission::Accept => ("OK", Vec::new(), snapshot),
+                Admission::OkNoSession => ("OK", Vec::new(), None),
                 Admission::Refuse => {
                     trace::event(
                         "push: push scan refused (disarmed, busy, or a session is active)",
                     );
-                    ("ERROR", Vec::new(), false)
+                    ("ERROR", Vec::new(), None)
                 }
             }
         }
-        TriggerKind::JobList => ("OK", request.capabilities.clone(), false),
-        TriggerKind::ScanEnd | TriggerKind::Unknown => ("OK", Vec::new(), false),
+        TriggerKind::JobList => ("OK", request.capabilities.clone(), None),
+        TriggerKind::ScanEnd | TriggerKind::Unknown => ("OK", Vec::new(), None),
     };
     let response = build_response(
         status,
@@ -374,6 +444,7 @@ pub fn handle_connection(
         &request.xuid,
         &capabilities,
     );
+    let _ = stream.set_write_timeout(Some(IDLE_TIMEOUT));
     // Write + FIN half-close in the reference's socket.end pattern; a
     // missing or broken response makes the printer show a scanning error.
     let sent = stream.write_all(response.as_bytes()).is_ok();
@@ -388,21 +459,13 @@ pub fn handle_connection(
             Ok(_) => continue,
         }
     }
-    if !sent && reserved {
+    if !sent && reserved_session.is_some() {
         // The reservation must not block real triggers after a dead write.
         if let Ok(mut output) = output.lock() {
             output.scan_active = false;
         }
     }
-    if sent && reserved {
-        // The native session replaces the stage-1 eSCL bridge: the printer
-        // now expects the ESC/I-2 scan on port 1865 right after the answered
-        // trigger. It runs on this connection thread; the result lands in
-        // the output slot for the UI's poll chain to ingest.
-        let (scan, scan_dir) = match input.lock() {
-            Ok(input) => (input.scan, input.scan_dir.clone()),
-            Err(_) => (None, None),
-        };
+    if sent && let Some((scan, scan_dir)) = reserved_session {
         let dpi_note = scan.as_ref().map(|scan| scan.dpi.to_string());
         trace::event(&format!(
             "push: push scan accepted — running the ESC/I-2 session at {dpi_note:?} DPI"
@@ -447,8 +510,14 @@ fn write_scan_file(scan_dir: &std::path::Path, jpeg: &[u8]) -> std::io::Result<s
     std::fs::create_dir_all(scan_dir)?;
     let destination = crate::sources::scanner::unique_scan_path(scan_dir);
     let partial = destination.with_extension("rekesz-part");
-    std::fs::write(&partial, jpeg)?;
-    std::fs::rename(&partial, &destination)?;
+    if let Err(error) = std::fs::write(&partial, jpeg) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&partial, &destination) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
     Ok(destination)
 }
 

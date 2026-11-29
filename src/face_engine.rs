@@ -274,7 +274,46 @@ struct AnalysisProgress<'a> {
 
 impl Drop for AnalysisStageGuard {
     fn drop(&mut self) {
-        self.stages.lock().unwrap().remove(&self.job);
+        self.stages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.job);
+    }
+}
+
+struct JobPermitScope<'a> {
+    limiter: &'a JobLimiter,
+    permit: Option<crate::jobs::JobPermit>,
+}
+
+impl JobPermitScope<'_> {
+    fn checkpoint(&mut self, admission: &MaintenanceAdmission, cancelled: &AtomicBool) -> bool {
+        let mut yielded = false;
+        let resumed = admission.checkpoint_with_yield(cancelled, || {
+            self.permit.take();
+            yielded = true;
+        });
+        if !resumed {
+            return false;
+        }
+        if yielded && self.permit.is_none() {
+            let Some(permit) = self.limiter.acquire(false, cancelled) else {
+                return false;
+            };
+            self.permit = Some(permit);
+        }
+        true
+    }
+}
+
+fn checkpoint_analysis(
+    admission: &MaintenanceAdmission,
+    permit_scope: &mut Option<JobPermitScope<'_>>,
+    cancelled: &AtomicBool,
+) -> bool {
+    match permit_scope {
+        Some(scope) => scope.checkpoint(admission, cancelled),
+        None => admission.checkpoint(cancelled),
     }
 }
 
@@ -597,7 +636,7 @@ impl RecognitionRefreshService {
 impl FaceAnalysisService {
     /// Uses the application's shared renderer, including its bounded decoded
     /// source cache and JPEG/RAW/HEIF orientation-aware decode paths.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn new_with_pipeline(
         parallelism: usize,
         limiter: JobLimiter,
@@ -686,14 +725,18 @@ impl FaceAnalysisService {
                         .label
                         .clone()
                         .unwrap_or_else(|| format!("asset {}", job.asset_id).into());
-                    crate::trace::slow_event(&format!("face analysis: {job_label} starting"));
+                    crate::trace::event(&format!("face analysis: {job_label} starting"));
                     if executor_paused.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    let Some(_permit) = limiter.acquire(false, cancelled) else {
+                    let Some(permit) = limiter.acquire(false, cancelled) else {
                         return Ok(());
                     };
-                    if !executor_admission.checkpoint(cancelled) {
+                    let mut permit_scope = Some(JobPermitScope {
+                        limiter: &limiter,
+                        permit: Some(permit),
+                    });
+                    if !checkpoint_analysis(&executor_admission, &mut permit_scope, cancelled) {
                         return Ok(());
                     }
                     if engine.is_none() {
@@ -726,6 +769,7 @@ impl FaceAnalysisService {
                         engine.as_mut().expect("face engine initialized"),
                         &pipeline,
                         &executor_admission,
+                        &mut permit_scope,
                         cancelled,
                         AnalysisProgress {
                             display: Some((&stages, job)),
@@ -734,8 +778,14 @@ impl FaceAnalysisService {
                     );
                     let job_elapsed = job_started.elapsed();
                     match &result {
-                        Ok(()) => {
+                        Ok(()) if job_elapsed >= std::time::Duration::from_secs(5) => {
                             crate::trace::slow_event(&format!(
+                                "face analysis: {job_label} completed slowly in {}",
+                                crate::trace::secs(job_elapsed),
+                            ));
+                        }
+                        Ok(()) => {
+                            crate::trace::event(&format!(
                                 "face analysis: {job_label} completed in {}",
                                 crate::trace::secs(job_elapsed),
                             ));
@@ -831,7 +881,7 @@ pub fn snooze_analysis_job(root: &Path, asset_id: i64) -> Result<bool> {
     if !path.is_file() {
         return Ok(false);
     }
-    let connection = Connection::open(path)?;
+    let connection = catalog::open_catalog_writer(&path, catalog::DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     Ok(connection.execute(
         "UPDATE face_analysis_state SET status='error', error='manual-cancelled',
            failure_class='manual', worker_id=NULL, lease_expires_at=NULL, retry_after=NULL,
@@ -870,7 +920,7 @@ fn reach_analysis_stage(
     !cancelled.load(Ordering::Acquire)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn pending_analysis_jobs(root: &Path, limit: usize) -> Result<Vec<FaceAnalyzeJob>> {
     Ok(pending_analysis_jobs_prioritized(root, limit, None, &[])?
         .into_iter()
@@ -891,7 +941,7 @@ pub fn pending_analysis_jobs_prioritized(
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let connection = Connection::open(path)?;
+    let connection = catalog::open_catalog_reader(&path)?;
     let preferred_scope = preferred_subtree
         .and_then(|path| path.strip_prefix(root).ok())
         .filter(|path| !path.as_os_str().is_empty())
@@ -980,7 +1030,7 @@ pub fn next_analysis_wake(root: &Path) -> Result<Option<std::time::Duration>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let connection = Connection::open(path)?;
+    let connection = catalog::open_catalog_reader(&path)?;
     let seconds = connection
         .query_row(
             "SELECT min(max(1, unixepoch(deadline)-unixepoch('now'))) FROM (
@@ -1009,7 +1059,7 @@ fn persist_setup_failure(root: &Path, asset_id: i64, _: &anyhow::Error) -> Resul
     if !path.is_file() {
         return Ok(());
     }
-    let connection = Connection::open(path)?;
+    let connection = catalog::open_catalog_writer(&path, catalog::DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     connection.execute(
         "WITH decision(next_attempts,source_size,source_modified_ns,source_fingerprint)
          AS MATERIALIZED (
@@ -1082,12 +1132,38 @@ impl FaceEngine {
     /// runtime, or cuDNN userland libraries are missing; `Off` pins CPU.
     pub fn with_gpu_policy(policy: FaceGpuPolicy) -> Result<Self> {
         let device = resolve_compute_device(policy);
-        let engine = Self::build(device)?;
+        let (engine, actual_device) = match Self::build(device) {
+            Ok(engine) => (engine, device),
+            Err(error) if policy == FaceGpuPolicy::Auto && device != FaceComputeDevice::Cpu => {
+                crate::trace::slow_event(&format!(
+                    "face engine: {} session failed ({error:#}); falling back to cpu",
+                    device.as_str(),
+                ));
+                (Self::build(FaceComputeDevice::Cpu)?, FaceComputeDevice::Cpu)
+            }
+            Err(error) => return Err(error),
+        };
         crate::trace::event(&format!(
             "face engine: {} inference sessions (policy {policy:?})",
-            device.as_str(),
+            actual_device.as_str(),
         ));
         Ok(engine)
+    }
+
+    /// Builds a CPU-pinned engine for offline calibration extraction, verifying
+    /// the bundled ONNX models and licenses without requiring the policy JSON
+    /// digest to match yet.
+    pub fn for_calibration() -> Result<Self> {
+        validate_packaged_model_binaries()?;
+        Ok(Self {
+            detector: build_inference_session(
+                YUNET,
+                FaceComputeDevice::Cpu,
+                "YuNet face detector",
+            )?,
+            recognizer: build_inference_session(SFACE, FaceComputeDevice::Cpu, "SFace recognizer")?,
+            network: OfflineNetworkCapability,
+        })
     }
 
     fn build(device: FaceComputeDevice) -> Result<Self> {
@@ -1101,7 +1177,14 @@ impl FaceEngine {
 
     pub fn detect(&mut self, image: &DynamicImage) -> Result<Vec<DetectedFace>> {
         self.network.enter();
-        let rgb = image.to_rgb8();
+        let owned_rgb;
+        let rgb = match image.as_rgb8() {
+            Some(rgb) => rgb,
+            None => {
+                owned_rgb = image.to_rgb8();
+                &owned_rgb
+            }
+        };
         let (width, height) = rgb.dimensions();
         if width == 0 || height == 0 {
             return Ok(Vec::new());
@@ -1109,8 +1192,7 @@ impl FaceEngine {
         let scale = (640.0 / width as f32).min(640.0 / height as f32);
         let resized_width = (width as f32 * scale).round().clamp(1.0, 640.0) as u32;
         let resized_height = (height as f32 * scale).round().clamp(1.0, 640.0) as u32;
-        let rgb =
-            image::imageops::resize(&rgb, resized_width, resized_height, FilterType::Triangle);
+        let rgb = image::imageops::resize(rgb, resized_width, resized_height, FilterType::Triangle);
         let padded_width = 640;
         let padded_height = 640;
         let plane = padded_width as usize * padded_height as usize;
@@ -1132,8 +1214,11 @@ impl FaceEngine {
         ];
         let mut values = Vec::with_capacity(names.len());
         for name in names {
+            let tensor = output
+                .get(name)
+                .with_context(|| format!("YuNet output missing tensor {name}"))?;
             values.push(
-                output[name]
+                tensor
                     .try_extract_tensor::<f32>()
                     .with_context(|| format!("read YuNet output {name}"))?
                     .1,
@@ -1143,21 +1228,43 @@ impl FaceEngine {
         for (level, stride) in [8_u32, 16, 32].into_iter().enumerate() {
             let columns = padded_width / stride;
             let rows = padded_height / stride;
+            let cells = (rows * columns) as usize;
+            let cls = values[level];
+            let obj = values[level + 3];
+            let boxes = values[level + 6];
+            let points = values[level + 9];
+            anyhow::ensure!(
+                cls.len() >= cells
+                    && obj.len() >= cells
+                    && boxes.len() >= cells * 4
+                    && points.len() >= cells * 10,
+                "YuNet output tensors smaller than expected grid for stride {stride}"
+            );
             for row in 0..rows {
                 for column in 0..columns {
                     let index = (row * columns + column) as usize;
-                    let confidence = (values[level][index].clamp(0.0, 1.0)
-                        * values[level + 3][index].clamp(0.0, 1.0))
-                    .sqrt();
-                    if confidence < 0.9 {
+                    let cls_score = cls[index];
+                    let obj_score = obj[index];
+                    if !cls_score.is_finite() || !obj_score.is_finite() {
                         continue;
                     }
-                    let boxes = values[level + 6];
-                    let points = values[level + 9];
+                    let confidence = (cls_score.clamp(0.0, 1.0) * obj_score.clamp(0.0, 1.0)).sqrt();
+                    if !confidence.is_finite() || confidence < 0.9 {
+                        continue;
+                    }
                     let cx = (column as f32 + boxes[index * 4]) * stride as f32;
                     let cy = (row as f32 + boxes[index * 4 + 1]) * stride as f32;
                     let box_width = boxes[index * 4 + 2].exp() * stride as f32;
                     let box_height = boxes[index * 4 + 3].exp() * stride as f32;
+                    let bounds = [
+                        cx - box_width / 2.0,
+                        cy - box_height / 2.0,
+                        cx + box_width / 2.0,
+                        cy + box_height / 2.0,
+                    ];
+                    if !bounds.iter().all(|value| value.is_finite()) {
+                        continue;
+                    }
                     let mut landmarks = [[0.0; 2]; 5];
                     for (point_index, point) in landmarks.iter_mut().enumerate() {
                         point[0] =
@@ -1165,13 +1272,14 @@ impl FaceEngine {
                         point[1] =
                             (points[index * 10 + point_index * 2 + 1] + row as f32) * stride as f32;
                     }
+                    if !landmarks
+                        .iter()
+                        .all(|point| point[0].is_finite() && point[1].is_finite())
+                    {
+                        continue;
+                    }
                     candidates.push(PixelFace {
-                        bounds: [
-                            cx - box_width / 2.0,
-                            cy - box_height / 2.0,
-                            cx + box_width / 2.0,
-                            cy + box_height / 2.0,
-                        ],
+                        bounds,
                         landmarks,
                         confidence,
                     });
@@ -1207,7 +1315,11 @@ impl FaceEngine {
         }
         let tensor = Tensor::from_array(([1_usize, 3, 112, 112], input))?;
         let output = self.recognizer.run(ort::inputs![tensor])?;
-        let mut embedding = output[0].try_extract_tensor::<f32>()?.1.to_vec();
+        let (_, first_output) = output
+            .iter()
+            .next()
+            .context("SFace recognizer returned no output tensor")?;
+        let mut embedding = first_output.try_extract_tensor::<f32>()?.1.to_vec();
         normalize(&mut embedding)?;
         Ok(embedding)
     }
@@ -1310,7 +1422,9 @@ fn benchmark_device(device: FaceComputeDevice) -> Result<std::time::Duration> {
 static ORT_ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 
 fn ort_environment() -> Result<Environment> {
-    let mut current = ORT_ENVIRONMENT.lock().unwrap();
+    let mut current = ORT_ENVIRONMENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(env) = &*current {
         return Ok(env.clone());
     }
@@ -1365,7 +1479,7 @@ fn build_inference_session(
         .with_context(|| format!("load bundled {label}"))
 }
 
-pub fn validate_packaged_face_assets() -> Result<()> {
+fn validate_packaged_model_binaries() -> Result<()> {
     for (name, bytes, expected) in [
         ("YuNet", YUNET, YUNET_SHA256),
         ("SFace", SFACE, SFACE_SHA256),
@@ -1388,9 +1502,20 @@ pub fn validate_packaged_face_assets() -> Result<()> {
             );
         }
     }
-    catalog::recognition::validate_production_calibration_artifact()
-        .context("validate packaged SFace production policy")?;
     Ok(())
+}
+
+pub fn validate_packaged_face_assets() -> Result<()> {
+    static VALIDATED: OnceLock<Result<(), String>> = OnceLock::new();
+    match VALIDATED.get_or_init(|| {
+        validate_packaged_model_binaries().map_err(|error| format!("{error:#}"))?;
+        catalog::recognition::validate_production_calibration_artifact()
+            .map_err(|error| format!("validate packaged SFace production policy: {error:#}"))?;
+        Ok(())
+    }) {
+        Ok(()) => Ok(()),
+        Err(message) => bail!("{message}"),
+    }
 }
 
 /// Indexes a small, bounded batch so startup remains responsive. Repeated app
@@ -1440,6 +1565,7 @@ fn index_next_asset(root: &Path, catalog_path: &Path, engine: &mut FaceEngine) -
         engine,
         &pipeline,
         &MaintenanceAdmission::new(),
+        &mut None,
         &Arc::new(AtomicBool::new(false)),
         AnalysisProgress {
             display: None,
@@ -1449,17 +1575,19 @@ fn index_next_asset(root: &Path, catalog_path: &Path, engine: &mut FaceEngine) -
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_asset(
     root: &Path,
     asset_id: i64,
     engine: &mut FaceEngine,
     pipeline: &RenderPipeline,
     admission: &MaintenanceAdmission,
+    permit_scope: &mut Option<JobPermitScope<'_>>,
     cancelled: &Arc<AtomicBool>,
     progress: AnalysisProgress<'_>,
 ) -> Result<()> {
     let catalog_path = catalog::catalog_path(root);
-    let connection = Connection::open(&catalog_path)?;
+    let connection = catalog::open_catalog_reader(&catalog_path)?;
     let relative_path = connection
         .query_row(
             "SELECT relative_path FROM assets WHERE id=?1",
@@ -1479,6 +1607,7 @@ fn analyze_asset(
         engine,
         pipeline,
         admission,
+        permit_scope,
         cancelled,
         progress,
     )
@@ -1537,12 +1666,14 @@ fn claim_analysis_state(
     Ok(connection.changes() != 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_asset_with_candidate(
     root: &Path,
     candidate: AnalysisCandidate,
     engine: &mut FaceEngine,
     pipeline: &RenderPipeline,
     admission: &MaintenanceAdmission,
+    permit_scope: &mut Option<JobPermitScope<'_>>,
     cancelled: &Arc<AtomicBool>,
     progress: AnalysisProgress<'_>,
 ) -> Result<()> {
@@ -1554,7 +1685,8 @@ fn analyze_asset_with_candidate(
         return Ok(());
     }
     let catalog_path = catalog::catalog_path(root);
-    let connection = Connection::open(&catalog_path)?;
+    let connection =
+        catalog::open_catalog_writer(&catalog_path, catalog::DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     let path = root.join(catalog::decode_relative_path(&relative_path)?);
     let metadata = std::fs::metadata(&path)
         .with_context(|| format!("read source identity for {}", path.display()))?;
@@ -1568,8 +1700,8 @@ fn analyze_asset_with_candidate(
     let inventory_row: Option<(i64, i64, Vec<u8>)> = connection
         .query_row(
             "SELECT source_size, source_modified_ns, source_fingerprint
-             FROM analysis_asset_inventory WHERE asset_id=?1",
-            [asset_id],
+             FROM analysis_asset_inventory WHERE asset_id=?1 AND decoder_model_id=?2",
+            params![asset_id, DECODER_MODEL_ID],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -1662,7 +1794,7 @@ fn analyze_asset_with_candidate(
         source_modified_ns,
         source_fingerprint: source_fingerprint.to_vec(),
     };
-    if !admission.checkpoint(cancelled) {
+    if !checkpoint_analysis(admission, permit_scope, cancelled) {
         return Ok(());
     }
     if !reach_analysis_stage(
@@ -1701,7 +1833,7 @@ fn analyze_asset_with_candidate(
                     <= u64::from(ANALYSIS_MAX_DIMENSION).pow(2),
                 "analysis decoder exceeded its pixel budget"
             );
-            if !admission.checkpoint(cancelled) {
+            if !checkpoint_analysis(admission, permit_scope, cancelled) {
                 return Ok(None);
             }
             if cancelled.load(Ordering::Acquire) {
@@ -1736,7 +1868,7 @@ fn analyze_asset_with_candidate(
                 return Ok(None);
             }
             for detection in detections {
-                if !admission.checkpoint(cancelled) {
+                if !checkpoint_analysis(admission, permit_scope, cancelled) {
                     return Ok(None);
                 }
                 if cancelled.load(Ordering::Acquire) {
@@ -1765,27 +1897,7 @@ fn analyze_asset_with_candidate(
     match analysis {
         Ok(Some(results)) => {
             if !cancelled.load(Ordering::Acquire) {
-                let current = catalog::stable_content_identity(&path)?;
-                if current.size != source_size
-                    || current.modified_ns != source_modified_ns
-                    || current.fingerprint != source_fingerprint
-                {
-                    connection.execute(
-                        "UPDATE face_analysis_state SET status='pending', worker_id=NULL,
-                         lease_expires_at=NULL, updated_at=datetime('now') WHERE asset_id=?1
-                         AND worker_id=?2 AND source_size=?3 AND source_modified_ns=?4
-                         AND source_fingerprint=?5",
-                        params![
-                            asset_id,
-                            worker_id,
-                            source_size,
-                            source_modified_ns,
-                            source_fingerprint.as_slice()
-                        ],
-                    )?;
-                    return Ok(());
-                }
-                if !admission.checkpoint(cancelled) {
+                if !checkpoint_analysis(admission, permit_scope, cancelled) {
                     return Ok(());
                 }
                 if !reach_analysis_stage(
@@ -1801,6 +1913,10 @@ fn analyze_asset_with_candidate(
                 ) {
                     return Ok(());
                 }
+                // `store_analysis` verifies the full content identity before
+                // acquiring SQLite's `BEGIN IMMEDIATE` write lock; if the
+                // source changed on disk, reset the claim to pending rather
+                // than recording an error.
                 let stored = store_analysis(
                     &connection,
                     asset_id,
@@ -1814,8 +1930,29 @@ fn analyze_asset_with_candidate(
                     &results,
                     cancelled,
                 );
-                if !cancelled.load(Ordering::Acquire) {
-                    stored?;
+                if !cancelled.load(Ordering::Acquire)
+                    && let Err(error) = stored
+                {
+                    if error
+                        .to_string()
+                        .contains("source identity changed before face-analysis commit")
+                    {
+                        connection.execute(
+                            "UPDATE face_analysis_state SET status='pending', worker_id=NULL,
+                             lease_expires_at=NULL, updated_at=datetime('now') WHERE asset_id=?1
+                             AND worker_id=?2 AND source_size=?3 AND source_modified_ns=?4
+                             AND source_fingerprint=?5",
+                            params![
+                                asset_id,
+                                worker_id,
+                                source_size,
+                                source_modified_ns,
+                                source_fingerprint.as_slice()
+                            ],
+                        )?;
+                        return Ok(());
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -1880,14 +2017,31 @@ fn store_analysis(
         fingerprint: source_fingerprint,
         path: source_path,
     } = source;
+    // Verify the full content identity ONCE before acquiring SQLite's write
+    // lock (`BEGIN IMMEDIATE`), then do a fast stat check inside the write
+    // transaction so we never hash a 40 MB RAW file while blocking other writers.
+    if let Some(source_path) = source_path {
+        let current = catalog::stable_content_identity(source_path)?;
+        if current.size != source_size
+            || current.modified_ns != source_modified_ns
+            || current.fingerprint.as_slice() != source_fingerprint
+        {
+            bail!("source identity changed before face-analysis commit");
+        }
+    }
     connection.execute("BEGIN IMMEDIATE", [])?;
     let result = (|| {
         if let Some(source_path) = source_path {
-            let current = catalog::stable_content_identity(source_path)?;
-            if current.size != source_size
-                || current.modified_ns != source_modified_ns
-                || current.fingerprint.as_slice() != source_fingerprint
-            {
+            let metadata = std::fs::metadata(source_path)?;
+            let current_size = i64::try_from(metadata.len())
+                .context("source file length exceeds SQLite integer range")?;
+            let current_modified_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            if current_size != source_size || current_modified_ns != source_modified_ns {
                 bail!("source identity changed before face-analysis commit");
             }
         }
@@ -2131,7 +2285,10 @@ pub(crate) fn store_test_analysis(
     bounds: [f32; 4],
     landmarks: [[f32; 2]; 5],
 ) -> Result<()> {
-    let connection = Connection::open(catalog::catalog_path(root))?;
+    let connection = catalog::open_catalog_writer(
+        &catalog::catalog_path(root),
+        catalog::DEFAULT_CATALOG_BUSY_TIMEOUT,
+    )?;
     let identity: (i64, i64, Vec<u8>, Vec<u8>) = connection.query_row(
         "SELECT inventory.source_size, inventory.source_modified_ns,
                 inventory.source_fingerprint, asset.relative_path
@@ -2174,7 +2331,10 @@ pub(crate) fn record_test_analysis_failure(
     asset_id: i64,
     deterministic: bool,
 ) -> Result<()> {
-    let connection = Connection::open(catalog::catalog_path(root))?;
+    let connection = catalog::open_catalog_writer(
+        &catalog::catalog_path(root),
+        catalog::DEFAULT_CATALOG_BUSY_TIMEOUT,
+    )?;
     let (size, modified_ns, fingerprint): (i64, i64, Vec<u8>) = connection.query_row(
         "SELECT source_size,source_modified_ns,source_fingerprint
            FROM analysis_asset_inventory WHERE asset_id=?1",
@@ -2234,18 +2394,33 @@ impl PixelFace {
     fn normalized(mut self, width: u32, height: u32, scale: f32) -> Option<DetectedFace> {
         let width = width as f32;
         let height = height as f32;
+        if width <= 0.0 || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        if !self.bounds.iter().all(|v| v.is_finite())
+            || !self.confidence.is_finite()
+            || !self
+                .landmarks
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+        {
+            return None;
+        }
         self.bounds = [
             (self.bounds[0] / scale / width).clamp(0.0, 1.0),
             (self.bounds[1] / scale / height).clamp(0.0, 1.0),
             (self.bounds[2] / scale / width).clamp(0.0, 1.0),
             (self.bounds[3] / scale / height).clamp(0.0, 1.0),
         ];
-        if self.bounds[0] >= self.bounds[2] || self.bounds[1] >= self.bounds[3] {
+        if !(self.bounds[0] < self.bounds[2] && self.bounds[1] < self.bounds[3]) {
             return None;
         }
         for point in &mut self.landmarks {
             point[0] /= scale * width;
             point[1] /= scale * height;
+            if !point[0].is_finite() || !point[1].is_finite() {
+                return None;
+            }
         }
         Some(DetectedFace {
             bounds: self.bounds,
@@ -2449,15 +2624,25 @@ fn align_face(image: &DynamicImage, face: &DetectedFace) -> Result<RgbImage> {
         [70.7299, 92.2041],
     ];
     let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        bail!("cannot align face on empty image");
+    }
     let source = face
         .landmarks
         .map(|point| [point[0] * width as f32, point[1] * height as f32]);
     let transform = similarity_transform(&source, &TARGET)?;
     let determinant = transform[0] * transform[0] + transform[1] * transform[1];
-    if determinant <= f32::EPSILON {
+    if !determinant.is_finite() || determinant <= f32::EPSILON {
         bail!("degenerate face landmark transform");
     }
-    let source = image.to_rgb8();
+    let owned_rgb;
+    let source = match image.as_rgb8() {
+        Some(rgb) => rgb,
+        None => {
+            owned_rgb = image.to_rgb8();
+            &owned_rgb
+        }
+    };
     let mut aligned = RgbImage::new(112, 112);
     for y in 0..112 {
         for x in 0..112 {
@@ -2465,13 +2650,19 @@ fn align_face(image: &DynamicImage, face: &DetectedFace) -> Result<RgbImage> {
             let dy = y as f32 - transform[3];
             let source_x = (transform[0] * dx + transform[1] * dy) / determinant;
             let source_y = (-transform[1] * dx + transform[0] * dy) / determinant;
-            aligned.put_pixel(x, y, bilinear(&source, source_x, source_y));
+            aligned.put_pixel(x, y, bilinear(source, source_x, source_y));
         }
     }
     Ok(aligned)
 }
 
 fn similarity_transform(source: &[[f32; 2]; 5], target: &[[f32; 2]; 5]) -> Result<[f32; 4]> {
+    if !source
+        .iter()
+        .all(|point| point[0].is_finite() && point[1].is_finite())
+    {
+        bail!("non-finite face landmarks");
+    }
     let source_mean = mean(source);
     let target_mean = mean(target);
     let (mut denominator, mut a, mut b) = (0.0, 0.0, 0.0);
@@ -2482,7 +2673,7 @@ fn similarity_transform(source: &[[f32; 2]; 5], target: &[[f32; 2]; 5]) -> Resul
         a += sx * tx + sy * ty;
         b += sx * ty - sy * tx;
     }
-    if denominator <= f32::EPSILON {
+    if !denominator.is_finite() || denominator <= f32::EPSILON {
         bail!("degenerate face landmarks");
     }
     a /= denominator;
@@ -2503,14 +2694,13 @@ fn mean(points: &[[f32; 2]; 5]) -> [f32; 2] {
 }
 
 fn bilinear(image: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
-    if x < 0.0 || y < 0.0 || x >= image.width() as f32 || y >= image.height() as f32 {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || !(x >= 0.0 && y >= 0.0 && x < width as f32 && y < height as f32)
+    {
         return Rgb([0, 0, 0]);
     }
     let (x0, y0) = (x.floor() as u32, y.floor() as u32);
-    let (x1, y1) = (
-        (x0 + 1).min(image.width() - 1),
-        (y0 + 1).min(image.height() - 1),
-    );
+    let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
     let mut result = [0_u8; 3];
     for (channel, output) in result.iter_mut().enumerate() {

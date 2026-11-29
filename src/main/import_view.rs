@@ -390,13 +390,16 @@ pub(crate) fn zoom_view(
     anchor: (f64, f64),
     factor: f64,
 ) -> (f64, (f64, f64)) {
-    let zoom = (zoom * factor).clamp(1.0, 8.0);
-    let span = 1.0 / zoom;
+    let old_zoom = zoom.clamp(1.0, 8.0);
+    let new_zoom = (old_zoom * factor).clamp(1.0, 8.0);
+    let actual_factor = new_zoom / old_zoom;
+    let span = 1.0 / new_zoom;
     // Keep the anchor fraction under the cursor: the visible window origin
-    // moves by the inverse of the scale change.
-    let origin_x = (anchor.0 - (anchor.0 - origin.0) / factor).clamp(0.0, 1.0 - span);
-    let origin_y = (anchor.1 - (anchor.1 - origin.1) / factor).clamp(0.0, 1.0 - span);
-    (zoom, (origin_x, origin_y))
+    // moves by the inverse of the actual (post-clamp) scale change so wheel
+    // events past 1× or 8× do not drift the viewport.
+    let origin_x = (anchor.0 - (anchor.0 - origin.0) / actual_factor).clamp(0.0, 1.0 - span);
+    let origin_y = (anchor.1 - (anchor.1 - origin.1) / actual_factor).clamp(0.0, 1.0 - span);
+    (new_zoom, (origin_x, origin_y))
 }
 
 struct LoadedListing {
@@ -602,14 +605,7 @@ impl PictureBrowser {
         // handle dropped. The poll-chain guard is deliberately NOT reset:
         // the previous chain's timer is still pending and a second chain
         // would tick (and repaint) forever in parallel.
-        let interrupted_preview = matches!(
-            self.import_view.scan_panel.preview,
-            ScanPreviewState::Loading
-        );
         self.import_view.scan_panel = ScanPanel::new(&self.settings);
-        if interrupted_preview {
-            self.import_view.scan_panel.preview = ScanPreviewState::Idle;
-        }
         if let sources::SourceKind::Scanner { .. } = entry.kind
             && let SourceBacking::Path(session_dir) = &entry.backing
         {
@@ -887,7 +883,6 @@ impl PictureBrowser {
     /// Consumed by the scan panel (Stage 3), which appends each finished
     /// job's output; until then only the tests drive it, which the main
     /// build sees as dead code.
-    #[allow(dead_code)]
     pub(crate) fn import_add_scanned_file(
         &mut self,
         path: PathBuf,
@@ -967,7 +962,6 @@ impl PictureBrowser {
     /// a stale flag can never wedge scanning (house swap idiom, like
     /// `staging_cancel`). Consumed by the scan panel (Stage 3); until then
     /// only tests drive it.
-    #[allow(dead_code)]
     pub(crate) fn begin_scanner_job(&mut self) -> Arc<AtomicBool> {
         let fresh = Arc::new(AtomicBool::new(false));
         self.import_view.scan_job_cancel = Arc::clone(&fresh);
@@ -1148,10 +1142,6 @@ impl PictureBrowser {
     }
 
     fn navigate_picker(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        eprintln!(
-            "debug-navigate: {} (backtrace via caller not needed)",
-            dir.display()
-        );
         self.import_view.picker_dir = dir;
         self.import_view.creating_folder = false;
         window.blur();
@@ -1319,11 +1309,12 @@ impl PictureBrowser {
         // time that fallback existed, a scanned batch landed in the library
         // root while the report claimed success. Importing into the root is
         // still possible — by picking it with "Use this folder".
-        let destination_base = self
-            .import_view
-            .destination_base
-            .clone()
-            .filter(|base| base.starts_with(&root));
+        let destination_base = self.import_view.destination_base.clone().filter(|base| {
+            !base
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+                && base.starts_with(&root)
+        });
         let Some(destination_base) = destination_base else {
             self.import_view.notice = Some("Pick a destination folder first.".into());
             cx.notify();
@@ -1636,8 +1627,8 @@ impl PictureBrowser {
             let capacity_tooltip = entry.capacity.map(|capacity| {
                 format!(
                     "{} free of {}",
-                    format_byte_size(capacity.available),
-                    format_byte_size(capacity.total)
+                    crate::ui::format_bytes(capacity.available),
+                    crate::ui::format_bytes(capacity.total)
                 )
             });
             let fill = entry
@@ -2165,7 +2156,7 @@ impl PictureBrowser {
                                         div()
                                             .flex_none()
                                             .text_color(rgb(0x9da7b6))
-                                            .child(format_byte_size(*size)),
+                                            .child(crate::ui::format_bytes(*size)),
                                     ),
                             )
                             .child(
@@ -2353,7 +2344,7 @@ impl PictureBrowser {
                         "Ready: {} photo{} ({})",
                         count,
                         if count == 1 { "" } else { "s" },
-                        format_byte_size(bytes)
+                        crate::ui::format_bytes(bytes)
                     )
                 };
                 div()
@@ -2394,7 +2385,7 @@ impl PictureBrowser {
                     "Import {} photo{} ({}) →",
                     count,
                     if count == 1 { "" } else { "s" },
-                    format_byte_size(bytes)
+                    crate::ui::format_bytes(bytes)
                 ),
                 crate::ui::ButtonVariant::Primary,
             )
@@ -2796,8 +2787,8 @@ impl PictureBrowser {
                 "{} / {} files · {} / {}",
                 progress.copied_files,
                 progress.total_files,
-                format_byte_size(progress.copied_bytes),
-                format_byte_size(progress.total_bytes),
+                crate::ui::format_bytes(progress.copied_bytes),
+                crate::ui::format_bytes(progress.total_bytes),
             ))
             .child(
                 div()
@@ -3109,7 +3100,7 @@ fn render_import_report_dialog(
                     "Copied {} file{} ({}) into {} destination folder{}.",
                     report.copied_files,
                     if report.copied_files == 1 { "" } else { "s" },
-                    format_byte_size(report.copied_bytes),
+                    crate::ui::format_bytes(report.copied_bytes),
                     report.directories.len(),
                     if report.directories.len() == 1 {
                         ""
@@ -3282,9 +3273,7 @@ pub(crate) fn import_thumbnail_path(
     };
     // Pairing (import scan) attaches JPEG companions to CR3 primaries, so
     // the extension test mirrors it exactly.
-    let primary_is_raw = Path::new(&photo.primary.name)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("cr3"));
+    let primary_is_raw = crate::formats::is_raw(Path::new(&photo.primary.name));
     if primary_is_raw && let Some(companion) = &photo.companion {
         return resolved(companion);
     }
@@ -3340,7 +3329,9 @@ impl PictureBrowser {
         };
         let endpoints = self.scanner_endpoints(&key);
         let panel = &mut self.import_view.scan_panel;
+        let was_offline = panel.offline;
         panel.offline = endpoints.is_empty();
+        let mut changed = panel.offline != was_offline;
         if endpoints == panel.endpoints
             && !panel.offline
             && !matches!(panel.caps, ScanCapsState::Idle)
@@ -3352,6 +3343,7 @@ impl PictureBrowser {
             panel.endpoint = None;
             panel.caps = ScanCapsState::Idle;
             panel.caps_retry_at = None;
+            changed = true;
         }
         let retry_due = panel
             .caps_retry_at
@@ -3362,6 +3354,10 @@ impl PictureBrowser {
             && retry_due
         {
             self.spawn_caps_fetch(cx);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
         }
         self.schedule_scan_panel_poll(cx);
     }
@@ -3475,6 +3471,8 @@ impl PictureBrowser {
     }
 
     fn tick_scan_panel(&mut self, cx: &mut Context<Self>) {
+        let had_active_work = self.import_view.scan_panel.job.is_some()
+            || self.import_view.scan_panel.busy_since.is_some();
         self.refresh_scan_panel(cx);
         self.sync_push_engine(cx);
         // Finalize a job whose thread has written its result.
@@ -3490,6 +3488,7 @@ impl PictureBrowser {
         }
         // Busy auto-recovery: re-invoke the scan while the device is held by
         // somebody else, until it frees or the user cancels out.
+        let mut retried = false;
         if self.import_view.scan_panel.job.is_none()
             && self
                 .import_view
@@ -3498,6 +3497,7 @@ impl PictureBrowser {
                 .as_ref()
                 .is_some_and(|(since, _)| since.elapsed() >= SCAN_BUSY_RETRY)
         {
+            retried = true;
             // Kind-aware: a busy Preview retries as a Preview, never as a
             // real Scan the user did not ask for.
             let retry_kind = self
@@ -3519,7 +3519,9 @@ impl PictureBrowser {
                 self.start_scan(cx);
             }
         }
-        cx.notify();
+        if had_active_work || finished || retried {
+            cx.notify();
+        }
         self.schedule_scan_panel_poll(cx);
     }
 
@@ -3584,11 +3586,16 @@ impl PictureBrowser {
                         Some(format!("Scanner panel: push failed ({error})"));
                 }
             }
+            cx.notify();
         } else if engine.output_snapshot().scan_active && self.import_view.scan_panel.job.is_none()
         {
             // The native session has no eSCL job phases; say what is
             // happening instead of leaving the status line stale.
-            self.import_view.scan_panel.last_result = Some("Scanner panel: scanning…".to_string());
+            let next = Some("Scanner panel: scanning…".to_string());
+            if self.import_view.scan_panel.last_result != next {
+                self.import_view.scan_panel.last_result = next;
+                cx.notify();
+            }
         }
     }
 
@@ -3809,7 +3816,7 @@ impl PictureBrowser {
 
     /// The exact XML a Scan press would submit; a test oracle for the
     /// settings plumbing (comboboxes, region, dpi clamping).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn scan_settings_xml(&self) -> Option<String> {
         self.scan_settings().map(|settings| settings.to_xml())
     }
@@ -4170,6 +4177,7 @@ impl PictureBrowser {
                 div()
                     .id("scan-list")
                     .debug_selector(|| "#scan-list".to_owned())
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -4429,18 +4437,7 @@ impl PictureBrowser {
                             }
                             let position = event.position;
                             move_entity.update(cx, |this, cx| {
-                                let Some((width, height)) = this.scan_preview_pixel_size() else {
-                                    return;
-                                };
-                                let panel = &mut this.import_view.scan_panel;
-                                if panel.drag.is_none() {
-                                    return;
-                                }
-                                let fraction = panel.preview_fraction(position, width, height);
-                                if let Some(drag) = &mut panel.drag {
-                                    drag.current = fraction;
-                                }
-                                cx.notify();
+                                this.scan_drag_move(position, true, cx);
                             });
                         });
                         let up_entity = entity;
@@ -4507,7 +4504,10 @@ impl PictureBrowser {
                     )
                     .child(
                         Self::scan_panel_button("scan-full-area", "Full area", caps_ready)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !caps_ready {
+                                    return;
+                                }
                                 this.import_view.scan_panel.region = ScanRegionFractions::FULL;
                                 this.import_view.scan_panel.drag = None;
                                 cx.notify();
@@ -4639,8 +4639,11 @@ impl PictureBrowser {
                     if this.import_view.scan_panel.job.is_some() {
                         return;
                     }
-                    this.import_view.scan_panel.dpi_menu_open =
-                        !this.import_view.scan_panel.dpi_menu_open;
+                    let opening = !this.import_view.scan_panel.dpi_menu_open;
+                    this.import_view.scan_panel.dpi_menu_open = opening;
+                    if opening {
+                        this.import_view.scan_panel.color_menu_open = false;
+                    }
                     cx.notify();
                 })),
         );
@@ -4727,51 +4730,81 @@ impl PictureBrowser {
                     if this.import_view.scan_panel.job.is_some() {
                         return;
                     }
-                    this.import_view.scan_panel.color_menu_open =
-                        !this.import_view.scan_panel.color_menu_open;
+                    let opening = !this.import_view.scan_panel.color_menu_open;
+                    this.import_view.scan_panel.color_menu_open = opening;
+                    if opening {
+                        this.import_view.scan_panel.dpi_menu_open = false;
+                    }
                     cx.notify();
                 })),
         );
         if panel.color_menu_open {
-            container = container.child(
-                div().flex().flex_col().child(
-                    div()
-                        .children(ALL.iter().enumerate().map(|(index, (mode, label))| {
-                            let is_current = *mode == panel.color;
-                            div()
-                                .id(("scan-color-option", index))
-                                .debug_selector(move || format!("#scan-color-option-{index}"))
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .rounded_sm()
-                                .when(is_current, |this| this.bg(rgb(0x334b6e)))
-                                .hover(|this| this.bg(rgb(0x292d36)))
-                                .cursor_pointer()
-                                .child(if is_current {
-                                    format!("✓ {label}")
-                                } else {
-                                    (*label).to_owned()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.import_view.scan_panel.color = *mode;
-                                    this.import_view.scan_panel.color_menu_open = false;
-                                    this.settings.import_scan_color = *mode;
-                                    if let Err(error) =
-                                        config::save(&this.settings_path, &this.settings)
-                                    {
-                                        eprintln!("cannot save scan color mode: {error:#}");
-                                    }
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        }))
-                        .bg(rgb(0x242b37))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(0x30343d)),
-                ),
-            );
+            let advertised = match &panel.caps {
+                ScanCapsState::Loaded(caps) if !caps.color_modes.is_empty() => {
+                    Some(&caps.color_modes)
+                }
+                _ => None,
+            };
+            let choices: Vec<(config::ScanColorMode, &str)> = ALL
+                .iter()
+                .copied()
+                .filter(|(mode, _)| {
+                    advertised.is_none_or(|modes| {
+                        modes
+                            .iter()
+                            .any(|supported| supported == mode.to_escl().as_str())
+                    })
+                })
+                .collect();
+            let choices = if choices.is_empty() {
+                ALL.to_vec()
+            } else {
+                choices
+            };
+            container =
+                container.child(
+                    div().flex().flex_col().child(
+                        div()
+                            .children(choices.into_iter().enumerate().map(
+                                |(index, (mode, label))| {
+                                    let is_current = mode == panel.color;
+                                    div()
+                                        .id(("scan-color-option", index))
+                                        .debug_selector(move || {
+                                            format!("#scan-color-option-{index}")
+                                        })
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .rounded_sm()
+                                        .when(is_current, |this| this.bg(rgb(0x334b6e)))
+                                        .hover(|this| this.bg(rgb(0x292d36)))
+                                        .cursor_pointer()
+                                        .child(if is_current {
+                                            format!("✓ {label}")
+                                        } else {
+                                            label.to_owned()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.import_view.scan_panel.color = mode;
+                                            this.import_view.scan_panel.color_menu_open = false;
+                                            this.settings.import_scan_color = mode;
+                                            if let Err(error) =
+                                                config::save(&this.settings_path, &this.settings)
+                                            {
+                                                eprintln!("cannot save scan color mode: {error:#}");
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                },
+                            ))
+                            .bg(rgb(0x242b37))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(0x30343d)),
+                    ),
+                );
         }
         container.into_any_element()
     }

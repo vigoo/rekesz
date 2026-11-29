@@ -16,12 +16,12 @@ pub mod volumes;
 pub struct SourceId(Arc<str>);
 
 impl SourceId {
-    pub(crate) fn new(id: impl Into<Arc<str>>) -> Self {
+    pub fn new(id: impl Into<Arc<str>>) -> Self {
         Self(id.into())
     }
 
     /// The identifier's string form (`scanner:<uuid>`, `folder:<path>`, …).
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -183,8 +183,15 @@ impl SourceAccess for StagedImportAccess {
 
 /// Wrap a source's access so a mixed staging/device import can read both
 /// kinds of backing (see [`StagedImportAccess`]).
-pub(crate) fn staged_import_access(device: Arc<dyn SourceAccess>) -> Arc<dyn SourceAccess> {
+pub fn staged_import_access(device: Arc<dyn SourceAccess>) -> Arc<dyn SourceAccess> {
     Arc::new(StagedImportAccess { device })
+}
+
+/// Directories first, then files, each case-insensitively ordered — the
+/// ordering contract documented on [`SourceAccess`].
+pub(crate) fn sort_source_entries(mut entries: Vec<SourceDirEntry>) -> Vec<SourceDirEntry> {
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    entries
 }
 
 impl SourceAccess for PathSource {
@@ -229,12 +236,7 @@ impl SourceAccess for PathSource {
                 name,
             });
         }
-        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        });
-        Ok(entries)
+        Ok(sort_source_entries(entries))
     }
 
     fn read_file(
@@ -388,7 +390,7 @@ pub(crate) fn merge_folder_entries(
 
 /// Resolve symlinks so a source keeps working regardless of how the user
 /// picked the folder. Falls back to the raw path when resolution fails.
-pub(crate) fn canonical_folder(folder: &Path) -> PathBuf {
+pub fn canonical_folder(folder: &Path) -> PathBuf {
     match std::fs::canonicalize(folder) {
         Ok(canonical) => strip_windows_verbatim(&canonical),
         Err(_) => folder.to_path_buf(),

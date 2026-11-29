@@ -89,4 +89,8 @@ fn compile_windows_icon(icon: &str) {
 }
 
 #[cfg(not(windows))]
-fn compile_windows_icon(_icon: &str) {}
+fn compile_windows_icon(icon: &str) {
+    println!(
+        "cargo:warning=skipping Windows icon embedding ({icon}) when cross-compiling from a non-Windows host"
+    );
+}

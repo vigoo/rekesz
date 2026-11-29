@@ -8,19 +8,11 @@
 //! duplicates, destinations, and the copy job never learn scanners exist.
 
 pub mod discover;
-// The client is a complete unit ahead of its in-app consumer (the scan
-// panel lands in Stage 3); until then only the tests and the
-// `scanner-probe` bin drive it, which the main build sees as dead code.
-#[allow(dead_code)]
 pub mod escl;
-// Push scan (Epson NetScanMonitor) lands per scanner-push-scan-plan.md; the
-// wire codec ships first for the scanner-probe dialect probe, the rest of
-// the module follows in later stages and is dead code until then.
-#[allow(dead_code)]
 pub mod push;
 
-#[cfg(test)]
-pub(crate) mod mock;
+#[doc(hidden)]
+pub mod mock;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,12 +36,12 @@ static SESSION_TOKEN: LazyLock<String> = LazyLock::new(|| {
 /// putting mDNS multicast on the network.
 static DAEMON_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-#[cfg(test)]
-pub(crate) fn set_daemon_enabled(enabled: bool) {
+#[doc(hidden)]
+pub fn set_daemon_enabled(enabled: bool) {
     DAEMON_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
 }
 
-pub(crate) fn daemon_enabled() -> bool {
+pub fn daemon_enabled() -> bool {
     DAEMON_ENABLED.load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -66,14 +58,15 @@ pub fn scan_file_name(now: chrono::DateTime<chrono::Local>) -> String {
 /// timestamp name, `-2`/`-3`… suffixed when two scans land in the same
 /// millisecond. Shared by the eSCL scan path and the push-scan session.
 pub fn unique_scan_path(directory: &Path) -> PathBuf {
-    let mut path = directory.join(scan_file_name(chrono::Local::now()));
-    let mut index = 2;
+    let initial = directory.join(scan_file_name(chrono::Local::now()));
+    let base_stem = initial
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "scan".to_owned());
+    let mut path = initial;
+    let mut index = 2_u64;
     while path.exists() {
-        let stem = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "scan".to_owned());
-        path = directory.join(format!("{stem}-{index}.jpg"));
+        path = directory.join(format!("{base_stem}-{index}.jpg"));
         index += 1;
     }
     path
@@ -137,7 +130,7 @@ pub fn prepare_session_dir(session_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn sanitize_key(value: &str) -> String {
+pub fn sanitize_key(value: &str) -> String {
     let sanitized: String = value
         .chars()
         .map(|c| {
@@ -148,10 +141,19 @@ pub(crate) fn sanitize_key(value: &str) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "_".to_owned()
+    let trimmed = sanitized.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "_".to_owned();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+        format!("_{trimmed}")
     } else {
-        sanitized
+        trimmed.to_owned()
     }
 }
 
@@ -176,7 +178,9 @@ impl ScannerProvider {
         if DAEMON_ENABLED.load(std::sync::atomic::Ordering::Acquire) {
             discover::ensure_daemon();
         }
-        let map = discover::SCANNERS.lock().expect("scanner registry lock");
+        let map = discover::SCANNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::collect_from(&map, cache_root)
     }
 

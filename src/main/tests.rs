@@ -603,7 +603,8 @@ fn repeated_throughput_callbacks_rearm_until_the_counter_reaches_zero() {
 
 #[test]
 fn production_maintenance_driver_dispatches_durable_retry_and_reconciles_inventory() {
-    let _ort = face_engine::ORT_TEST_LOCK
+    static ORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    let _ort = ORT_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = tempfile::tempdir().unwrap();
@@ -732,7 +733,7 @@ pub(super) fn gpui_test_config(root: &Path, cache: &Path) -> Config {
             face_workers: 1,
             face_worker_memory_bytes: 512 * 1024 * 1024,
             face_crop_disk_cache: config::FaceCropDiskCachePolicy::default(),
-            face_gpu: config::FaceGpuPolicy::default(),
+            face_gpu: config::FaceGpuPolicy::Off,
             import_recent_sources: Vec::new(),
             import_destination_preset: Default::default(),
             import_include_duplicates: false,
@@ -2038,14 +2039,14 @@ fn gpui_settings_categories_and_search_filter_rows(cx: &mut gpui::TestAppContext
     // the face-analysis setting.
     // The position may be absent on one buffer parity (two-buffer union —
     // design/ui-guidelines.md §6), so query across an extra draw first.
-    let mut face_toggle = cx.debug_bounds("#settings-automatic-face-analysis");
+    let mut face_toggle = cx.debug_bounds("#settings-automatic-face-analysis-disabled");
     for attempt in 0..3 {
         if face_toggle.is_some() {
             break;
         }
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        face_toggle = cx.debug_bounds("#settings-automatic-face-analysis");
+        face_toggle = cx.debug_bounds("#settings-automatic-face-analysis-disabled");
         assert!(attempt < 2, "face row bounds never appeared under search");
     }
     if let Some(face_toggle) = face_toggle {
@@ -2092,8 +2093,10 @@ fn gpui_settings_dialog_cancels_and_saves_painted_control_changes(cx: &mut gpui:
     let import_page = cx.debug_bounds("#settings-category-import").unwrap();
     cx.simulate_click(import_page.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    let pair = cx.debug_bounds("#settings-pair-preference").unwrap();
-    cx.simulate_click(pair.center(), gpui::Modifiers::none());
+    assert!(cx.debug_bounds("#settings-pair-preference").is_some());
+    assert!(cx.debug_bounds("#settings-pair-preference-raw").is_some());
+    let pair_jpeg = cx.debug_bounds("#settings-pair-preference-jpeg").unwrap();
+    cx.simulate_click(pair_jpeg.center(), gpui::Modifiers::none());
     let cancel = cx.debug_bounds("#settings-cancel").unwrap();
     cx.simulate_click(cancel.center(), gpui::Modifiers::none());
     assert_eq!(
@@ -2119,13 +2122,15 @@ fn gpui_settings_dialog_cancels_and_saves_painted_control_changes(cx: &mut gpui:
     let import_page = cx.debug_bounds("#settings-category-import").unwrap();
     cx.simulate_click(import_page.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    let pair = cx.debug_bounds("#settings-pair-preference").unwrap();
-    cx.simulate_click(pair.center(), gpui::Modifiers::none());
+    assert!(cx.debug_bounds("#settings-pair-preference").is_some());
+    let pair_jpeg = cx.debug_bounds("#settings-pair-preference-jpeg").unwrap();
+    cx.simulate_click(pair_jpeg.center(), gpui::Modifiers::none());
     let map_page = cx.debug_bounds("#settings-category-map").unwrap();
     cx.simulate_click(map_page.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    let online = cx.debug_bounds("#settings-online-map").unwrap();
-    cx.simulate_click(online.center(), gpui::Modifiers::none());
+    assert!(cx.debug_bounds("#settings-online-map").is_some());
+    let online_enabled = cx.debug_bounds("#settings-online-map-enabled").unwrap();
+    cx.simulate_click(online_enabled.center(), gpui::Modifiers::none());
     let save = cx.debug_bounds("#settings-save").unwrap();
     // The footer must sit INSIDE the dialog panel border (user-reported bug:
     // it floated below the dialog).
@@ -2546,11 +2551,15 @@ fn gpui_mixed_maintenance_rows_keep_recognition_click_index_and_retryable_work(
         });
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
+        let cancelled_before =
+            view.read_with(cx, |view, _| view.recognition_refresh.stats().cancelled);
         let recognition = cx.debug_bounds("#recognition-job-queue-row").unwrap();
         cx.simulate_click(recognition.center(), gpui::Modifiers::none());
         let cancellation_deadline = Instant::now() + scaled_budget(Duration::from_secs(5));
         loop {
             let (others_uncancelled, cancelled, completed) = view.read_with(cx, |view, _| {
+                let snapshot = view.recognition_refresh.snapshot();
+                let stats = view.recognition_refresh.stats();
                 (
                     // Other lanes may legitimately complete under load; the
                     // click-isolation property is that they never get
@@ -2564,13 +2573,9 @@ fn gpui_mixed_maintenance_rows_keep_recognition_click_index_and_retryable_work(
                             .snapshot()
                             .iter()
                             .all(|job| !job.cancelled),
-                    !view.recognition_refresh.snapshot().is_empty()
-                        && view
-                            .recognition_refresh
-                            .snapshot()
-                            .iter()
-                            .all(|job| job.cancelled),
-                    view.recognition_refresh.snapshot().is_empty(),
+                    (!snapshot.is_empty() && snapshot.iter().all(|job| job.cancelled))
+                        || stats.cancelled > cancelled_before,
+                    snapshot.is_empty(),
                 )
             });
             assert!(
@@ -9249,4 +9254,212 @@ fn gpui_person_card_click_browses_the_grid(cx: &mut gpui::TestAppContext) {
         assert_eq!(view.directory_view_mode, DirectoryViewMode::Grid);
     });
     assert!(cx.debug_bounds("#header-person").is_some());
+}
+
+#[gpui::test]
+fn gpui_settings_cancel_discards_map_changes_and_escape_closes_dialogs(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = gpui_test_config(root.path(), cache.path());
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+    let root_row = cx.debug_bounds("#directory-0").unwrap();
+    cx.simulate_click(root_row.center(), gpui::Modifiers::none());
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let map_page = cx.debug_bounds("#settings-category-map").unwrap();
+    cx.simulate_click(map_page.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#settings-online-map").is_some());
+    let online_enabled = cx.debug_bounds("#settings-online-map-enabled").unwrap();
+    cx.simulate_click(online_enabled.center(), gpui::Modifiers::none());
+    assert!(
+        cx.debug_bounds("#settings-map-switcher-placement")
+            .is_some()
+    );
+    let switcher_floating = cx
+        .debug_bounds("#settings-map-switcher-placement-floating")
+        .unwrap();
+    cx.simulate_click(switcher_floating.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    // Plain `d` behind the modal must not toggle developed mode.
+    let developed_before = view.read_with(&*cx, |view, _| view.developed);
+    cx.simulate_keystrokes("d");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.developed),
+        developed_before
+    );
+
+    // Pressing Escape must cancel Settings and discard draft map changes.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(&*cx, |view, _| {
+        assert!(view.settings_draft.is_none());
+        assert_eq!(
+            view.settings.online_map_permission,
+            config.settings.online_map_permission
+        );
+        assert_eq!(
+            view.settings.map_switcher_placement,
+            config.settings.map_switcher_placement
+        );
+    });
+
+    // Opening Cache Statistics and pressing Escape must dismiss it cleanly.
+    cx.dispatch_action(OpenCacheStatistics);
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |view, _| view.show_cache_statistics));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |view, _| !view.show_cache_statistics));
+}
+
+#[gpui::test]
+fn gpui_settings_segmented_pairs_number_selectors_and_floating_switcher_centering(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.map_switcher_placement = config::MapSwitcherPlacement::Floating;
+    config.settings.job_parallelism = 4;
+    config.settings.face_workers = 1;
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+
+    // Floating switcher buttons must be centered horizontally inside the
+    // full-width wrapper rather than left-aligned starting at 50%.
+    let wrapper = cx.debug_bounds("#floating-view-switcher").unwrap();
+    let grid_btn = cx.debug_bounds("#floating-grid-view").unwrap();
+    let people_btn = cx.debug_bounds("#floating-people-view").unwrap();
+    let group_center_x = (grid_btn.left() + people_btn.right()) / 2.0;
+    let wrapper_center_x = (wrapper.left() + wrapper.right()) / 2.0;
+    assert!(
+        (group_center_x - wrapper_center_x).abs() < px(4.0),
+        "floating switcher should be centered: group_center={group_center_x:?}, wrapper_center={wrapper_center_x:?}"
+    );
+
+    // Open Settings -> Faces and verify segmented toggle idempotence and
+    // kebab-case number-row selectors.
+    let root_row = cx.debug_bounds("#directory-0").unwrap();
+    cx.simulate_click(root_row.center(), gpui::Modifiers::none());
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let faces_page = cx.debug_bounds("#settings-category-faces").unwrap();
+    cx.simulate_click(faces_page.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    let enabled_btn = cx
+        .debug_bounds("#settings-automatic-face-analysis-enabled")
+        .unwrap();
+    let disabled_btn = cx
+        .debug_bounds("#settings-automatic-face-analysis-disabled")
+        .unwrap();
+    // Clicking Enabled twice must stay true (segmented pair, not cycling pill).
+    cx.simulate_click(enabled_btn.center(), gpui::Modifiers::none());
+    cx.simulate_click(enabled_btn.center(), gpui::Modifiers::none());
+    assert!(view.read_with(&*cx, |v, _| {
+        v.settings_draft.as_ref().unwrap().automatic_face_analysis
+    }));
+    // Clicking Disabled switches to false and stays false on repeat click.
+    cx.simulate_click(disabled_btn.center(), gpui::Modifiers::none());
+    cx.simulate_click(disabled_btn.center(), gpui::Modifiers::none());
+    assert!(!view.read_with(&*cx, |v, _| {
+        v.settings_draft.as_ref().unwrap().automatic_face_analysis
+    }));
+
+    // Face-crop disk cache segmented pair must switch cleanly between both modes.
+    let disk_btn = cx
+        .debug_bounds("#settings-face-crop-disk-cache-disk")
+        .unwrap();
+    let memory_btn = cx
+        .debug_bounds("#settings-face-crop-disk-cache-memory")
+        .unwrap();
+    cx.simulate_click(disk_btn.center(), gpui::Modifiers::none());
+    assert_eq!(
+        view.read_with(&*cx, |v, _| {
+            v.settings_draft.as_ref().unwrap().face_crop_disk_cache
+        }),
+        config::FaceCropDiskCachePolicy::Disk
+    );
+    cx.simulate_click(memory_btn.center(), gpui::Modifiers::none());
+    assert_eq!(
+        view.read_with(&*cx, |v, _| {
+            v.settings_draft.as_ref().unwrap().face_crop_disk_cache
+        }),
+        config::FaceCropDiskCachePolicy::MemoryOnly
+    );
+
+    // Kebab-case number row buttons must strictly increment and decrement.
+    let before_workers =
+        view.read_with(&*cx, |v, _| v.settings_draft.as_ref().unwrap().face_workers);
+    let plus = cx.debug_bounds("#settings-plus-face-workers").unwrap();
+    let minus = cx.debug_bounds("#settings-minus-face-workers").unwrap();
+    cx.simulate_click(plus.center(), gpui::Modifiers::none());
+    let after_plus = view.read_with(&*cx, |v, _| v.settings_draft.as_ref().unwrap().face_workers);
+    assert_eq!(after_plus, before_workers + 1);
+    cx.simulate_click(minus.center(), gpui::Modifiers::none());
+    let after_minus = view.read_with(&*cx, |v, _| v.settings_draft.as_ref().unwrap().face_workers);
+    assert_eq!(after_minus, before_workers);
+
+    // Cancelling Settings must clear settings_search so reopening starts fresh.
+    view.update(&mut *cx, |v, cx| {
+        v.settings_search = "face".to_owned();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let cancel = cx.debug_bounds("#settings-cancel").unwrap();
+    cx.simulate_click(cancel.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.settings_search.is_empty()));
+}
+
+#[test]
+fn scrollbar_thumb_geometry_handles_short_and_empty_viewports_without_panicking() {
+    assert_eq!(
+        scrollbar::compute_thumb_geometry(px(0.0), px(100.0), px(0.0)),
+        None
+    );
+    assert_eq!(
+        scrollbar::compute_thumb_geometry(px(100.0), px(0.0), px(0.0)),
+        None
+    );
+    // Viewport shorter than MIN_THUMB_HEIGHT (28px) must clamp safely without panicking.
+    let (thumb_h, thumb_top, travel) =
+        scrollbar::compute_thumb_geometry(px(12.0), px(200.0), px(-100.0)).unwrap();
+    assert_eq!(thumb_h, px(12.0));
+    assert_eq!(travel, px(0.0));
+    assert_eq!(thumb_top, px(0.0));
+    // Normal viewport geometry stays in bounds.
+    let (thumb_h, thumb_top, travel) =
+        scrollbar::compute_thumb_geometry(px(200.0), px(600.0), px(-300.0)).unwrap();
+    assert_eq!(thumb_h, px(50.0));
+    assert_eq!(travel, px(150.0));
+    assert_eq!(thumb_top, px(75.0));
+}
+
+#[gpui::test]
+fn gpui_floating_switcher_hidden_in_import_mode(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.map_switcher_placement = config::MapSwitcherPlacement::Floating;
+    let (_view, cx) = cx.add_window_view(|_, cx| {
+        let mut browser = PictureBrowser::new(&config, cx);
+        browser.directory_view_mode = DirectoryViewMode::Import;
+        browser
+    });
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+    // Fresh window started in Import mode: floating switcher must never render.
+    assert!(cx.debug_bounds("#floating-view-switcher").is_none());
 }

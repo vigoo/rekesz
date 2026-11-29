@@ -7,3 +7,10 @@ __pycache__/
 
 # Screenshot tour captures contain personal photos and names; keep them local.
 /design/screenshots/
+
+# Local coding-agent workspace and working planning/scratch notes.
+/.zcode/
+/.zcodeignore
+/*-plan.md
+/image-rendering-investigation.md
+/test/IMG_0052.CR3.pp3

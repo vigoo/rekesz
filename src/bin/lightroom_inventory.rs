@@ -18,6 +18,7 @@ use serde::Serialize;
 
 const DEFAULT_CATALOG_DIR: &str = "./Lightroom";
 const TOP_VALUES: usize = 12;
+const MAX_LUA_TABLE_DEPTH: usize = 64;
 
 #[derive(Debug)]
 struct Args {
@@ -236,7 +237,7 @@ fn inventory(
     connection.execute_batch("PRAGMA query_only = ON;")?;
 
     let (images, root_files, virtual_copies) = connection.query_row(
-        "SELECT count(*), count(DISTINCT rootFile), sum(masterImage IS NOT NULL) FROM Adobe_images",
+        "SELECT count(*), count(DISTINCT rootFile), coalesce(sum(masterImage IS NOT NULL), 0) FROM Adobe_images",
         [],
         |row| {
             Ok((
@@ -422,6 +423,18 @@ fn flatten_value(
     value: &DevelopValue,
     properties: &mut BTreeMap<String, PropertyAccumulator>,
 ) {
+    flatten_value_depth(prefix, value, properties, 0);
+}
+
+fn flatten_value_depth(
+    prefix: &str,
+    value: &DevelopValue,
+    properties: &mut BTreeMap<String, PropertyAccumulator>,
+    depth: usize,
+) {
+    if depth >= MAX_LUA_TABLE_DEPTH {
+        return;
+    }
     let DevelopValue::Table(entries) = value else {
         return;
     };
@@ -434,7 +447,7 @@ fn flatten_value(
         };
         properties.entry(name.clone()).or_default().observe(child);
         if matches!(child, DevelopValue::Table(_)) {
-            flatten_value(&name, child, properties);
+            flatten_value_depth(&name, child, properties, depth + 1);
         }
     }
 }
@@ -454,6 +467,7 @@ fn sorted_counts<T: IntoIterator<Item = (String, u64)>>(values: T) -> Vec<ValueC
 struct Parser<'a> {
     input: &'a [u8],
     offset: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -461,6 +475,7 @@ impl<'a> Parser<'a> {
         Self {
             input: input.as_bytes(),
             offset: 0,
+            depth: 0,
         }
     }
 
@@ -494,6 +509,19 @@ impl<'a> Parser<'a> {
     }
 
     fn table(&mut self) -> Result<DevelopValue> {
+        if self.depth >= MAX_LUA_TABLE_DEPTH {
+            bail!(
+                "Lua table nesting depth exceeds maximum of {MAX_LUA_TABLE_DEPTH} at byte {}",
+                self.offset
+            );
+        }
+        self.depth += 1;
+        let result = self.table_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn table_inner(&mut self) -> Result<DevelopValue> {
         self.expect(b'{')?;
         let mut values = Vec::new();
         loop {

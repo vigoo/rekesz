@@ -27,11 +27,11 @@ pub struct DirectoryScanner {
 struct ScannerState {
     available: usize,
     next_sequence: u64,
-    waiters: HashMap<PathBuf, ScanWaiter>,
+    waiters: HashMap<u64, ScanWaiter>,
 }
 
-#[derive(Clone, Copy)]
 struct ScanWaiter {
+    path: PathBuf,
     priority: DirectoryScanPriority,
     sequence: u64,
 }
@@ -74,8 +74,14 @@ impl DirectoryScanner {
     pub fn promote(&self, path: &Path, priority: DirectoryScanPriority) {
         let (lock, wake) = &*self.permits;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(waiter) = state.waiters.get_mut(path) {
-            waiter.priority = waiter.priority.max(priority);
+        let mut promoted = false;
+        for waiter in state.waiters.values_mut() {
+            if waiter.path == path {
+                waiter.priority = waiter.priority.max(priority);
+                promoted = true;
+            }
+        }
+        if promoted {
             wake.notify_all();
         }
     }
@@ -90,18 +96,23 @@ impl DirectoryScanner {
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = state.next_sequence;
         state.next_sequence += 1;
-        state
-            .waiters
-            .insert(path.to_path_buf(), ScanWaiter { priority, sequence });
+        state.waiters.insert(
+            sequence,
+            ScanWaiter {
+                path: path.to_path_buf(),
+                priority,
+                sequence,
+            },
+        );
         loop {
             let next = state
                 .waiters
                 .iter()
                 .max_by_key(|(_, waiter)| (waiter.priority, Reverse(waiter.sequence)))
-                .map(|(path, _)| path.as_path());
+                .map(|(seq, _)| *seq);
             let effective_priority = state
                 .waiters
-                .get(path)
+                .get(&sequence)
                 .map(|waiter| waiter.priority)
                 .unwrap_or(priority);
             // Keep one slot available for a newly selected directory whenever
@@ -114,8 +125,8 @@ impl DirectoryScanner {
                     state.available > usize::from(self.capacity > 1)
                 }
             };
-            if has_capacity && next == Some(path) {
-                state.waiters.remove(path);
+            if has_capacity && next == Some(sequence) {
+                state.waiters.remove(&sequence);
                 state.available -= 1;
                 break;
             }
@@ -138,7 +149,7 @@ impl DirectoryScanner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct NodeId(pub(crate) usize);
+pub struct NodeId(pub usize);
 
 pub struct DirectoryModel {
     nodes: Vec<DirectoryNode>,
@@ -177,7 +188,7 @@ pub struct LoadedDirectory {
     /// Set when the capture-time ordering differs from the on-disk order and
     /// the header's "order by capture time" offer is live. `pub(crate)` so
     /// UI tests can seed it deterministically.
-    pub(crate) pending_capture_order: Option<Vec<PathBuf>>,
+    pub pending_capture_order: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -514,7 +525,7 @@ impl DirectoryModel {
         true
     }
 
-    pub(crate) fn loaded_mut(&mut self, id: NodeId) -> Option<&mut LoadedDirectory> {
+    pub fn loaded_mut(&mut self, id: NodeId) -> Option<&mut LoadedDirectory> {
         match &mut self.nodes[id.0].contents {
             DirectoryContents::Loaded(contents) => Some(contents),
             _ => None,
@@ -629,7 +640,19 @@ pub fn scan_library_inventory_with_progress(
         {
             continue;
         }
-        let scan = scan_directory(&directory, pair_preference)?;
+        let scan = match scan_directory(&directory, pair_preference) {
+            Ok(scan) => scan,
+            Err(error)
+                if directory != root
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         images.extend(scan.images);
         pending.extend(scan.directories.into_iter().filter(|child| {
             !hidden_subtrees
@@ -647,13 +670,17 @@ fn deduplicate_cr3_jpeg_pairs(
     paths: Vec<PathBuf>,
     preference: RawJpegPreference,
 ) -> (Vec<PathBuf>, HashMap<PathBuf, PathBuf>) {
-    let mut by_stem: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut by_stem: HashMap<Vec<u8>, Vec<PathBuf>> = HashMap::new();
     for path in paths {
-        let stem = path
-            .file_stem()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .to_lowercase();
+        let stem_os = path.file_stem().unwrap_or(path.as_os_str());
+        let stem = match stem_os.to_str() {
+            Some(valid) => valid.to_lowercase().into_bytes(),
+            None => stem_os
+                .as_encoded_bytes()
+                .iter()
+                .map(|byte| byte.to_ascii_lowercase())
+                .collect(),
+        };
         by_stem.entry(stem).or_default().push(path);
     }
 
@@ -721,7 +748,7 @@ fn has_extension(path: &Path, expected: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn is_supported_image(path: &Path) -> bool {
+pub fn is_supported_image(path: &Path) -> bool {
     image::ImageFormat::from_path(path).is_ok()
         || crate::formats::is_raw(path)
         || crate::formats::is_heif(path)
@@ -734,7 +761,7 @@ fn sort_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-pub(crate) fn sort_metadata(metadata: &mut [ImageOrderingMetadata]) {
+pub fn sort_metadata(metadata: &mut [ImageOrderingMetadata]) {
     metadata.sort_by_cached_key(|entry| {
         (
             entry.capture_time.or(entry.fallback_time).is_none(),

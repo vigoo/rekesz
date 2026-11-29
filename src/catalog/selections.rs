@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
 
 use super::{
     catalog_dir, catalog_path, decode_relative_path, encode_relative_path, initialize_schema,
@@ -37,10 +37,7 @@ pub fn load_album_selections(root: &Path) -> Result<BTreeMap<PathBuf, Vec<AlbumS
     if !path.is_file() {
         return Ok(BTreeMap::new());
     }
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let connection = super::open_catalog_reader(&path)?;
     validate_schema(&connection)?;
     let mut query = connection.prepare(
         "SELECT s.directory_relative_path, s.name, s.created_at, m.asset_relative_path
@@ -111,10 +108,10 @@ pub(crate) fn save_album_selections_with_busy_timeout(
     let relative_dir = relative_album_path(root, dir)?;
     let directory = catalog_dir(root);
     std::fs::create_dir_all(&directory)?;
-    let mut connection = Connection::open(catalog_path(root))?;
-    connection.busy_timeout(busy_timeout)?;
+    let mut connection = super::open_catalog_writer(&catalog_path(root), busy_timeout)?;
     initialize_schema(&mut connection)?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let encoded_dir = encode_relative_path(&relative_dir)?;
     // Members are deleted explicitly: PRAGMA foreign_keys=ON is per-connection,
     // so the cascade must never be load-bearing.

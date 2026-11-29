@@ -16,7 +16,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ImportReport, decode_relative_path, encode_relative_path, resolve_relative_source, scope_key,
+    ImportReport, begin_people_summary_bulk, decode_relative_path, encode_relative_path,
+    finish_people_summary_bulk, resolve_relative_source, scope_key,
 };
 
 /// A deterministic pose score for the five SFace landmarks (eyes, nose, mouth
@@ -165,7 +166,6 @@ impl FaceAssignmentKind {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceRecord {
     pub id: i64,
@@ -177,7 +177,6 @@ pub struct FaceRecord {
     pub cluster: Option<String>,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PersonRecord {
     pub id: i64,
@@ -320,7 +319,6 @@ pub struct RetryFailedResult {
     pub recognition_jobs: u64,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceAssignment {
     pub face_id: i64,
@@ -330,7 +328,6 @@ pub struct FaceAssignment {
     pub confidence: Option<f32>,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeopleCatalog {
     pub people: Vec<PersonRecord>,
@@ -918,7 +915,6 @@ pub fn load(root: &Path) -> Result<PeopleCatalog> {
     Ok(catalog)
 }
 
-#[cfg(test)]
 pub fn list_people_page(
     root: &Path,
     subtree: Option<&Path>,
@@ -928,7 +924,6 @@ pub fn list_people_page(
     list_people_page_sorted(root, subtree, PeopleSort::Name, offset, limit)
 }
 
-#[cfg(test)]
 pub fn list_people_page_sorted(
     root: &Path,
     subtree: Option<&Path>,
@@ -989,7 +984,6 @@ pub fn list_fresh_people_page_with_authoritative_reads_denied(root: &Path) -> Re
     last.context("authorizer overview matrix was empty")
 }
 
-#[cfg(test)]
 pub fn rebuild_people_summary(root: &Path, cancelled: Arc<AtomicBool>) -> Result<u64> {
     if cancelled.load(Ordering::Acquire) {
         return Err(crate::scheduler::MaintenanceYield("People summary rebuild cancelled").into());
@@ -1589,29 +1583,33 @@ fn gc_people_summary_epochs(
         "people_scope_faces",
         "asset_scope_ancestors",
     ] {
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                bail!("People summary cleanup cancelled");
-            }
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = transaction.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE rowid IN (
-                       SELECT rowid FROM {table} WHERE build_epoch<>?1
-                         AND build_epoch NOT IN (
-                           SELECT claimed_epoch FROM people_summary_rebuild_queue
-                            WHERE status='running' AND claimed_epoch IS NOT NULL)
-                       LIMIT 500)"
-                ),
-                [keep_epoch],
-            )?;
-            transaction.commit()?;
-            if let Some(checkpoint) = checkpoint {
-                checkpoint();
-            }
-            if deleted < 500 {
-                break;
+        // Split `build_epoch <> ?1` into `< ?1` and `> ?1` so SQLite uses an
+        // indexed range scan on the leading `build_epoch` primary-key column.
+        for comparator in ["<", ">"] {
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    bail!("People summary cleanup cancelled");
+                }
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let deleted = transaction.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE rowid IN (
+                           SELECT rowid FROM {table} WHERE build_epoch {comparator} ?1
+                             AND build_epoch NOT IN (
+                               SELECT claimed_epoch FROM people_summary_rebuild_queue
+                                WHERE status='running' AND claimed_epoch IS NOT NULL)
+                           LIMIT 500)"
+                    ),
+                    [keep_epoch],
+                )?;
+                transaction.commit()?;
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint();
+                }
+                if deleted < 500 {
+                    break;
+                }
             }
         }
     }
@@ -2040,7 +2038,6 @@ fn list_people_summary_page(
         analysis_errors: errors as u64,
     })
 }
-#[cfg(test)]
 pub fn list_person_faces_page(
     root: &Path,
     person_id: i64,
@@ -2471,8 +2468,9 @@ fn restore_local_face_state(
     )?;
     for (person_id, kind, confidence) in &state.assignments {
         transaction.execute(
-            "INSERT INTO face_assignments(face_id, person_id, kind, provenance, confidence, updated_at)
-             VALUES(?1, ?2, ?3, 'rekesz', ?4, datetime('now'))",
+            "INSERT OR IGNORE INTO face_assignments(face_id, person_id, kind, provenance, confidence, updated_at)
+             SELECT ?1, ?2, ?3, 'rekesz', ?4, datetime('now')
+             WHERE EXISTS (SELECT 1 FROM people WHERE id=?2)",
             params![face_id, person_id, kind, confidence],
         )?;
     }
@@ -2695,8 +2693,9 @@ pub fn create_person_from_faces(root: &Path, name: &str, face_ids: &[i64]) -> Re
     let name = validated_person_name(name)?;
     let face_ids = validated_face_selection(face_ids)?;
     let mut connection = writable_connection(root)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_faces(&transaction, &face_ids)?;
+    begin_people_summary_bulk(&transaction)?;
     transaction.execute(
         "INSERT INTO people(display_name, locally_renamed, created_at, updated_at)
          VALUES(?1, 1, datetime('now'), datetime('now'))",
@@ -2714,6 +2713,7 @@ pub fn create_person_from_faces(root: &Path, name: &str, face_ids: &[i64]) -> Re
         )?;
     }
     refresh_recognition_models(&transaction, &[person_id], &face_ids)?;
+    finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
     Ok(person_id)
 }
@@ -2721,9 +2721,10 @@ pub fn create_person_from_faces(root: &Path, name: &str, face_ids: &[i64]) -> Re
 pub fn assign_faces_to_person(root: &Path, person_id: i64, face_ids: &[i64]) -> Result<()> {
     let face_ids = validated_face_selection(face_ids)?;
     let mut connection = writable_connection(root)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_people(&transaction, &[person_id])?;
     validate_faces(&transaction, &face_ids)?;
+    begin_people_summary_bulk(&transaction)?;
     for face_id in &face_ids {
         apply_decision(
             &transaction,
@@ -2735,6 +2736,7 @@ pub fn assign_faces_to_person(root: &Path, person_id: i64, face_ids: &[i64]) -> 
         )?;
     }
     refresh_recognition_models(&transaction, &[person_id], &face_ids)?;
+    finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
     Ok(())
 }
@@ -2817,8 +2819,9 @@ pub fn merge_people(root: &Path, source_person_id: i64, target_person_id: i64) -
         bail!("cannot merge a person into itself");
     }
     let mut connection = writable_connection(root)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_people(&transaction, &[source_person_id, target_person_id])?;
+    begin_people_summary_bulk(&transaction)?;
     let affected_faces = {
         let mut query = transaction
             .prepare("SELECT DISTINCT face_id FROM face_assignments WHERE person_id IN (?1, ?2)")?;
@@ -2828,16 +2831,32 @@ pub fn merge_people(root: &Path, source_person_id: i64, target_person_id: i64) -
             })?
             .collect::<rusqlite::Result<Vec<i64>>>()?
     };
+    // Update assignments in place rather than INSERT OR IGNORE + DELETE: the
+    // partial unique index `one_local_confirmation_per_face` keys on `face_id`
+    // alone, so an INSERT while the source row still exists silently drops
+    // every locally confirmed face belonging to `source_person_id`.
     transaction.execute(
-        "INSERT OR IGNORE INTO face_assignments(face_id, person_id, kind, provenance,
-                                                confidence, updated_at)
-         SELECT face_id, ?2, kind, provenance, confidence, datetime('now')
-         FROM face_assignments WHERE person_id=?1",
+        "UPDATE OR IGNORE face_assignments
+         SET person_id=?2, updated_at=datetime('now')
+         WHERE person_id=?1",
         params![source_person_id, target_person_id],
     )?;
     transaction.execute(
         "DELETE FROM face_assignments WHERE person_id=?1",
         [source_person_id],
+    )?;
+    // If a face was confirmed on one side of the merge and locally rejected on
+    // the other, the confirmation wins and the stale rejection is cleared.
+    transaction.execute(
+        "DELETE FROM face_assignments
+         WHERE person_id=?1 AND kind='rejected' AND provenance='rekesz'
+           AND EXISTS (
+               SELECT 1 FROM face_assignments confirmed
+               WHERE confirmed.face_id=face_assignments.face_id
+                 AND confirmed.person_id=?1
+                 AND confirmed.kind='confirmed' AND confirmed.provenance='rekesz'
+           )",
+        [target_person_id],
     )?;
     transaction.execute(
         "UPDATE OR IGNORE external_people SET person_id=?2 WHERE person_id=?1",
@@ -2857,13 +2876,79 @@ pub fn merge_people(root: &Path, source_person_id: i64, target_person_id: i64) -
              updated_at=datetime('now') WHERE id=?2",
         params![source_person_id, target_person_id],
     )?;
+    remap_decision_journal_person(&transaction, source_person_id, target_person_id)?;
     transaction.execute("DELETE FROM people WHERE id=?1", [source_person_id])?;
     refresh_recognition_models(
         &transaction,
         &[source_person_id, target_person_id],
         &affected_faces,
     )?;
+    finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn remap_decision_journal_person(
+    transaction: &Transaction<'_>,
+    source_person_id: i64,
+    target_person_id: i64,
+) -> Result<()> {
+    transaction.execute(
+        "UPDATE face_decision_journal SET person_id=?2 WHERE person_id=?1",
+        params![source_person_id, target_person_id],
+    )?;
+    let entries = {
+        let mut query = transaction.prepare(
+            "SELECT id, previous_state FROM face_decision_journal WHERE previous_state IS NOT NULL",
+        )?;
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, raw) in entries {
+        let Ok(mut state) = serde_json::from_str::<LocalFaceState>(&raw) else {
+            continue;
+        };
+        let mut changed = false;
+        for (person_id, _, _) in &mut state.assignments {
+            if *person_id == source_person_id {
+                *person_id = target_person_id;
+                changed = true;
+            }
+        }
+        for (person_id, _, _) in &mut state.representatives {
+            if *person_id == source_person_id {
+                *person_id = target_person_id;
+                changed = true;
+            }
+        }
+        if changed {
+            let has_target_confirmation = state
+                .assignments
+                .iter()
+                .any(|(person_id, kind, _)| *person_id == target_person_id && kind == "confirmed");
+            if has_target_confirmation {
+                state.assignments.retain(|(person_id, kind, _)| {
+                    !(*person_id == target_person_id && kind == "rejected")
+                });
+            }
+            let mut seen = BTreeSet::new();
+            state
+                .assignments
+                .retain(|(person_id, kind, _)| seen.insert((*person_id, kind.clone())));
+            let mut seen_rep = BTreeSet::new();
+            state
+                .representatives
+                .retain(|(person_id, _, _)| seen_rep.insert(*person_id));
+            let updated = serde_json::to_string(&state)?;
+            transaction.execute(
+                "UPDATE face_decision_journal SET previous_state=?2 WHERE id=?1",
+                params![id, updated],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -2878,9 +2963,10 @@ pub fn move_confirmed_faces(
     }
     let face_ids = validated_face_selection(face_ids)?;
     let mut connection = writable_connection(root)?;
-    let transaction = connection.transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_people(&transaction, &[source_person_id, target_person_id])?;
     validate_faces(&transaction, &face_ids)?;
+    begin_people_summary_bulk(&transaction)?;
     for face_id in &face_ids {
         let confirmed: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM effective_face_assignments
@@ -2909,29 +2995,33 @@ pub fn move_confirmed_faces(
         &[source_person_id, target_person_id],
         &face_ids,
     )?;
+    finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
     Ok(())
 }
 
 pub fn choose_person_representative(root: &Path, person_id: i64, face_id: i64) -> Result<()> {
-    let connection = writable_connection(root)?;
-    let confirmed: bool = connection.query_row(
+    let mut connection = writable_connection(root)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let confirmed: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM effective_face_assignments assignment
                        JOIN faces face ON face.id=assignment.face_id
                        WHERE assignment.person_id=?1 AND assignment.face_id=?2
                          AND assignment.kind='confirmed' AND face.ignored=0
-                         AND face.locally_ignored=0)",
+                         AND face.locally_ignored=0
+                         AND (face.right - face.left) * (face.bottom - face.top) >= 0.0025)",
         params![person_id, face_id],
         |row| row.get(0),
     )?;
     if !confirmed {
         bail!("face {face_id} is not an available confirmation for person {person_id}");
     }
-    connection.execute(
+    transaction.execute(
         "UPDATE people SET representative_face_id=?2, representative_is_manual=1,
                            updated_at=datetime('now') WHERE id=?1",
         params![person_id, face_id],
     )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -3330,12 +3420,10 @@ fn writable_connection(root: &Path) -> Result<Connection> {
     if !path.is_file() {
         bail!("Rekesz catalog does not exist");
     }
-    let connection = Connection::open(path)?;
     // Interactive People edits should wait out bounded maintenance writes
     // instead of surfacing a transient "database is locked" error.
-    connection.busy_timeout(Duration::from_secs(30))?;
+    let connection = super::open_catalog_writer(&path, Duration::from_secs(30))?;
     super::validate_schema(&connection)?;
-    connection.execute("PRAGMA foreign_keys=ON", [])?;
     Ok(connection)
 }
 

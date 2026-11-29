@@ -23,6 +23,11 @@ pub(super) fn output(image: DynamicImage, plan: ResizePlan) -> DynamicImage {
             max_width,
             max_height,
             ..
+        } if image.width() <= max_width && image.height() <= max_height => image,
+        ResizePlan::Derivative {
+            max_width,
+            max_height,
+            ..
         } => image.thumbnail(max_width, max_height),
     }
 }

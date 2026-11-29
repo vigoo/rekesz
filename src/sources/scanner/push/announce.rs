@@ -66,20 +66,22 @@ pub fn parse_announcement(data: &[u8], source: IpAddr) -> Option<Announcement> {
 /// PID record scan over the whole packet (the reference regexes the whole
 /// buffer, tolerating walk aborts): `PID 1157` → "1157", hex-validated.
 fn extract_pid(data: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(data);
+    let needle = b"PID ";
     let mut search = 0;
-    while let Some(found) = text[search..].find("PID ") {
-        let start = search + found + "PID ".len();
-        if start + 4 <= text.len() {
-            let id = &text[start..start + 4];
-            if id.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(id.to_string());
-            }
+    while search + needle.len() + 4 <= data.len() {
+        let Some(rel) = data[search..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
+        let start = search + rel + needle.len();
+        if let Some(id) = data.get(start..start + 4)
+            && id.iter().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return std::str::from_utf8(id).ok().map(str::to_owned);
         }
         search = start.max(search + 1);
-        if search >= text.len() {
-            break;
-        }
     }
     None
 }
@@ -93,10 +95,10 @@ fn walk_records(data: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let service_len = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
-    let mut offset = 20 + service_len;
+    let mut offset = 20_usize.checked_add(service_len)?;
     // The service string is NUL-terminated; the records follow it.
     offset = match data.get(offset) {
-        Some(0) => offset + 1,
+        Some(0) => offset.checked_add(1)?,
         _ => return None,
     };
     let mut records = Vec::new();
@@ -104,15 +106,15 @@ fn walk_records(data: &[u8]) -> Option<Vec<String>> {
         if length == 0 {
             break;
         }
-        let start = offset + 1;
-        let end = start + length as usize;
+        let start = offset.checked_add(1)?;
+        let end = start.checked_add(length as usize)?;
         // The record must carry its NUL terminator inside the packet.
         if data.get(end) != Some(&0) {
             return None;
         }
         let text: String = data[start..end].iter().map(|&b| b as char).collect();
         records.push(text);
-        offset = end + 1;
+        offset = end.checked_add(1)?;
     }
     Some(records)
 }
@@ -149,8 +151,10 @@ pub fn build_keepalive(
     requested: &[String],
     values: &KeepaliveValues<'_>,
 ) -> Option<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
     let payload: Vec<String> = requested
         .iter()
+        .filter(|tag| seen.insert(tag.as_str()))
         .filter_map(|tag| {
             let value = match tag.as_str() {
                 "ClientName" => values.client_name.to_string(),
@@ -168,10 +172,11 @@ pub fn build_keepalive(
     }
     let mut string_bytes: Vec<u8> = payload.join(",").into_bytes();
     string_bytes.push(0);
+    let total_len = u8::try_from(20_usize.checked_add(string_bytes.len())?).ok()?;
     let mut packet = vec![0_u8; 20];
     packet[0] = 0x02;
     packet[1] = 0x07;
-    packet[4] = (packet.len() + string_bytes.len()) as u8;
+    packet[4] = total_len;
     packet[11] = seq;
     packet[13] = engine::DESTINATION_ID;
     packet[14] = b'e';
@@ -240,32 +245,29 @@ pub fn run_announce_loop(input: Arc<Mutex<EngineInput>>) {
             Ok(received) => received,
             Err(error) => {
                 trace::slow_event(&format!("push: announcement recv failed: {error}"));
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
         };
         let source = origin.ip();
+        let now = Instant::now();
+        let snapshot = input.lock().map(|input| input.clone());
+        let Ok(input) = snapshot else {
+            return;
+        };
+        if !should_answer(&input, source, now) {
+            continue;
+        }
         let Some(announcement) = parse_announcement(&buffer[..size], source) else {
             trace::event(&format!(
                 "push: unparseable datagram from {source} ({size}B)"
             ));
             continue;
         };
-        let now = Instant::now();
         if !dedupe.first_of_burst(source, announcement.seq, now) {
             trace::event(&format!(
                 "push: announcement repeat from {source} seq {} (deduped)",
                 announcement.seq
-            ));
-            continue;
-        }
-        let snapshot = input.lock().map(|input| input.clone());
-        let Ok(input) = snapshot else {
-            return;
-        };
-        if !should_answer(&input, source, now) {
-            trace::event(&format!(
-                "push: announcement from {source} seq {} pid {:?} (silent: disarmed or unknown device)",
-                announcement.seq, announcement.pid
             ));
             continue;
         }

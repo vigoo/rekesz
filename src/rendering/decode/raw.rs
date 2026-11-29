@@ -74,8 +74,9 @@ fn decode_raw(
     let focal_length = metadata
         .exif
         .focal_length
-        .map(|rational| rational.n as f32 / rational.d.max(1) as f32)
-        .filter(|value| *value > 0.0);
+        .filter(|rational| rational.d > 0)
+        .map(|rational| rational.n as f32 / rational.d as f32)
+        .filter(|value| value.is_finite() && *value > 0.0);
     Ok(DecodedRaw {
         raw,
         orientation,
