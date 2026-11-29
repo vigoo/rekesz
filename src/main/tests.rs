@@ -2415,10 +2415,16 @@ fn gpui_job_queue_paints_and_cancels_people_summary_job(cx: &mut gpui::TestAppCo
     catalog::initialize_test_catalog(root.path()).unwrap();
     let config = gpui_test_config(root.path(), cache.path());
     let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
-    cx.update_entity(&view, |view, cx| {
+    // Hold an RAII foreground activity guard rather than only flipping
+    // `set_foreground_blocked(true)`, because PictureBrowser's initial render
+    // completion resets `foreground_blocked` to false and would otherwise let
+    // the queued maintenance job drain before the click lands on slow CI.
+    let _foreground_gate = view.read_with(cx, |view, _| {
         view.scheduler
             .maintenance_admission()
-            .set_foreground_blocked(true);
+            .begin_foreground_activity()
+    });
+    cx.update_entity(&view, |view, cx| {
         view.show_job_queue = true;
         assert!(
             view.people_summary_rebuild
@@ -2443,10 +2449,16 @@ fn gpui_job_queue_paints_and_cancels_recognition_job(cx: &mut gpui::TestAppConte
     catalog::initialize_test_catalog(root.path()).unwrap();
     let config = gpui_test_config(root.path(), cache.path());
     let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
-    cx.update_entity(&view, |view, cx| {
+    // Hold an RAII foreground activity guard rather than only flipping
+    // `set_foreground_blocked(true)`, because PictureBrowser's initial render
+    // completion resets `foreground_blocked` to false and would otherwise let
+    // the queued maintenance job drain before the click lands on slow CI.
+    let _foreground_gate = view.read_with(cx, |view, _| {
         view.scheduler
             .maintenance_admission()
-            .set_foreground_blocked(true);
+            .begin_foreground_activity()
+    });
+    cx.update_entity(&view, |view, cx| {
         view.show_job_queue = true;
         assert!(
             view.recognition_refresh
@@ -2489,10 +2501,16 @@ fn gpui_mixed_maintenance_rows_keep_recognition_click_index_and_retryable_work(
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
     let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
-    cx.update_entity(&view, |view, cx| {
+    // Hold an RAII foreground activity guard rather than only flipping
+    // `set_foreground_blocked(true)`, because PictureBrowser's initial render
+    // completion resets `foreground_blocked` to false and would otherwise let
+    // the queued maintenance job drain before the click lands on slow CI.
+    let _foreground_gate = view.read_with(cx, |view, _| {
         view.scheduler
             .maintenance_admission()
-            .set_foreground_blocked(true);
+            .begin_foreground_activity()
+    });
+    cx.update_entity(&view, |view, cx| {
         view.show_job_queue = true;
         for job in jobs {
             assert!(view.face_analysis.enqueue(job, 10));

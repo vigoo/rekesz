@@ -7703,9 +7703,47 @@ fn decode_relative_path_rejects_traversal_and_absolute_paths() {
             String::from_utf8_lossy(bad)
         );
     }
-    assert_eq!(decode_relative_path(b"u").unwrap(), PathBuf::new());
+    assert_eq!(decode_relative_path(b"p[]").unwrap(), PathBuf::new());
     assert_eq!(
-        decode_relative_path(b"ualbum/photo.jpg").unwrap(),
-        PathBuf::from("album/photo.jpg")
+        decode_relative_path(br#"p["album","photo.jpg"]"#).unwrap(),
+        PathBuf::from("album").join("photo.jpg")
     );
+    #[cfg(unix)]
+    {
+        assert_eq!(decode_relative_path(b"u").unwrap(), PathBuf::new());
+        assert_eq!(
+            decode_relative_path(b"ualbum/photo.jpg").unwrap(),
+            PathBuf::from("album/photo.jpg")
+        );
+    }
+    #[cfg(windows)]
+    {
+        let encode_wide_tag = |s: &str| {
+            let mut bytes = vec![b'w'];
+            for unit in s.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes
+        };
+        for bad in [
+            "..\\escape.jpg",
+            "C:\\Windows\\win.ini",
+            "a\\..\\b.jpg",
+            "a\0b.jpg",
+            ".",
+        ] {
+            assert!(
+                decode_relative_path(&encode_wide_tag(bad)).is_err(),
+                "expected decode_relative_path to reject {bad:?}"
+            );
+        }
+        assert_eq!(
+            decode_relative_path(&encode_wide_tag("")).unwrap(),
+            PathBuf::new()
+        );
+        assert_eq!(
+            decode_relative_path(&encode_wide_tag("album\\photo.jpg")).unwrap(),
+            PathBuf::from("album").join("photo.jpg")
+        );
+    }
 }
