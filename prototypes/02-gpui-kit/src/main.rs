@@ -51,6 +51,7 @@ struct AlbumNode {
 }
 
 struct GpuiKitProto {
+    main_focus: FocusHandle,
     menu_bar: Entity<AppMenuBar>,
     albums: Vec<AlbumNode>,
     expanded_2026: bool,
@@ -80,6 +81,8 @@ struct GpuiKitProto {
 
 impl GpuiKitProto {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let main_focus = cx.focus_handle();
+        main_focus.focus(window, cx);
         Theme::sync_system_appearance(Some(window), cx);
         cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
@@ -117,6 +120,7 @@ impl GpuiKitProto {
             .collect();
 
         Self {
+            main_focus,
             menu_bar,
             albums: vec![
                 AlbumNode { name: "2025", depth: 0, is_folder: true, count: 18 },
@@ -621,6 +625,7 @@ impl Render for GpuiKitProto {
             .relative()
             .flex()
             .flex_col()
+            .track_focus(&self.main_focus)
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &OpenExport, window, cx| {
@@ -729,7 +734,14 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
-            let build_menus = || {
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let build_app_menus = || {
                 vec![
                     Menu {
                         name: "File".into(),
@@ -750,9 +762,22 @@ fn main() {
                     },
                 ]
             };
-            cx.set_menus(build_menus());
             GlobalState::global_mut(cx)
-                .set_app_menus(build_menus().into_iter().map(Menu::owned).collect());
+                .set_app_menus(build_app_menus().into_iter().map(Menu::owned).collect());
+            let mut os_menus = Vec::new();
+            if cfg!(target_os = "macos") {
+                os_menus.push(Menu {
+                    name: "Rekesz Proto".into(),
+                    items: vec![
+                        MenuItem::os_submenu("Services", SystemMenuType::Services),
+                        MenuItem::separator(),
+                        MenuItem::action("Quit Rekesz Proto", Quit),
+                    ],
+                    disabled: false,
+                });
+            }
+            os_menus.extend(build_app_menus());
+            cx.set_menus(os_menus);
             let bounds = Bounds::centered(None, size(px(1040.0), px(680.0)), cx);
             gpui_kit::open_window(
                 WindowOptions {

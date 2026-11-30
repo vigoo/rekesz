@@ -18,8 +18,8 @@ use std::{
 use gpui::{
     AnyElement, App, Application, Bounds, BoxShadow, ClickEvent, Context, FocusHandle, FontWeight,
     KeyDownEvent, ListSizingBehavior, Menu, MenuItem, MouseButton, MouseDownEvent, RenderImage,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, img, point,
-    prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    SystemMenuType, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    actions, div, img, point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
@@ -78,6 +78,7 @@ struct ContextMenu {
 }
 
 struct PureGpuiProto {
+    main_focus: FocusHandle,
     albums: Vec<AlbumNode>,
     expanded_2026: bool,
     selected_album: usize,
@@ -112,11 +113,14 @@ struct PureGpuiProto {
 }
 
 impl PureGpuiProto {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let main_focus = cx.focus_handle();
+        main_focus.focus(window);
         let thumbs = (0..60)
             .map(|i| (format!("IMG_{:04}.CR3", 1400 + i), make_photo_thumb(i)))
             .collect();
         Self {
+            main_focus,
             albums: vec![
                 AlbumNode { name: "2025", depth: 0, is_folder: true, count: 18 },
                 AlbumNode { name: "2026", depth: 0, is_folder: true, count: 60 },
@@ -165,9 +169,10 @@ impl PureGpuiProto {
         cx.notify();
     }
 
-    fn start_simulated_export(&mut self, cx: &mut Context<Self>) {
+    fn start_simulated_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let total = self.export_count.max(1);
         self.show_export = false;
+        self.main_focus.focus(window);
         self.export_running = true;
         self.export_done = 0;
         self.export_total = total;
@@ -204,15 +209,16 @@ impl PureGpuiProto {
         .detach();
     }
 
-    fn handle_export_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_export_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.show_export = false;
+                self.main_focus.focus(window);
                 cx.notify();
                 return;
             }
             "enter" => {
-                self.start_simulated_export(cx);
+                self.start_simulated_export(window, cx);
                 return;
             }
             "tab" => {
@@ -665,6 +671,7 @@ impl Render for PureGpuiProto {
             .relative()
             .flex()
             .flex_col()
+            .track_focus(&self.main_focus)
             .bg(rgb(CANVAS))
             .text_color(rgb(TEXT))
             .on_action(cx.listener(|this, _: &OpenExport, window, cx| {
@@ -857,8 +864,8 @@ impl PureGpuiProto {
             .items_center()
             .justify_center()
             .track_focus(&self.export_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_export_key(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_export_key(event, window, cx);
                 cx.stop_propagation();
             }))
             .child(
@@ -958,8 +965,9 @@ impl PureGpuiProto {
                                     .border_color(rgb(BORDER_STRONG))
                                     .cursor_pointer()
                                     .child("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_export = false;
+                                        this.main_focus.focus(window);
                                         cx.notify();
                                     })),
                             )
@@ -975,8 +983,8 @@ impl PureGpuiProto {
                                     .text_color(rgb(TEXT_EMPHASIS))
                                     .cursor_pointer()
                                     .child("Export")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_simulated_export(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_simulated_export(window, cx);
                                     })),
                             ),
                     ),
@@ -1074,29 +1082,50 @@ fn make_map_preview() -> Arc<RenderImage> {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        cx.set_menus(vec![
-            Menu {
-                name: "File".into(),
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let mut menus = Vec::new();
+        if cfg!(target_os = "macos") {
+            menus.push(Menu {
+                name: "Rekesz Proto".into(),
                 items: vec![
-                    MenuItem::action("Export…", OpenExport),
-                    MenuItem::action("Quit", Quit),
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Rekesz Proto", Quit),
                 ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Developed / Baseline", ToggleDeveloped),
-                    MenuItem::action("Activity Details", ToggleDetails),
-                ],
-            },
-        ]);
+            });
+        }
+        menus.push(Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("Export…", OpenExport),
+                MenuItem::action("Quit", Quit),
+            ],
+        });
+        menus.push(Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Developed / Baseline", ToggleDeveloped),
+                MenuItem::action("Activity Details", ToggleDetails),
+            ],
+        });
+        cx.set_menus(menus);
         let bounds = Bounds::centered(None, size(px(1040.0), px(680.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Rekesz Prototype — Pure GPUI 0.2.2".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            |_, cx| cx.new(PureGpuiProto::new),
+            |window, cx| cx.new(|cx| PureGpuiProto::new(window, cx)),
         )
         .expect("open window");
         cx.activate(true);

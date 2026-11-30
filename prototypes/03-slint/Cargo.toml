@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-slint = { version="1.19", features=["backend-qt"] }
+slint = "1.19"
+
+# Use Skia + CoreText on macOS for native SF Pro font rendering instead of femtovg.
+[target.'cfg(target_os = "macos")'.dependencies]
+slint = { version = "1.19", features = ["renderer-skia"] }
 
 [build-dependencies]
 slint-build = "1.19"

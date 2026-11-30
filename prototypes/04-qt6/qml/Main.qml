@@ -72,7 +72,9 @@ ApplicationWindow {
 
     function openExport(count) {
         root.exportCount = Math.max(1, count);
-        exportDialog.open();
+        exportDialog.show();
+        exportDialog.raise();
+        exportDialog.requestActivate();
     }
 
     menuBar: MenuBar {
@@ -345,30 +347,33 @@ ApplicationWindow {
         }
     }
 
-    // Native Qt Quick Controls Modal Export Dialog
-    Dialog {
+    // Real OS modal dialog window (native macOS/Windows/KDE dialog chrome
+    // rather than an in-window QML Overlay popup).
+    Window {
         id: exportDialog
         title: "Export " + root.exportCount + " photos (Qt 6)"
-        modal: true
-        anchors.centerIn: Overlay.overlay
+        flags: Qt.Dialog
+        modality: Qt.WindowModal
+        transientParent: root
+        color: root.palette.window
         width: 520
-        standardButtons: Dialog.Cancel | Dialog.Ok
+        height: 360
+        minimumWidth: 460
+        minimumHeight: 330
+        visible: false
 
-        onAccepted: {
-            bridge.begin_export(
-                root.exportCount,
-                destField.text,
-                formatCombo.currentText,
-                Math.round(qualitySlider.value)
-            );
+        Shortcut {
+            sequence: StandardKey.Cancel
+            onActivated: exportDialog.close()
         }
 
         ColumnLayout {
             anchors.fill: parent
-            spacing: 10
+            anchors.margins: 18
+            spacing: 12
 
             Label {
-                text: "Try double-clicking, triple-clicking, drag-selecting, Ctrl+A/C/V, right-clicking inside TextFields, and Tab navigation."
+                text: "Native modal Qt dialog window — try double-click, drag-select, Ctrl/Cmd+A/C/V, and Tab."
                 wrapMode: Text.WordWrap
                 opacity: 0.75
                 Layout.fillWidth: true
@@ -430,6 +435,23 @@ ApplicationWindow {
                 id: resizeCheck
                 text: "Resize to 2048 px long edge"
                 checked: false
+            }
+
+            Item { Layout.fillHeight: true }
+
+            DialogButtonBox {
+                Layout.fillWidth: true
+                standardButtons: DialogButtonBox.Cancel | DialogButtonBox.Ok
+                onAccepted: {
+                    exportDialog.close();
+                    bridge.begin_export(
+                        root.exportCount,
+                        destField.text,
+                        formatCombo.currentText,
+                        Math.round(qualitySlider.value)
+                    );
+                }
+                onRejected: exportDialog.close()
             }
         }
     }
