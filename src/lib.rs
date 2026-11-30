@@ -6,6 +6,7 @@ pub mod album_move;
 pub mod catalog;
 pub mod config;
 pub mod discovery;
+pub mod export;
 pub mod face_engine;
 pub mod formats;
 pub mod import;

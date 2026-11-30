@@ -30,6 +30,8 @@ mod accessibility;
 mod album_move_view;
 #[path = "main/dialogs.rs"]
 mod dialogs;
+#[path = "main/export_view.rs"]
+mod export_view;
 #[path = "main/import_view.rs"]
 mod import_view;
 #[path = "main/map_view.rs"]
@@ -65,8 +67,8 @@ use dialogs::{cache_capacity_fraction, compute_map_cache_usage};
 use gpui::point;
 use map_view::photo_count_label;
 use rekesz::{
-    album_move, catalog, config, discovery, face_engine, formats, import, jobs, map, metadata,
-    preview, rendering, scheduler, sources, trace, ui,
+    album_move, catalog, config, discovery, export, face_engine, formats, import, jobs, map,
+    metadata, preview, rendering, scheduler, sources, trace, ui,
 };
 use scrollbar::{ScrollbarDrag, ScrollbarTarget};
 
@@ -114,6 +116,7 @@ actions!(
         OpenSettings,
         ImportLightroom,
         ImportPhotos,
+        ExportPhotos,
         ImportNewFolderConfirm,
         TriageExit,
         TriageLeft,
@@ -723,12 +726,12 @@ enum DirectoryViewMode {
 #[derive(Clone)]
 enum SelectionDialog {
     Create {
-        input: String,
+        input: ui::TextFieldState,
     },
     Rename {
         directory: PathBuf,
         name: String,
-        input: String,
+        input: ui::TextFieldState,
     },
     DeleteConfirm {
         directory: PathBuf,
@@ -1251,7 +1254,11 @@ struct PictureBrowser {
     job_queue_scroll: UniformListScrollHandle,
     scheduler_refresh_scheduled: bool,
     path_context_menu: Option<PathContextMenu>,
-    last_export_directory: Option<PathBuf>,
+    export_dialog: Option<export_view::ExportDialogState>,
+    export_dialog_focus: FocusHandle,
+    export_dialog_scroll: ScrollHandle,
+    export_jobs: Vec<export_view::ExportJobHandle>,
+    next_export_job_id: u64,
     system_clipboard: Option<arboard::Clipboard>,
     metadata_loader: MetadataLoader,
     metadata_load: Option<(NodeId, discovery::RequestId, Arc<AtomicBool>)>,
@@ -1976,9 +1983,11 @@ struct RecursiveImages {
 }
 
 struct PathContextMenu {
-    path: PathBuf,
+    path: Option<PathBuf>,
     position: (f32, f32),
-    exportable: bool,
+    export_paths: Vec<PathBuf>,
+    export_scope: String,
+    export_label: String,
     directory: Option<NodeId>,
 }
 
@@ -2215,7 +2224,11 @@ impl PictureBrowser {
             job_queue_scroll: UniformListScrollHandle::new(),
             scheduler_refresh_scheduled: false,
             path_context_menu: None,
-            last_export_directory: None,
+            export_dialog: None,
+            export_dialog_focus: cx.focus_handle(),
+            export_dialog_scroll: ScrollHandle::new(),
+            export_jobs: Vec::new(),
+            next_export_job_id: 0,
             system_clipboard: None,
             metadata_loader,
             metadata_load: None,
@@ -7267,14 +7280,44 @@ impl PictureBrowser {
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                     window.focus(&this.main_focus);
-                                    this.select_thumbnail(index, false, false, cx);
+                                    let already_selected = matches!(
+                                        &this.main_view,
+                                        MainView::Dir(_, selection)
+                                            if selection.indices.contains(&index)
+                                    );
+                                    if !already_selected {
+                                        this.select_thumbnail(index, false, false, cx);
+                                    }
+                                    let export_paths = this.selected_grid_paths();
+                                    let export_paths = if export_paths.is_empty() {
+                                        vec![context_path.clone()]
+                                    } else {
+                                        export_paths
+                                    };
+                                    let count = export_paths.len();
+                                    let export_scope = if count == 1 {
+                                        path_display_name(&export_paths[0])
+                                    } else {
+                                        format!("{count} selected photos")
+                                    };
+                                    let export_label = if count == 1 {
+                                        "Export…".to_owned()
+                                    } else {
+                                        format!("Export {count} photos…")
+                                    };
+                                    this.selection_context_menu = None;
+                                    this.selections_menu_open = false;
+                                    this.show_file_menu = false;
+                                    this.show_view_menu = false;
                                     this.path_context_menu = Some(PathContextMenu {
-                                        path: context_path.clone(),
+                                        path: Some(context_path.clone()),
                                         position: (
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                         ),
-                                        exportable: true,
+                                        export_paths,
+                                        export_scope,
+                                        export_label,
                                         directory: None,
                                     });
                                     cx.stop_propagation();
@@ -7404,13 +7447,19 @@ impl PictureBrowser {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.selection_context_menu = None;
+                            this.selections_menu_open = false;
+                            this.show_file_menu = false;
+                            this.show_view_menu = false;
                             this.path_context_menu = Some(PathContextMenu {
-                                path: this.model.node(select_node).path.to_path_buf(),
+                                path: Some(this.model.node(select_node).path.to_path_buf()),
                                 position: (
                                     f32::from(event.position.x),
                                     f32::from(event.position.y),
                                 ),
-                                exportable: false,
+                                export_paths: Vec::new(),
+                                export_scope: String::new(),
+                                export_label: String::new(),
                                 directory: Some(select_node),
                             });
                             cx.stop_propagation();
@@ -7659,75 +7708,6 @@ impl PictureBrowser {
         cx.notify();
     }
 
-    fn export_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.path_context_menu = None;
-        let suggested_name = path
-            .file_stem()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-            + ".png";
-        let directory = export_dialog_directory(self.last_export_directory.as_deref(), &path);
-        let destination = cx.prompt_for_new_path(directory, Some(&suggested_name));
-        let pipeline = self.render_pipeline.clone();
-        let render_identity = self.render_identity_for(&path);
-        let recipe = self
-            .developed
-            .then(|| self.recipes.as_ref()?.get(&path))
-            .flatten()
-            .map(|entry| entry.recipe.clone());
-        let background = cx.background_executor().clone();
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let destination = match destination.await {
-                Ok(Ok(Some(destination))) => destination,
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(error)) => {
-                    eprintln!("cannot open export save dialog: {error:#}");
-                    return;
-                }
-            };
-            let export_directory = destination.parent().map(std::path::Path::to_path_buf);
-            let export_work = this
-                .update(cx, |this, cx| {
-                    this.last_export_directory = export_directory;
-                    let export_work = this
-                        .work
-                        .start(format!("Exporting {}…", path_display_name(&destination)));
-                    cx.notify();
-                    export_work
-                })
-                .ok()
-                .unwrap_or_default();
-            let export = background.spawn(async move {
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let rendered = pipeline.render_with_recipe(
-                    RenderInvocation {
-                        path,
-                        variant: RenderVariant::Full,
-                        render_identity,
-                        recipe: recipe.as_ref(),
-                        interactive: true,
-                        durable_cache_write: false,
-                    },
-                    &cancelled,
-                );
-                save_preview_as_png(rendered, &destination)
-            });
-            let result = export.await;
-            this.update(cx, |this, cx| {
-                this.work.finish(export_work);
-                if let Err(error) = result {
-                    eprintln!("cannot export image: {error:#}");
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     fn toggle_develop_inspector(
         &mut self,
         _: &ToggleDevelopInspector,
@@ -7753,6 +7733,7 @@ impl PictureBrowser {
     /// `bind_picture_browser_keys`.
     fn has_active_overlay(&self) -> bool {
         self.album_move.dialog.is_some()
+            || self.export_dialog.is_some()
             || self.selection_dialog.is_some()
             || self.settings_draft.is_some()
             || self.lightroom_import_dialog.is_some()
@@ -8243,6 +8224,163 @@ impl PictureBrowser {
     ) -> Vec<gpui::AnyElement> {
         range
             .filter_map(|index| {
+                if let Some(export_job) = self.export_jobs.get(index) {
+                    let snapshot = export_job.snapshot();
+                    let job_id = snapshot.id;
+                    let cancelling = export_job.cancelled.load(Ordering::Acquire);
+                    let dest_name = path_display_name(&snapshot.destination);
+                    let title = format!("Export to {dest_name} · {}", snapshot.format_summary);
+                    let status_line = match snapshot.status {
+                        export::ExportStatus::Running => {
+                            let current = snapshot
+                                .current_file
+                                .as_deref()
+                                .map(|file| format!(" · {file}"))
+                                .unwrap_or_default();
+                            format!(
+                                "RUN{} · {}/{} photos{current}",
+                                if cancelling { " (cancelling)" } else { "" },
+                                snapshot.completed,
+                                snapshot.total,
+                            )
+                        }
+                        export::ExportStatus::Completed => {
+                            let mut parts = vec![format!(
+                                "DONE · {} exported",
+                                snapshot.exported
+                            )];
+                            if snapshot.skipped > 0 {
+                                parts.push(format!("{} skipped", snapshot.skipped));
+                            }
+                            if snapshot.failed > 0 {
+                                parts.push(format!("{} failed", snapshot.failed));
+                            }
+                            if snapshot.bytes_written > 0 {
+                                parts.push(ui::format_bytes(snapshot.bytes_written));
+                            }
+                            if let Some(first_err) = snapshot.errors.first() {
+                                parts.push(format!(
+                                    "{}: {}",
+                                    path_display_name(&first_err.source),
+                                    first_err.message
+                                ));
+                            }
+                            parts.join(" · ")
+                        }
+                        export::ExportStatus::Cancelled => format!(
+                            "CANCELLED · {}/{} exported",
+                            snapshot.exported, snapshot.total
+                        ),
+                    };
+                    let running = snapshot.status == export::ExportStatus::Running;
+                    let fraction = snapshot.fraction();
+                    return Some(
+                        div()
+                            .id(("export-job-queue-row", job_id as usize))
+                            .debug_selector(move || format!("#export-job-row-{job_id}"))
+                            .h(px(76.0))
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(ui::ROW_DIVIDER))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(rgb(ui::ROW_TITLE))
+                                            .child(title),
+                                    )
+                                    .child(if running {
+                                        div()
+                                            .id(("export-job-cancel", job_id as usize))
+                                            .debug_selector(move || {
+                                                format!("#export-job-cancel-{job_id}")
+                                            })
+                                            .flex_none()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(ui::DANGER_SURFACE))
+                                            .border_1()
+                                            .border_color(rgb(ui::DANGER_BORDER))
+                                            .hover(|s| s.bg(rgb(ui::DANGER_HOVER)))
+                                            .text_xs()
+                                            .text_color(rgb(ui::DANGER_TEXT))
+                                            .cursor_pointer()
+                                            .child(if cancelling { "Cancelling…" } else { "Cancel" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_export_job(job_id, cx);
+                                            }))
+                                    } else {
+                                        div()
+                                            .id(("export-job-dismiss", job_id as usize))
+                                            .debug_selector(move || {
+                                                format!("#export-job-dismiss-{job_id}")
+                                            })
+                                            .flex_none()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(ui::DEFAULT_SURFACE))
+                                            .border_1()
+                                            .border_color(rgb(ui::BORDER_STRONG))
+                                            .hover(|s| s.bg(rgb(ui::DEFAULT_HOVER)))
+                                            .text_xs()
+                                            .text_color(rgb(ui::TEXT_DIM))
+                                            .cursor_pointer()
+                                            .child("Dismiss")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_export_job(job_id, cx);
+                                            }))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(if snapshot.failed > 0 {
+                                        ui::ERROR_TEXT
+                                    } else {
+                                        ui::STATUS_TEXT
+                                    }))
+                                    .child(status_line),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded_sm()
+                                    .bg(rgb(ui::BORDER))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(fraction))
+                                            .rounded_sm()
+                                            .bg(rgb(if snapshot.failed > 0 {
+                                                ui::CAPACITY_WARN
+                                            } else if running {
+                                                ui::ACCENT
+                                            } else {
+                                                ui::SUCCESS
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let index = index.saturating_sub(self.export_jobs.len());
                 if let Some(map_job) = &self.map_job
                     && index == 0
                 {
@@ -9928,7 +10066,11 @@ impl Render for PictureBrowser {
             + recognition_jobs.running
             + summary_jobs.queued
             + summary_jobs.running;
-        if self.show_job_queue || scheduler_jobs > 0 || self.work.active > 0 {
+        let running_exports = self.running_export_count();
+        let active_export = self.active_export_status();
+        let has_export_errors = self.export_jobs.iter().any(|job| job.snapshot().failed > 0);
+        if self.show_job_queue || scheduler_jobs > 0 || self.work.active > 0 || running_exports > 0
+        {
             self.schedule_scheduler_refresh(cx);
         }
         let face_throughput = face_jobs.completed_last_minute;
@@ -10022,7 +10164,10 @@ impl Render for PictureBrowser {
         // render would otherwise flash the bar and resize the canvas
         // mid-pan).
         let progress_active = self.directory_view_mode != DirectoryViewMode::Import
-            && (self.work.active > 0 || scheduler_jobs > 0);
+            && (self.work.active > 0
+                || scheduler_jobs > 0
+                || running_exports > 0
+                || has_export_errors);
         let menu_height = if USE_IN_WINDOW_MENU { 29.0 } else { 0.0 };
         // The dock bar (26px + 1px border) and the open drawer overlay the
         // workspace bottom; reserving their height keeps the map canvas
@@ -10212,13 +10357,19 @@ impl Render for PictureBrowser {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.selection_context_menu = None;
+                                this.selections_menu_open = false;
+                                this.show_file_menu = false;
+                                this.show_view_menu = false;
                                 this.path_context_menu = Some(PathContextMenu {
-                                    path: context_path.clone(),
+                                    path: Some(context_path.clone()),
                                     position: (
                                         f32::from(event.position.x),
                                         f32::from(event.position.y),
                                     ),
-                                    exportable: true,
+                                    export_paths: vec![context_path.clone()],
+                                    export_scope: path_display_name(&context_path),
+                                    export_label: "Export…".to_owned(),
                                     directory: None,
                                 });
                                 cx.stop_propagation();
@@ -10654,9 +10805,51 @@ impl Render for PictureBrowser {
                     })
                     .child(
                         div()
+                            .id("thumbnail-grid-surface")
+                            .debug_selector(|| "#thumbnail-grid-surface".to_owned())
                             .flex_1()
                             .min_h_0()
                             .relative()
+                            .when(
+                                self.directory_view_mode == DirectoryViewMode::Grid,
+                                |this| {
+                                    this.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            window.focus(&this.main_focus);
+                                            let images = this.selected_images().to_vec();
+                                            this.selection_context_menu = None;
+                                            this.selections_menu_open = false;
+                                            this.show_file_menu = false;
+                                            this.show_view_menu = false;
+                                            if !images.is_empty() {
+                                                let count = images.len();
+                                                let scope = this.grid_all_export_scope_label();
+                                                let label = if count == 1 {
+                                                    "Export all 1 photo…".to_owned()
+                                                } else {
+                                                    format!("Export all {count} photos…")
+                                                };
+                                                this.path_context_menu = Some(PathContextMenu {
+                                                    path: None,
+                                                    position: (
+                                                        f32::from(event.position.x),
+                                                        f32::from(event.position.y),
+                                                    ),
+                                                    export_paths: images,
+                                                    export_scope: scope,
+                                                    export_label: label,
+                                                    directory: None,
+                                                });
+                                            } else {
+                                                this.path_context_menu = None;
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                },
+                            )
                             .child(directory_content)
                             .when(
                                 self.directory_view_mode == DirectoryViewMode::Grid,
@@ -11226,7 +11419,13 @@ impl Render for PictureBrowser {
             )
             .child(main_view)
             .when_some(develop_inspector, |this, panel| this.child(panel));
-        let progress = if let Some(inventory) = self.face_inventory_progress.fraction() {
+        let progress = if let Some((completed, total, _)) = &active_export {
+            if *total == 0 {
+                1.0
+            } else {
+                (*completed as f32 / *total as f32).clamp(0.02, 1.0)
+            }
+        } else if let Some(inventory) = self.face_inventory_progress.fraction() {
             inventory.clamp(0.005, 1.0)
         } else if self.work.active > 0 {
             self.work.fraction().clamp(0.08, 1.0)
@@ -11237,10 +11436,10 @@ impl Render for PictureBrowser {
         // A merely-waiting inventory (stage 5) must not mask what renders are
         // doing; once it actually runs (stages 1-4) it wins the strip.
         let inventory_running = self.face_inventory_progress.stage.load(Ordering::Acquire) != 5;
-        let progress_label = self
-            .map_job
+        let progress_label = active_export
             .as_ref()
-            .map(map_job_progress_label)
+            .map(|(_, _, label)| label.clone())
+            .or_else(|| self.map_job.as_ref().map(map_job_progress_label))
             .or_else(|| inventory_running.then(|| inventory_label.clone()).flatten())
             .or_else(|| scheduler_progress_label(&self.job_queue_snapshot))
             .or_else(|| (!inventory_running).then_some(inventory_label).flatten())
@@ -11253,6 +11452,13 @@ impl Render for PictureBrowser {
                 face_queue_progress_label(&self.face_job_queue_snapshot, diagnostics)
             })
             .or_else(|| self.work.current_activity().map(str::to_owned))
+            .or_else(|| {
+                self.export_jobs
+                    .iter()
+                    .map(export_view::ExportJobHandle::snapshot)
+                    .find(|s| s.failed > 0)
+                    .map(|s| s.completion_banner())
+            })
             .unwrap_or_else(|| {
                 // Render work is in flight but no lane named it; state the
                 // actual work instead of an optimistic generic.
@@ -11323,40 +11529,54 @@ impl Render for PictureBrowser {
             );
         let path_context_menu = self.path_context_menu.as_ref().map(|menu| {
             let viewport = window.viewport_size();
-            let can_export = menu.exportable;
+            let can_export = !menu.export_paths.is_empty();
+            let has_path = menu.path.is_some();
+            let show_header = menu.export_paths.len() > 1 || (can_export && !has_path);
             let can_hide = menu.directory.is_some_and(|node| node != self.model.root());
             // A folder listed under "Hidden" is shown, not navigated to:
             // it is not part of the structure a move rearranges.
             let can_move = can_hide
-                && !self
-                    .hidden_subtrees
-                    .iter()
-                    .any(|hidden| menu.path.starts_with(hidden));
+                && menu.path.as_ref().is_some_and(|path| {
+                    !self
+                        .hidden_subtrees
+                        .iter()
+                        .any(|hidden| path.starts_with(hidden))
+                });
+            let menu_width = 236.0;
             let left = menu
                 .position
                 .0
-                .min((f32::from(viewport.width) - 228.0).max(0.0));
-            let top = menu.position.1.min(
-                // Copy Absolute Path + (Rename… and Move to… when the
-                // folder is movable) + Hide + Export, plus padding.
-                (f32::from(viewport.height)
-                    - (38.0
-                        + if can_move { 56.0 } else { 0.0 }
-                        + if can_hide { 28.0 } else { 0.0 }
-                        + if can_export { 28.0 } else { 0.0 }))
-                .max(0.0),
-            );
-            let is_hidden_root = self.hidden_subtrees.contains(&menu.path);
+                .min((f32::from(viewport.width) - (menu_width + 8.0)).max(0.0));
+            let estimated_height = 12.0
+                + if show_header { 28.0 } else { 0.0 }
+                + if has_path { 28.0 } else { 0.0 }
+                + if can_move { 56.0 } else { 0.0 }
+                + if can_hide { 28.0 } else { 0.0 }
+                + if can_export { 28.0 } else { 0.0 };
+            let top = menu
+                .position
+                .1
+                .min((f32::from(viewport.height) - estimated_height).max(0.0));
+            let is_hidden_root = menu
+                .path
+                .as_ref()
+                .is_some_and(|path| self.hidden_subtrees.contains(path));
             (
                 menu.path.clone(),
+                menu.export_paths.clone(),
+                menu.export_scope.clone(),
+                menu.export_label.clone(),
+                show_header,
                 left,
                 top,
+                menu_width,
                 can_export,
                 can_move,
                 can_hide,
                 is_hidden_root,
             )
         });
+        let export_dialog = self.render_export_dialog(window, cx);
         let album_move_dialog = self.render_album_move_dialog(cx);
         let settings_dialog = self
             .settings_draft
@@ -11365,7 +11585,7 @@ impl Render for PictureBrowser {
         let selection_dialog = self
             .selection_dialog
             .is_some()
-            .then(|| self.render_selection_dialog(cx));
+            .then(|| self.render_selection_dialog(window, cx));
         let selections_ui_visible = matches!(self.main_view, MainView::Dir(..))
             && self.directory_view_mode == DirectoryViewMode::Grid
             && self.recursive_grid.is_none();
@@ -11451,7 +11671,8 @@ impl Render for PictureBrowser {
                                         .text_color(rgb(ui::TEXT_DIM))
                                         .child(format!(
                                             "{} running · {} queued",
-                                            self.job_queue_snapshot.running
+                                            running_exports
+                                                + self.job_queue_snapshot.running
                                                 + face_jobs.running
                                                 + recognition_jobs.running
                                                 + summary_jobs.running
@@ -11501,7 +11722,8 @@ impl Render for PictureBrowser {
                                 ),
                         )
                         .child({
-                            let job_count = self.job_queue_snapshot.jobs.len()
+                            let job_count = self.export_jobs.len()
+                                + self.job_queue_snapshot.jobs.len()
                                 + usize::from(self.map_job.is_some())
                                 + usize::from(
                                     self.face_inventory_progress.stage.load(Ordering::Acquire) != 0,
@@ -11627,6 +11849,8 @@ impl Render for PictureBrowser {
             .relative()
             .flex()
             .flex_col()
+            .bg(rgb(ui::CANVAS))
+            .text_color(rgb(ui::TEXT))
             .key_context("PictureBrowser")
             .on_key_down(cx.listener(Self::handle_plain_key_down))
             .on_action(cx.listener(Self::toggle_job_queue))
@@ -11636,6 +11860,7 @@ impl Render for PictureBrowser {
             .on_action(cx.listener(Self::open_cache_statistics))
             .on_action(cx.listener(Self::import_lightroom))
             .on_action(cx.listener(Self::import_photos))
+            .on_action(cx.listener(Self::trigger_export_action))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -11721,190 +11946,129 @@ impl Render for PictureBrowser {
             })
             .when(USE_IN_WINDOW_MENU && self.show_file_menu, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .left(px(8.0))
-                        .top(px(29.0))
-                        .w(px(230.0))
-                        .p_1()
-                        .occlude()
-                        .bg(rgb(0x252932))
-                        .text_color(rgb(0xd8dde7))
-                        .border_1()
-                        .border_color(rgb(0x30343d))
+                    ui::context_menu("file-dropdown-menu", 8.0, 29.0, 236.0)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
                         .child(
-                            div()
-                                .id("import-photos-menu-item")
-                                .debug_selector(|| "#import-photos-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child("Import Photos…")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            ui::menu_item("import-photos-menu-item", "Import Photos…").on_click(
+                                cx.listener(|this, _, window, cx| {
                                     this.import_photos(&ImportPhotos, window, cx);
-                                })),
+                                }),
+                            ),
                         )
                         .child(
-                            div()
-                                .id("import-lightroom-menu-item")
-                                .debug_selector(|| "#import-lightroom-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child("Import Lightroom Catalog…")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            ui::menu_item("export-photos-menu-item", "Export…").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_export_action(&ExportPhotos, window, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            ui::menu_item(
+                                "import-lightroom-menu-item",
+                                "Import Lightroom Catalog…",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.import_lightroom(&ImportLightroom, window, cx);
-                                })),
+                                },
+                            )),
                         )
+                        .child(ui::menu_separator())
                         .child(
-                            div()
-                                .id("cache-statistics-menu-item")
-                                .debug_selector(|| "#cache-statistics-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child("Cache Statistics…")
+                            ui::menu_item("cache-statistics-menu-item", "Cache Statistics…")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_cache_statistics(&OpenCacheStatistics, window, cx);
                                 })),
                         )
-                        .child(
-                            div()
-                                .id("settings-menu-item")
-                                .debug_selector(|| "#settings-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child("Settings…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_settings(&OpenSettings, window, cx);
-                                })),
-                        ),
+                        .child(ui::menu_item("settings-menu-item", "Settings…").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings(&OpenSettings, window, cx);
+                            }),
+                        )),
                 )
             })
             .when(USE_IN_WINDOW_MENU && self.show_view_menu, |this| {
                 this.child(
-                    div()
-                        .absolute()
-                        .left(px(52.0))
-                        .top(px(29.0))
-                        .w(px(230.0))
-                        .p_1()
-                        .occlude()
-                        .bg(rgb(0x252932))
-                        .text_color(rgb(0xd8dde7))
-                        .border_1()
-                        .border_color(rgb(0x30343d))
+                    ui::context_menu("view-dropdown-menu", 52.0, 29.0, 230.0)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
                         .child(
-                            div()
-                                .id("toggle-job-queue-menu-item")
-                                .debug_selector(|| "#toggle-job-queue-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child(if self.show_job_queue {
+                            ui::menu_item(
+                                "toggle-job-queue-menu-item",
+                                if self.show_job_queue {
                                     "✓ Job Queue"
                                 } else {
                                     "Job Queue"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.toggle_job_queue(&ToggleJobQueue, window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            div()
-                                .id("toggle-develop-inspector-menu-item")
-                                .debug_selector(|| "#toggle-develop-inspector-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child(if self.show_develop_inspector {
+                            ui::menu_item(
+                                "toggle-develop-inspector-menu-item",
+                                if self.show_develop_inspector {
                                     "✓ Develop Edits"
                                 } else {
                                     "Develop Edits"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.toggle_develop_inspector(
                                         &ToggleDevelopInspector,
                                         window,
                                         cx,
                                     );
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            div()
-                                .id("toggle-developed-menu-item")
-                                .debug_selector(|| "#toggle-developed-menu-item".to_owned())
-                                .h(px(28.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded_sm()
-                                .text_sm()
-                                .hover(|this| this.bg(rgb(0x3b4658)))
-                                .child(if self.developed {
+                            ui::menu_item(
+                                "toggle-developed-menu-item",
+                                if self.developed {
                                     "✓ Developed / Baseline"
                                 } else {
                                     "Developed / Baseline"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                },
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.show_view_menu = false;
                                     this.toggle_developed(&ToggleDeveloped, window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
             })
             .when_some(
                 path_context_menu,
-                |this, (path, left, top, can_export, can_move, is_directory, is_hidden_root)| {
-                    let export_path = path.clone();
-                    let hidden_path = path.clone();
-                    let moving_path = path.clone();
-                    let renaming_path = path.clone();
+                |this,
+                 (
+                    path,
+                    export_paths,
+                    export_scope,
+                    export_label,
+                    show_header,
+                    left,
+                    top,
+                    menu_width,
+                    can_export,
+                    can_move,
+                    is_directory,
+                    is_hidden_root,
+                )| {
+                    let menu_scope = export_scope.clone();
                     this.child(
-                        div()
-                            .absolute()
-                            .left(px(left))
-                            .top(px(top))
-                            .w(px(220.0))
-                            .p_1()
-                            .occlude()
-                            .bg(rgb(0x252932))
-                            .text_color(rgb(0xd8dde7))
-                            .border_1()
-                            .border_color(rgb(0x414754))
+                        ui::context_menu("path-context-menu", left, top, menu_width)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -11913,95 +12077,84 @@ impl Render for PictureBrowser {
                                 MouseButton::Right,
                                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
                             )
-                            .child(
-                                div()
-                                    .id("copy-absolute-path-menu-item")
-                                    .debug_selector(|| "#copy-absolute-path-menu-item".to_owned())
-                                    .h(px(28.0))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .text_sm()
-                                    .hover(|this| this.bg(rgb(0x3b4658)))
-                                    .child("Copy Absolute Path")
-                                    .on_mouse_down(
+                            .when(show_header, |menu| menu.child(ui::menu_header(menu_scope)))
+                            .when(can_export, |menu| {
+                                menu.child(
+                                    ui::menu_item("export-menu-item", export_label).on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.copy_absolute_path(&path, cx);
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_export_dialog(
+                                                export_paths.clone(),
+                                                export_scope.clone(),
+                                                window,
+                                                cx,
+                                            );
                                             cx.stop_propagation();
                                         }),
                                     ),
-                            )
-                            .when(can_move, |this| {
-                                this.child(
-                                    div()
-                                        .id("rename-album-menu-item")
-                                        .debug_selector(|| "#rename-album-menu-item".to_owned())
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_sm()
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .child("Rename…")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.request_album_rename(
-                                                    renaming_path.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("move-album-menu-item")
-                                        .debug_selector(|| "#move-album-menu-item".to_owned())
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_sm()
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .child("Move to…")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.open_album_folder_picker(
-                                                    moving_path.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
                                 )
                             })
-                            .when(is_directory, |this| {
-                                this.child(
-                                    div()
-                                        .id("toggle-hidden-subtree-menu-item")
-                                        .debug_selector(|| {
-                                            "#toggle-hidden-subtree-menu-item".to_owned()
-                                        })
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_sm()
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .child(if is_hidden_root {
-                                            "Unhide Subtree"
-                                        } else {
-                                            "Hide Subtree"
-                                        })
+                            .when(can_export && path.is_some(), |menu| {
+                                menu.child(ui::menu_separator())
+                            })
+                            .when_some(path, |menu, path| {
+                                let copy_path = path.clone();
+                                let hidden_path = path.clone();
+                                let moving_path = path.clone();
+                                let renaming_path = path;
+                                menu.child(
+                                    ui::menu_item(
+                                        "copy-absolute-path-menu-item",
+                                        "Copy Absolute Path",
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_absolute_path(&copy_path, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                                )
+                                .when(can_move, |menu| {
+                                    menu.child(
+                                        ui::menu_item("rename-album-menu-item", "Rename…")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.request_album_rename(
+                                                        renaming_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::menu_item("move-album-menu-item", "Move to…")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_album_folder_picker(
+                                                        moving_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .when(is_directory, |menu| {
+                                    menu.child(
+                                        ui::menu_item(
+                                            "toggle-hidden-subtree-menu-item",
+                                            if is_hidden_root {
+                                                "Unhide Subtree"
+                                            } else {
+                                                "Hide Subtree"
+                                            },
+                                        )
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -12013,29 +12166,8 @@ impl Render for PictureBrowser {
                                                 cx.stop_propagation();
                                             }),
                                         ),
-                                )
-                            })
-                            .when(can_export, |this| {
-                                this.child(
-                                    div()
-                                        .id("export-png-menu-item")
-                                        .debug_selector(|| "#export-png-menu-item".to_owned())
-                                        .h(px(28.0))
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_sm()
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .child("Export PNG…")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.export_image(export_path.clone(), cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                )
+                                    )
+                                })
                             }),
                     )
                 },
@@ -12044,12 +12176,14 @@ impl Render for PictureBrowser {
             .when_some(cache_statistics_dialog, |this, dialog| this.child(dialog))
             .when_some(lightroom_import_dialog, |this, dialog| this.child(dialog))
             .when_some(selection_dialog, |this, dialog| this.child(dialog))
+            .children(export_dialog)
             .children(album_move_dialog)
             .children(selection_context_menu)
             .when_some(selections_overflow_menu, |this, menu| this.child(menu))
     }
 }
 
+#[cfg(test)]
 fn export_dialog_directory<'a>(
     last_export_directory: Option<&'a std::path::Path>,
     source: &'a std::path::Path,
@@ -12059,6 +12193,7 @@ fn export_dialog_directory<'a>(
         .unwrap_or_else(|| std::path::Path::new("."))
 }
 
+#[cfg(test)]
 fn save_preview_as_png(preview: PreviewState, destination: &std::path::Path) -> Result<()> {
     let PreviewState::Loaded(preview) = preview else {
         let PreviewState::Error(error) = preview else {
@@ -12084,6 +12219,7 @@ fn save_preview_as_png(preview: PreviewState, destination: &std::path::Path) -> 
     Ok(())
 }
 
+#[cfg(test)]
 fn bgra_to_rgba(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -12109,6 +12245,7 @@ fn main() -> Result<()> {
                 name: "File".into(),
                 items: vec![
                     MenuItem::action("Import Photos…", ImportPhotos),
+                    MenuItem::action("Export…", ExportPhotos),
                     MenuItem::action("Import Lightroom Catalog…", ImportLightroom),
                     MenuItem::action("Cache Statistics…", OpenCacheStatistics),
                     MenuItem::action("Settings…", OpenSettings),
@@ -12184,6 +12321,7 @@ fn bind_picture_browser_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(&format!("{accel}-,"), OpenSettings, None),
         KeyBinding::new(&format!("{accel}-o"), ImportPhotos, None),
+        KeyBinding::new(&format!("{accel}-shift-e"), ExportPhotos, None),
         KeyBinding::new(&format!("{accel}-l"), ImportLightroom, None),
         KeyBinding::new(&format!("{accel}-j"), ToggleJobQueue, None),
         KeyBinding::new(&format!("{accel}-e"), ToggleDevelopInspector, None),

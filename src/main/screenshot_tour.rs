@@ -238,6 +238,7 @@ fn real_steps() -> Vec<TourStep> {
         TourStep::settle("menu-file", apply_file_menu, 500),
         TourStep::settle("menu-view", apply_view_menu, 500),
         TourStep::settle("context-menu-thumbnail", apply_thumbnail_context_menu, 500),
+        TourStep::settle("dialog-export", apply_export_dialog, 500),
         TourStep::waiting(
             "viewer-fit",
             apply_open_viewer,
@@ -451,11 +452,33 @@ fn apply_thumbnail_context_menu(
         return false;
     };
     this.path_context_menu = Some(PathContextMenu {
-        path,
+        export_scope: path_display_name(&path),
+        export_label: "Export…".to_owned(),
+        export_paths: vec![path.clone()],
+        path: Some(path),
         position: (430.0, 300.0),
-        exportable: true,
         directory: None,
     });
+    cx.notify();
+    true
+}
+
+fn apply_export_dialog(
+    this: &mut PictureBrowser,
+    window: &mut Window,
+    cx: &mut Context<PictureBrowser>,
+    _: &TourContext,
+) -> bool {
+    let paths: Vec<PathBuf> = this.selected_images().iter().take(4).cloned().collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let count = paths.len();
+    this.open_export_dialog(paths, format!("{count} selected photos"), window, cx);
+    if let Some(dialog) = &mut this.export_dialog {
+        dialog.draft.resize_enabled = true;
+        dialog.active_field = Some(export_view::ExportInputField::Destination);
+    }
     cx.notify();
     true
 }
@@ -467,6 +490,7 @@ fn apply_open_viewer(
     _: &TourContext,
 ) -> bool {
     this.path_context_menu = None;
+    this.export_dialog = None;
     let paths: Vec<PathBuf> = this.selected_images().to_vec();
     let pick = paths
         .iter()
@@ -922,14 +946,15 @@ fn apply_lightroom_dialog(
 
 fn apply_selection_create_dialog(
     this: &mut PictureBrowser,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
     this.lightroom_import_dialog = None;
     this.selection_dialog = Some(SelectionDialog::Create {
-        input: "Best of 2026".to_owned(),
+        input: ui::TextFieldState::new("Best of 2026"),
     });
+    this.selection_dialog_focus.focus(window);
     cx.notify();
     true
 }
@@ -1039,9 +1064,11 @@ fn apply_folder_context_menu(
         return false;
     };
     this.path_context_menu = Some(PathContextMenu {
-        path: album,
+        path: Some(album),
         position: (44.0, 150.0),
-        exportable: false,
+        export_paths: Vec::new(),
+        export_scope: String::new(),
+        export_label: String::new(),
         directory: Some(node),
     });
     cx.notify();
@@ -1110,6 +1137,7 @@ fn dismiss_overlays(this: &mut PictureBrowser) {
     this.selection_context_menu = None;
     this.selections_menu_open = false;
     this.selection_dialog = None;
+    this.export_dialog = None;
     this.lightroom_import_dialog = None;
     this.settings_draft = None;
     this.show_cache_statistics = false;

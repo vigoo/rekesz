@@ -20,6 +20,7 @@ pub(crate) enum ScrollbarTarget {
     ImportRows,
     TriageSwitcher,
     TriageFilmstrip,
+    ExportDialog,
 }
 
 #[derive(Clone, Copy, Debug)]

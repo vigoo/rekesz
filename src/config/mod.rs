@@ -111,6 +111,8 @@ pub struct AppSettings {
     pub import_scan_dpi: u32,
     #[serde(default)]
     pub import_scan_color: ScanColorMode,
+    #[serde(default)]
+    pub export: crate::export::ExportSettings,
 }
 
 /// Color mode of the scan panel, persisted across restarts.
@@ -272,6 +274,7 @@ fn defaults(dirs: &directories::ProjectDirs) -> Result<AppSettings> {
         import_include_duplicates: false,
         import_scan_dpi: default_scan_dpi(),
         import_scan_color: Default::default(),
+        export: Default::default(),
         cache_root: dirs.cache_dir().to_path_buf(),
         job_parallelism,
         raw_parallelism: default_raw_parallelism(job_parallelism),
@@ -310,6 +313,7 @@ fn validate(settings: &mut AppSettings) -> Result<()> {
     }
     settings.face_workers = settings.face_workers.min(settings.job_parallelism);
     settings.raw_parallelism = settings.raw_parallelism.min(settings.job_parallelism);
+    settings.export.normalize();
     settings.root = absolute(settings.root.clone())?;
     settings.cache_root = absolute(settings.cache_root.clone())?;
     Ok(())

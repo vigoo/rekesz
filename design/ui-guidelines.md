@@ -45,7 +45,26 @@ none fits.
   that can't act on them.
 - **Dialogs are self-contained**: all controls inside the frame, one button
   pair, visible draggable scrollbar when content overflows (wheel-only
-  scrolling is a defect).
+  scrolling is a defect). Always build modal dialogs with the shared
+  primitives in `src/ui.rs` (`ui::dialog_backdrop`, `ui::dialog_card`,
+  `ui::dialog_title`, `ui::dialog_subtitle`, `ui::dialog_footer`,
+  `ui::inline_error`, `ui::button`) — never hand-roll a raw `div()` modal.
+- **Context and popup menus** always use `ui::context_menu`, `ui::menu_header`,
+  `ui::menu_item`, `ui::menu_item_danger`, and `ui::menu_separator` so every
+  menu shares identical surface, border, elevation shadow, occlusion, hover
+  highlight, pointer cursor, and text contrast.
+- **Text inputs** always use `ui::TextFieldState` + `ui::text_input` (never a
+  hand-rolled `div()` with `push_str`/`pop`). Every text input must show a
+  visible focus border/halo and caret when focused, high-contrast value text
+  (`ui::TEXT_EMPHASIS`) vs muted placeholder (`ui::TEXT_FAINT`), selection
+  highlight, arrow/Home/End/Backspace/Delete navigation, and Ctrl/Cmd+A/C/X/V.
+- **Root text color & contrast**: GPUI 0.2.2 defaults inherited `text_color`
+  to black (`#000000`). The root window container sets `.bg(rgb(ui::CANVAS))`
+  and `.text_color(rgb(ui::TEXT))`, and every floating surface (`dialog_card`,
+  `context_menu`) sets `.text_color(rgb(ui::TEXT))` explicitly. Never rely on
+  GPUI's default text color, and never hard-code raw hex colors in render
+  functions when a `ui::` token or builder exists.
+- **Checkboxes** use `ui::checkbox` rather than ad-hoc styled squares.
 - **Tooltips** carry the fields that cannot be read off the item at a glance
   (dimensions, capture time, format, flags) — see the grid tile tooltip as
   the reference.

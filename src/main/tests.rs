@@ -737,6 +737,7 @@ pub(super) fn gpui_test_config(root: &Path, cache: &Path) -> Config {
             import_recent_sources: Vec::new(),
             import_destination_preset: Default::default(),
             import_include_duplicates: false,
+            export: Default::default(),
         },
         settings_path: root.join("settings.json"),
     }
@@ -6383,7 +6384,7 @@ fn gpui_selection_toolbar_creates_validates_and_persists_selections(cx: &mut gpu
     cx.run_until_parked();
     assert_eq!(
         view.read_with(&*cx, |view, _| match &view.selection_dialog {
-            Some(SelectionDialog::Create { input }) => input.clone(),
+            Some(SelectionDialog::Create { input }) => input.text().to_owned(),
             _ => String::new(),
         }),
         "d 2024"
@@ -9480,4 +9481,381 @@ fn gpui_floating_switcher_hidden_in_import_mode(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     // Fresh window started in Import mode: floating switcher must never render.
     assert!(cx.debug_bounds("#floating-view-switcher").is_none());
+}
+
+fn write_test_png(path: &Path, width: u32, height: u32, color: [u8; 3]) {
+    let img = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+    img.save(path).unwrap();
+}
+
+#[gpui::test]
+fn gpui_right_click_preserves_multiselection_and_exports_selected_photos(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_test_png(&root.path().join("a.png"), 64, 48, [200, 40, 40]);
+    write_test_png(&root.path().join("b.png"), 64, 48, [40, 200, 40]);
+    write_test_png(&root.path().join("c.png"), 64, 48, [40, 40, 200]);
+
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+
+    // Select tile 0, then Shift-click tile 1 to build a 2-image multi-selection.
+    let tile0 = cx.debug_bounds("#thumbnail-0").unwrap();
+    let tile1 = cx.debug_bounds("#thumbnail-1").unwrap();
+    let tile2 = cx.debug_bounds("#thumbnail-2").unwrap();
+    cx.simulate_click(tile0.center(), gpui::Modifiers::none());
+    cx.simulate_click(tile1.center(), gpui::Modifiers::shift());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.selected_grid_paths().len()),
+        2
+    );
+
+    // Right-clicking an already-selected tile must KEEP the 2-photo selection.
+    cx.simulate_mouse_down(tile1.center(), MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.selected_grid_paths().len()),
+        2,
+        "right-clicking a selected tile must preserve multi-selection"
+    );
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v
+            .path_context_menu
+            .as_ref()
+            .map(|m| (m.export_paths.len(), m.export_label.clone()))),
+        Some((2, "Export 2 photos…".to_owned()))
+    );
+
+    // Clicking Export opens the dialog for both selected photos.
+    let export_item = cx.debug_bounds("#export-menu-item").unwrap();
+    cx.simulate_mouse_down(
+        export_item.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#export-dialog-card").is_some());
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v
+            .export_dialog
+            .as_ref()
+            .map(|d| d.sources.len())),
+        Some(2)
+    );
+
+    // Escape closes the export dialog.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.export_dialog.is_none()));
+
+    // Right-clicking an UNSELECTED tile (tile 2) selects just that single tile.
+    cx.simulate_mouse_down(tile2.center(), MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.selected_grid_paths().len()),
+        1
+    );
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v
+            .path_context_menu
+            .as_ref()
+            .map(|m| (m.export_paths.len(), m.export_label.clone()))),
+        Some((1, "Export…".to_owned()))
+    );
+}
+
+#[gpui::test]
+fn gpui_grid_background_right_click_exports_all_in_album_selection_and_recursive_views(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let sub = root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    write_test_png(&root.path().join("a.png"), 64, 48, [200, 40, 40]);
+    write_test_png(&root.path().join("b.png"), 64, 48, [40, 200, 40]);
+    write_test_png(&root.path().join("c.png"), 64, 48, [40, 40, 200]);
+    write_test_png(&sub.join("d.png"), 64, 48, [200, 200, 40]);
+
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+
+    // 1. Normal album view: right-click empty background at bottom-right of grid.
+    let grid_surface = cx.debug_bounds("#thumbnail-grid-surface").unwrap();
+    let empty_spot = point(
+        grid_surface.right() - px(24.0),
+        grid_surface.bottom() - px(24.0),
+    );
+    cx.simulate_mouse_down(empty_spot, MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.path_context_menu.as_ref().map(|m| (
+            m.path.is_none(),
+            m.export_paths.len(),
+            m.export_label.clone()
+        ))),
+        Some((true, 3, "Export all 3 photos…".to_owned()))
+    );
+
+    // 2. Selection viewer mode (1 of 3 photos): background right-click exports
+    // all photos in that selection (1 photo).
+    let album = root.path().to_path_buf();
+    let chosen = album.join("b.png");
+    view.update(&mut *cx, |v, cx| {
+        v.path_context_menu = None;
+        v.selections.insert(
+            album.clone(),
+            vec![catalog::selections::AlbumSelection {
+                name: "Picks".to_owned(),
+                members: vec![chosen.clone()],
+                created_at: "2026-11-30T12:00:00Z".to_owned(),
+            }],
+        );
+        v.enter_viewer_mode("Picks".to_owned(), cx);
+    });
+    cx.run_until_parked();
+
+    cx.simulate_mouse_down(empty_spot, MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v
+            .path_context_menu
+            .as_ref()
+            .map(|m| (m.export_paths.clone(), m.export_scope.clone()))),
+        Some((vec![chosen], "All 1 photo in selection “Picks”".to_owned()))
+    );
+
+    // 3. Recursive multi-album view: create a fresh library whose root has
+    // only subdirectories (recursive view starts on folders with no direct
+    // images) and verify background right-click exports all 4 nested photos.
+    let rec_root = tempfile::tempdir().unwrap();
+    let rec_cache = tempfile::tempdir().unwrap();
+    let sub_a = rec_root.path().join("day1");
+    let sub_b = rec_root.path().join("day2");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    write_test_png(&sub_a.join("1.png"), 64, 48, [200, 40, 40]);
+    write_test_png(&sub_a.join("2.png"), 64, 48, [40, 200, 40]);
+    write_test_png(&sub_b.join("3.png"), 64, 48, [40, 40, 200]);
+    write_test_png(&sub_b.join("4.png"), 64, 48, [200, 200, 40]);
+    let mut rec_config = gpui_test_config(rec_root.path(), rec_cache.path());
+    rec_config.settings.automatic_face_analysis = false;
+    let (rec_view, rec_cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&rec_config, cx));
+    rec_cx.simulate_resize(size(px(1200.0), px(900.0)));
+    rec_cx.run_until_parked();
+
+    rec_view.update(&mut *rec_cx, |v, cx| v.start_recursive_grid(cx));
+    for _ in 0..100 {
+        rec_cx.run_until_parked();
+        if rec_view.read_with(&*rec_cx, |v, _| v.selected_images().len() == 4) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        rec_view.read_with(&*rec_cx, |v, _| v.selected_images().len()),
+        4
+    );
+
+    let rec_surface = rec_cx.debug_bounds("#thumbnail-grid-surface").unwrap();
+    let rec_empty_spot = point(
+        rec_surface.right() - px(24.0),
+        rec_surface.bottom() - px(24.0),
+    );
+    rec_cx.simulate_mouse_down(rec_empty_spot, MouseButton::Right, gpui::Modifiers::none());
+    rec_cx.run_until_parked();
+    assert_eq!(
+        rec_view.read_with(&*rec_cx, |v, _| v
+            .path_context_menu
+            .as_ref()
+            .map(|m| (m.export_paths.len(), m.export_label.clone()))),
+        Some((4, "Export all 4 photos…".to_owned()))
+    );
+}
+
+#[gpui::test]
+fn gpui_export_dialog_remembers_settings_and_runs_background_export(cx: &mut gpui::TestAppContext) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    write_test_png(&root.path().join("first.png"), 80, 40, [210, 60, 50]);
+    write_test_png(&root.path().join("second.png"), 60, 60, [50, 180, 90]);
+
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+
+    // Right-click empty background and open Export dialog for both photos.
+    let grid_surface = cx.debug_bounds("#thumbnail-grid-surface").unwrap();
+    let empty_spot = point(
+        grid_surface.right() - px(24.0),
+        grid_surface.bottom() - px(24.0),
+    );
+    cx.simulate_mouse_down(empty_spot, MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let export_item = cx.debug_bounds("#export-menu-item").unwrap();
+    cx.simulate_mouse_down(
+        export_item.center(),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    // Configure destination, Sequence naming, JPEG 85%, and Resize long edge 40px.
+    let dest_path = dest.path().to_path_buf();
+    view.update(&mut *cx, |v, cx| {
+        let dialog = v.export_dialog.as_mut().unwrap();
+        dialog
+            .destination_input
+            .set_text(dest_path.to_string_lossy().into_owned());
+        dialog.draft.destination = Some(dest_path.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let seq_btn = cx.debug_bounds("#export-naming-sequence").unwrap();
+    cx.simulate_click(seq_btn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let q85_btn = cx.debug_bounds("#export-quality-85").unwrap();
+    cx.simulate_click(q85_btn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let resize_toggle = cx.debug_bounds("#export-resize-enabled").unwrap();
+    cx.simulate_click(resize_toggle.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    view.update(&mut *cx, |v, cx| {
+        let dialog = v.export_dialog.as_mut().unwrap();
+        dialog.sequence_prefix_input.set_text("trip");
+        dialog.sequence_start_input.set_text("10");
+        dialog.long_edge_input.set_text("40");
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Submit the export dialog.
+    let submit = cx.debug_bounds("#export-dialog-submit").unwrap();
+    cx.simulate_click(submit.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.export_dialog.is_none()));
+
+    // Wait for the background export to complete.
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let done = view.read_with(&*cx, |v, _| {
+            v.export_jobs
+                .first()
+                .is_some_and(|j| j.snapshot().status == export::ExportStatus::Completed)
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify exported files exist with expected names, format, and resized dimensions.
+    let out1 = dest.path().join("trip_010.jpg");
+    let out2 = dest.path().join("trip_011.jpg");
+    assert!(out1.exists(), "expected {}", out1.display());
+    assert!(out2.exists(), "expected {}", out2.display());
+    let img1 = image::open(&out1).unwrap();
+    let img2 = image::open(&out2).unwrap();
+    assert_eq!((img1.width(), img1.height()), (40, 20));
+    assert_eq!((img2.width(), img2.height()), (40, 40));
+
+    // Verify export settings were remembered in memory and persisted to settings.json.
+    assert_eq!(
+        view.read_with(&*cx, |v, _| (
+            v.settings.export.destination.clone(),
+            v.settings.export.naming_rule,
+            v.settings.export.sequence_prefix.clone(),
+            v.settings.export.sequence_start,
+            v.settings.export.jpeg_quality,
+            v.settings.export.resize_enabled,
+            v.settings.export.resize_long_edge,
+        )),
+        (
+            Some(dest.path().to_path_buf()),
+            export::ExportNamingRule::Sequence,
+            "trip".to_owned(),
+            10,
+            85,
+            true,
+            40,
+        )
+    );
+    let saved_json = std::fs::read_to_string(&config.settings_path).unwrap();
+    let reloaded: AppSettings = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(reloaded.export.sequence_prefix, "trip");
+    assert_eq!(reloaded.export.jpeg_quality, 85);
+
+    // Verify Activity drawer displays the export session row and Dismiss clears it.
+    view.update(&mut *cx, |v, cx| {
+        v.show_job_queue = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#export-job-row-1").is_some());
+    let dismiss = cx.debug_bounds("#export-job-dismiss-1").unwrap();
+    cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.export_jobs.is_empty()));
+}
+
+#[gpui::test]
+fn gpui_selection_rename_dialog_preselects_and_renders_caret_on_edit(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(bind_picture_browser_keys);
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_photo_stub(root.path(), "photo", 47.5, 19.05);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    cx.run_until_parked();
+
+    let quick = cx.debug_bounds("#quick-add-selection").unwrap();
+    cx.simulate_click(quick.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    let swatch = cx.debug_bounds("#album-selection-Selection 1").unwrap();
+    cx.simulate_mouse_down(swatch.center(), MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let rename = cx.debug_bounds("#selection-menu-rename").unwrap();
+    cx.simulate_mouse_down(rename.center(), MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    // Rename opens with all text pre-selected; typing immediately replaces it
+    // and displays a visible caret.
+    assert_eq!(
+        view.read_with(&*cx, |v, _| match &v.selection_dialog {
+            Some(SelectionDialog::Rename { input, .. }) => input.selected_text(),
+            _ => String::new(),
+        }),
+        "Selection 1"
+    );
+    cx.simulate_keystrokes("shift-a l p s");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| match &v.selection_dialog {
+            Some(SelectionDialog::Rename { input, .. }) => input.text().to_owned(),
+            _ => String::new(),
+        }),
+        "Alps"
+    );
+    assert!(cx.debug_bounds("#selection-name-input-caret").is_some());
 }

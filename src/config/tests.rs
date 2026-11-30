@@ -31,6 +31,7 @@ fn persisted_settings_are_loaded_and_cli_values_override_them() {
         import_recent_sources: Vec::new(),
         import_destination_preset: Default::default(),
         import_include_duplicates: false,
+        export: Default::default(),
     };
     save(&path, &stored).unwrap();
     let config = from_args_with_dirs(
@@ -135,4 +136,32 @@ fn automatic_raw_parallelism_respects_cpu_memory_and_job_limits() {
     assert_eq!(recommended_raw_parallelism(16, 2 * 1024_u64.pow(3), 8), 1);
     assert_eq!(recommended_raw_parallelism(4, 16 * 1024_u64.pow(3), 8), 2);
     assert_eq!(recommended_raw_parallelism(32, 16 * 1024_u64.pow(3), 3), 3);
+}
+
+#[test]
+fn export_settings_round_trip_and_normalize_in_config() {
+    let (_temp, dirs) = dirs();
+    let path = dirs.config_dir().join("settings.json");
+    let mut settings = defaults(&dirs).unwrap();
+    settings.export = crate::export::ExportSettings {
+        destination: Some(PathBuf::from("/tmp/rekesz-exports")),
+        naming_rule: crate::export::ExportNamingRule::Template,
+        sequence_prefix: "trip".to_owned(),
+        naming_template: "{album}_{index:04}".to_owned(),
+        sequence_start: 10,
+        conflict_policy: crate::export::ExportConflictPolicy::Overwrite,
+        format: crate::export::ExportFormat::Webp,
+        jpeg_quality: 82,
+        apply_develop_edits: false,
+        resize_enabled: true,
+        resize_mode: crate::export::ExportResizeMode::FitBounds,
+        resize_long_edge: 1600,
+        resize_max_width: 1280,
+        resize_max_height: 720,
+        resize_percent: 60,
+        dont_enlarge: false,
+    };
+    save(&path, &settings).unwrap();
+    let loaded = from_args_with_dirs(["rekesz"].map(OsString::from), dirs).unwrap();
+    assert_eq!(loaded.settings.export, settings.export);
 }
