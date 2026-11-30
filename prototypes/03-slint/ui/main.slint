@@ -1,0 +1,453 @@
+import {
+    Button, CheckBox, ComboBox, HorizontalBox, LineEdit, ListView,
+    Palette, ProgressIndicator, Slider, VerticalBox,
+} from "std-widgets.slint";
+
+export struct AlbumItem {
+    name: string,
+    depth: int,
+    count: int,
+    selected: bool,
+}
+
+export struct PhotoItem {
+    index: int,
+    name: string,
+    image: image,
+    selected: bool,
+    developed: bool,
+}
+
+export struct PhotoRow {
+    c0: PhotoItem, has0: bool,
+    c1: PhotoItem, has1: bool,
+    c2: PhotoItem, has2: bool,
+    c3: PhotoItem, has3: bool,
+}
+
+component PhotoTile inherits Rectangle {
+    in property <PhotoItem> item;
+    in property <bool> show-developed;
+    callback clicked(int, bool, bool);
+    callback right-clicked(int);
+
+    width: 184px;
+    height: 182px;
+    border-radius: 6px;
+    border-width: item.selected ? 2px : 1px;
+    border-color: item.selected ? Palette.accent-background : Palette.border;
+    background: item.selected ? Palette.selection-background.with-alpha(0.25) : Palette.alternate-background;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 4px;
+            clip: true;
+            background: #0b0d10;
+            Image {
+                width: 100%;
+                height: 100%;
+                source: item.image;
+                image-fit: cover;
+            }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: item.name;
+                font-size: 11px;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if show-developed && item.developed : Rectangle {
+                width: 18px;
+                height: 16px;
+                border-radius: 3px;
+                background: Palette.accent-background;
+                Text {
+                    text: "D";
+                    font-size: 10px;
+                    color: Palette.accent-foreground;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.clicked(item.index, ev.modifiers.shift, ev.modifiers.control || ev.modifiers.meta);
+            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.right-clicked(item.index);
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Rekesz Prototype — Slint 1.19 (Native Style)";
+    preferred-width: 1040px;
+    preferred-height: 680px;
+
+    in-out property <string> current-album: "Visegrád";
+    in-out property <int> photo-count: 60;
+    in-out property <int> selected-count: 2;
+    in-out property <bool> map-mode: false;
+    in-out property <bool> developed: true;
+    in-out property <image> map-image;
+    in-out property <[AlbumItem]> albums;
+    in-out property <[PhotoRow]> photo-rows;
+
+    // Export dialog properties
+    in-out property <bool> show-export: false;
+    in-out property <int> export-count: 2;
+    in-out property <string> export-dest: "/home/user/Pictures/Rekesz Exports";
+    in-out property <string> export-prefix: "visegrad";
+    in-out property <int> export-format-index: 0;
+    in-out property <float> export-quality: 90;
+    in-out property <bool> export-apply-develop: true;
+    in-out property <bool> export-resize: false;
+
+    // Background export simulation
+    in-out property <bool> export-running: false;
+    in-out property <float> export-progress: 0.0;
+    in-out property <string> status-text: "Slint 1.19 · Native QStyle on Linux/KDE, Fluent on Windows, Cupertino on macOS";
+    in-out property <bool> show-details: false;
+
+    callback select-album(int);
+    callback click-photo(int, bool, bool);
+    callback right-click-photo(int);
+    callback open-export-selected();
+    callback open-export-all();
+    callback start-export();
+    callback copy-path();
+    callback quit-app();
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Export Selected…";
+                activated => { root.open-export-selected(); }
+            }
+            MenuItem {
+                title: "Export All…";
+                activated => { root.open-export-all(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Quit";
+                activated => { root.quit-app(); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: root.developed ? "✓ Developed" : "Developed";
+                activated => { root.developed = !root.developed; }
+            }
+            MenuItem {
+                title: "Activity Details";
+                activated => { root.show-details = !root.show-details; }
+            }
+        }
+    }
+
+    VerticalLayout {
+        // Header bar
+        Rectangle {
+            height: 44px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Pictures › 2026 › " + root.current-album;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.photo-count + " photos · " + root.selected-count + " selected";
+                        font-size: 12px;
+                        opacity: 0.7;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        text: "Grid";
+                        primary: !root.map-mode;
+                        clicked => { root.map-mode = false; }
+                    }
+                    Button {
+                        text: "Map";
+                        primary: root.map-mode;
+                        clicked => { root.map-mode = true; }
+                    }
+                    CheckBox {
+                        text: "Developed";
+                        checked <=> root.developed;
+                    }
+                    Button {
+                        text: "Export…";
+                        primary: true;
+                        clicked => { root.open-export-selected(); }
+                    }
+                }
+            }
+        }
+
+        // Main workspace
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // Left album tree (flattened ListView)
+            Rectangle {
+                width: 220px;
+                background: Palette.alternate-background;
+                ListView {
+                    for album[idx] in root.albums : Rectangle {
+                        height: 30px;
+                        background: album.selected ? Palette.selection-background.with-alpha(0.35) : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px + album.depth * 14px;
+                            padding-right: 10px;
+                            Text {
+                                text: album.name;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: album.count;
+                                font-size: 11px;
+                                opacity: 0.65;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-album(idx); }
+                        }
+                    }
+                }
+            }
+
+            // Grid or Map area
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #0b0d10;
+
+                if !root.map-mode : ContextMenuArea {
+                    Menu {
+                        MenuItem {
+                            title: "Export " + root.selected-count + " selected photos…";
+                            activated => { root.open-export-selected(); }
+                        }
+                        MenuItem {
+                            title: "Export all " + root.photo-count + " photos…";
+                            activated => { root.open-export-all(); }
+                        }
+                        MenuSeparator {}
+                        MenuItem {
+                            title: "Copy Absolute Path";
+                            activated => { root.copy-path(); }
+                        }
+                    }
+
+                    ListView {
+                        for row in root.photo-rows : HorizontalLayout {
+                            height: 196px;
+                            padding-left: 12px;
+                            padding-top: 12px;
+                            spacing: 12px;
+                            alignment: start;
+                            if row.has0 : PhotoTile {
+                                item: row.c0;
+                                show-developed: root.developed;
+                                clicked(i, s, c) => { root.click-photo(i, s, c); }
+                                right-clicked(i) => { root.right-click-photo(i); }
+                            }
+                            if row.has1 : PhotoTile {
+                                item: row.c1;
+                                show-developed: root.developed;
+                                clicked(i, s, c) => { root.click-photo(i, s, c); }
+                                right-clicked(i) => { root.right-click-photo(i); }
+                            }
+                            if row.has2 : PhotoTile {
+                                item: row.c2;
+                                show-developed: root.developed;
+                                clicked(i, s, c) => { root.click-photo(i, s, c); }
+                                right-clicked(i) => { root.right-click-photo(i); }
+                            }
+                            if row.has3 : PhotoTile {
+                                item: row.c3;
+                                show-developed: root.developed;
+                                clicked(i, s, c) => { root.click-photo(i, s, c); }
+                                right-clicked(i) => { root.right-click-photo(i); }
+                            }
+                        }
+                    }
+                }
+
+                if root.map-mode : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.map-image;
+                    image-fit: contain;
+                }
+            }
+        }
+
+        // Bottom status bar
+        Rectangle {
+            height: 30px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                Text {
+                    text: root.status-text;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.export-running : ProgressIndicator {
+                    width: 130px;
+                    progress: root.export-progress;
+                }
+                Button {
+                    text: root.show-details ? "details ▾" : "details ▴";
+                    clicked => { root.show-details = !root.show-details; }
+                }
+            }
+        }
+    }
+
+    // Activity Details popover
+    if root.show-details : Rectangle {
+        x: parent.width - 376px;
+        y: parent.height - 134px;
+        width: 360px;
+        height: 96px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Palette.border;
+        background: Palette.background;
+        VerticalBox {
+            Text { text: "Activity Details"; font-weight: 600; }
+            Text { text: root.status-text; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+
+    // Modal Export Dialog
+    if root.show-export : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000099;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 520px;
+            height: 390px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+
+            VerticalBox {
+                padding: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: "Export " + root.export-count + " photos (Slint)";
+                    font-size: 17px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Try double-clicking, triple-clicking, drag-selecting, and Tab across native-styled LineEdit, ComboBox, Slider, and CheckBox.";
+                    font-size: 12px;
+                    opacity: 0.75;
+                    wrap: word-wrap;
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    Text { text: "Destination:"; width: 110px; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.export-dest;
+                        placeholder-text: "/path/to/export";
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    Text { text: "Filename prefix:"; width: 110px; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.export-prefix;
+                        placeholder-text: "photo";
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    Text { text: "Format:"; width: 110px; vertical-alignment: center; }
+                    ComboBox {
+                        model: ["JPEG", "PNG", "WebP", "TIFF"];
+                        current-index <=> root.export-format-index;
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    Text { text: "JPEG Quality:"; width: 110px; vertical-alignment: center; }
+                    Slider {
+                        minimum: 1;
+                        maximum: 100;
+                        value <=> root.export-quality;
+                    }
+                    Text {
+                        text: Math.round(root.export-quality) + "%";
+                        width: 42px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                CheckBox {
+                    text: "Apply develop edits";
+                    checked <=> root.export-apply-develop;
+                }
+                CheckBox {
+                    text: "Resize to 2048 px long edge";
+                    checked <=> root.export-resize;
+                }
+
+                HorizontalBox {
+                    padding: 0;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.show-export = false; }
+                    }
+                    Button {
+                        text: "Export " + root.export-count;
+                        primary: true;
+                        clicked => { root.start-export(); }
+                    }
+                }
+            }
+        }
+    }
+}
