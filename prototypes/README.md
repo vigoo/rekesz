@@ -1,6 +1,6 @@
 # UI Framework Prototypes (Throw-Away Comparison)
 
-Six standalone, self-contained Rust crates implementing the same mini-Rekesz
+Eight standalone, self-contained Rust crates implementing the same mini-Rekesz
 layout so you can run them side-by-side on **Linux (KDE)**, **macOS**, and
 **Windows**, and compare both native feel and code ergonomics.
 
@@ -28,6 +28,8 @@ crates are part of the root `Cargo.toml`.
 | 4 | `04-qt6` | `cxx-qt 0.10` + Qt 6 Quick / QML | `cargo run --manifest-path prototypes/04-qt6/Cargo.toml` |
 | 5 | `05-qtbridge` | Official **Qt Bridge for Rust** (`qtbridge 0.4.1`) + Qt 6 Quick / QML | `cargo run --manifest-path prototypes/05-qtbridge/Cargo.toml` |
 | 6 | `06-qtrs` | **`qtrs 0.5.9`** (Pure Rust fluent builder API over Qt 6 Widgets) | `cargo run --manifest-path prototypes/06-qtrs/Cargo.toml` |
+| 7 | `07-wxdragon` | **`wxdragon 0.9`** (Rust bindings to wxWidgets 3.3 — real Win32 / AppKit / GTK 3 OS widgets) | `cargo run --manifest-path prototypes/07-wxdragon/Cargo.toml` |
+| 8 | `08-winio` | **`winio 0.12`** (Async Elm Rust over **Qt 6** on Linux, **AppKit** on macOS, **Win32** on Windows) | `cargo run --manifest-path prototypes/08-winio/Cargo.toml` |
 
 ---
 
@@ -52,5 +54,16 @@ crates are part of the root `Cargo.toml`.
 - **Prerequisites**: **Qt 6.10+** with `qmake` on `PATH` and a C++ toolchain. On macOS, ensure Qt 6.10+ (`brew install qt` or Qt Installer) is on `PATH` (upstream notes macOS `arm64` support in `qtbridge 0.4` is experimental).
 
 ### `06-qtrs` (Qt 6 Widgets in Pure Rust)
-- **Zero QML, zero `.ui`, zero app `build.rs`**: Entire UI is built in Rust with real Qt 6 Widgets (`QMainWindow`, `QMenuBar`, `QToolBar`, `QSplitter`, `QTreeWidget`, `QScrollArea`, `QDialog`, `QFormLayout`, `QLineEdit`, `QComboBox`, `QSlider`, `QCheckBox`, `QStatusBar`, `QProgressBar`, `QTimer`).
+- **Zero QML, zero `.ui`, zero app `build.rs`**: Entire UI is built in Rust with real Qt 6 Widgets (`QMainWindow`, `QMenuBar`, `QFrame`, `QSplitter`, `QTreeWidget`, `QScrollArea`, `QDialog`, `QFormLayout`, `QLineEdit`, `QComboBox`, `QSlider`, `QCheckBox`, `QStatusBar`, `QProgressBar`, `QTimer`).
 - **Prerequisites**: Qt 6 (Core, Gui, Widgets) with `qmake` on `PATH` and a C++ toolchain.
+
+### `07-wxdragon` (Real OS Widgets via wxWidgets 3.3)
+- **True native OS controls**: Win32 on Windows, Cocoa/AppKit on macOS, GTK 3 on Linux (`Appearance::System` dark/light mode).
+- **Zero QML, zero app `build.rs`**: Includes a real virtualized custom-painted thumbnail grid (`ScrolledWindow` + `AutoBufferedPaintDC`) with Shift/Ctrl multi-select and native OS right-click `popup_menu`, native hierarchical `TreeCtrl`, non-modal Activity Details drawer, and native modal `Dialog` with `StdDialogButtonSizer`.
+- **Prerequisites**: `cmake`, C++ compiler, and GTK 3 dev headers on Linux (`gtk+-3.0`); Xcode Command Line Tools on macOS; MSVC on Windows. First build downloads and compiles wxWidgets 3.3.4 statically (~3–4 min once; incremental Rust rebuilds take < 1s).
+
+### `08-winio` (Async Elm Rust over Qt 6 / AppKit / Win32)
+- **True native OS controls on every platform**: **Qt 6** on Linux (native KDE!), **AppKit** on macOS, **Win32** on Windows (`winio 0.12`, using `taffy`-backed `Grid` layouts).
+- **What's included**: Header bar, `ListBox` album sidebar, virtualized custom-painted 60-photo thumbnail grid + Map view on native `Canvas` (mouse-wheel scroll, left-click multi-select, right-click export), non-modal inline Activity Details row, bottom status bar with native `Progress` driven by a background worker thread, and a secondary native `Window` for Export settings (`Edit`, `ComboBox`, `Slider`, `CheckBox`).
+- **Demonstrated `winio 0.12` gaps**: No native `MenuBar` yet (coming in `0.13-beta`), no `TreeView`, no `Splitter`, no built-in modal custom `Dialog`, and no native context-menu popup widget.
+- **Prerequisites**: Qt 6 + C++ compiler on Linux (`qmake` on `PATH`); Xcode Command Line Tools on macOS; MSVC on Windows.
