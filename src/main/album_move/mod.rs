@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{Pixels, ScrollHandle};
+use gpui::ScrollHandle;
 
 use super::*;
 use crate::album_move::{AlbumContents, MoveProblem};
@@ -66,11 +66,11 @@ pub(crate) enum AlbumMoveDialog {
     },
     /// "Move to…": choosing the album's new parent.
     Picker(AlbumFolderPicker),
-    /// "Rename…": the card with the name input. `name` is what has been
-    /// typed; `error` the inline refusal, when the text cannot be used.
+    /// "Rename…": the card with the `gpui-kit` name input. `error` holds the
+    /// inline refusal when the text cannot be used.
     Renaming {
         album: PathBuf,
-        name: String,
+        input: Entity<InputState>,
         error: Option<String>,
     },
     /// A move was refused or failed, or one from an earlier run could not
@@ -122,9 +122,8 @@ pub(crate) struct AlbumMoveState {
     /// Identifies the request being checked, so that a result arriving
     /// after the request was replaced or closed is ignored.
     request: u64,
-    /// The rename input's caret, toggled by a timer while the card is up.
-    pub(crate) rename_caret_visible: bool,
-    rename_caret_generation: u64,
+    /// Subscription to the active rename/picker `gpui-kit` `InputState`.
+    input_subscription: Option<gpui::Subscription>,
     /// A folder being dragged over the tree.
     pub(crate) tree_drag: Option<TreeDrag>,
     /// Invalidates a pending spring-load when the hover moves on.
@@ -133,10 +132,8 @@ pub(crate) struct AlbumMoveState {
     /// A recursive grid over a folder on either side of a move: restart it
     /// once that folder's listing has been rescanned — and only then.
     pub(crate) restart_recursive_grid_after_load: Option<NodeId>,
-    /// The "Move to…" card's folder list, and its scroll thumb while the
-    /// thumb is being dragged.
+    /// The "Move to…" card's folder list scroll handle.
     picker_scroll: ScrollHandle,
-    picker_scroll_drag: Option<(Pixels, Pixels)>,
     /// A press on the tree, until it becomes a drag or a click.
     pub(super) press: PressState,
     /// Progress of the running move/rename, shared with the engine task.
@@ -152,14 +149,12 @@ impl AlbumMoveState {
             refocus: false,
             focus_card: false,
             request: 0,
-            rename_caret_visible: true,
-            rename_caret_generation: 0,
+            input_subscription: None,
             tree_drag: None,
             spring_generation: 0,
             autoscroll_running: false,
             restart_recursive_grid_after_load: None,
             picker_scroll: ScrollHandle::new(),
-            picker_scroll_drag: None,
             press: PressState::default(),
             progress: Arc::new(crate::album_move::AlbumJobProgress::default()),
         }
@@ -315,7 +310,7 @@ impl PictureBrowser {
                 confirm,
             });
         }
-        window.focus(&self.album_move.focus);
+        window.focus(&self.album_move.focus, cx);
         if let Some(AlbumMoveDialog::Preparing { .. }) = self.album_move.dialog {
             self.check_album_move(cx);
         }
@@ -569,7 +564,7 @@ impl PictureBrowser {
             return;
         }
         self.album_move.dialog = None;
-        window.focus(&self.tree_focus);
+        window.focus(&self.tree_focus, cx);
         // Saves that waited for the card may run now, and a pass the card
         // kept back is due.
         self.flush_selections_saves(cx);
@@ -673,33 +668,29 @@ impl PictureBrowser {
         cx: &mut Context<Self>,
     ) {
         // The card is modal: nothing behind it may act on a key.
-        cx.stop_propagation();
-        if event.keystroke.modifiers.control || event.keystroke.modifiers.alt {
-            return;
-        }
         if event.keystroke.key != "escape" {
-            match self.album_move.dialog {
-                Some(AlbumMoveDialog::Picker(_)) => {
-                    self.album_folder_picker_key_down(event, window, cx);
-                }
-                Some(AlbumMoveDialog::Renaming { .. }) => {
-                    self.album_rename_key_down(event, cx);
-                }
-                _ => {}
-            }
             return;
         }
+        cx.stop_propagation();
+        self.handle_album_move_escape(window, cx);
+    }
+
+    pub(crate) fn handle_album_move_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Esc backs out of the innermost state first: a folder name being
         // typed in either card, then the card.
-        if self.album_folder_picker_dismiss_new_folder(cx) {
+        if self.album_folder_picker_dismiss_new_folder(window, cx) {
             return;
         }
-        if let Some(AlbumMoveDialog::Renaming { name, .. }) = self.album_move.dialog.as_mut()
-            && !name.is_empty()
+        let rename_input = match &self.album_move.dialog {
+            Some(AlbumMoveDialog::Renaming { input, .. }) => Some(input.clone()),
+            _ => None,
+        };
+        if let Some(input) = rename_input
+            && !input.read(cx).value().is_empty()
         {
             // Esc on a rename input with text empties it first, as a text
             // field does.
-            name.clear();
+            input.update(cx, |state, cx| state.set_value("", window, cx));
             if let Some(AlbumMoveDialog::Renaming { error, .. }) = self.album_move.dialog.as_mut() {
                 *error = None;
             }
@@ -903,29 +894,22 @@ impl PictureBrowser {
                         unreadable: 0,
                     },
                 });
-                window.focus(&self.album_move.focus);
+                window.focus(&self.album_move.focus, cx);
             }
             TourMoveCard::Refused => {
                 let message =
                     self.move_problem_message(&MoveProblem::NameTaken, &album, &new_parent);
                 self.fail_album_move(message);
-                window.focus(&self.album_move.focus);
+                window.focus(&self.album_move.focus, cx);
             }
             TourMoveCard::Picker | TourMoveCard::PickerNewFolder => {
                 self.open_album_folder_picker(album, window, cx);
-                if card == TourMoveCard::PickerNewFolder
-                    && let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut()
-                {
-                    picker.name_new_folder("Archive 2024");
+                if card == TourMoveCard::PickerNewFolder {
+                    self.open_album_folder_picker_new_folder("Archive 2024", window, cx);
                 }
             }
             TourMoveCard::Rename => {
-                self.album_move.dialog = Some(AlbumMoveDialog::Renaming {
-                    album: album.clone(),
-                    name: "Archive 2024".to_owned(),
-                    error: None,
-                });
-                window.focus(&self.album_move.focus);
+                self.open_album_rename_dialog(album, "Archive 2024", window, cx);
             }
         }
         cx.notify();
@@ -1001,102 +985,64 @@ fn relocate_selections(
 mod tests;
 
 impl PictureBrowser {
-    /// The context menu's "Rename…": the card with a name input.
+    /// The context menu's "Rename…": the card with a `gpui-kit` name input.
     pub(crate) fn request_album_rename(
         &mut self,
         album: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_album_rename_dialog(album, "", window, cx);
+    }
+
+    fn open_album_rename_dialog(
+        &mut self,
+        album: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.path_context_menu = None;
         self.selection_context_menu = None;
         self.selections_menu_open = false;
-        self.album_move.dialog = Some(AlbumMoveDialog::Renaming {
-            album,
-            name: String::new(),
-            error: None,
-        });
-        window.focus(&self.album_move.focus);
-        self.blink_rename_caret(cx);
-        cx.notify();
-    }
-
-    /// Toggle the rename card's caret twice a second while the card is up,
-    /// so the input reads as a live text field.
-    fn blink_rename_caret(&mut self, cx: &mut Context<Self>) {
-        self.album_move.rename_caret_generation =
-            self.album_move.rename_caret_generation.wrapping_add(1);
-        let generation = self.album_move.rename_caret_generation;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(530))
-                    .await;
-                let toggled = this
-                    .update(cx, |this, cx| {
-                        if this.album_move.rename_caret_generation == generation
-                            && matches!(
-                                this.album_move.dialog,
-                                Some(AlbumMoveDialog::Renaming { .. })
-                            )
+        let input = ui::new_input_state(window, cx, "Folder name", initial, false);
+        self.album_move.input_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let current = input.read(cx).value().to_string();
+                    if current.contains('/') || current.contains('\\') {
+                        let cleaned: String = current
+                            .chars()
+                            .filter(|ch| *ch != '/' && *ch != '\\')
+                            .collect();
+                        input.update(cx, |state, cx| state.set_value(cleaned, window, cx));
+                        if let Some(AlbumMoveDialog::Renaming { error, .. }) =
+                            this.album_move.dialog.as_mut()
                         {
-                            this.album_move.rename_caret_visible =
-                                !this.album_move.rename_caret_visible;
-                            cx.notify();
-                            true
-                        } else {
-                            false
+                            *error = Some("Folder names can't contain “/” or “\\”.".to_owned());
                         }
-                    })
-                    .ok();
-                if !toggled.unwrap_or(false) {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Keys on the rename card while its input is up. `Enter` submits — a
-    /// rename is not destructive, and the selection dialogs do the same;
-    /// `Esc` is handled by the card itself.
-    fn album_rename_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(AlbumMoveDialog::Renaming { album, name, error }) =
-            self.album_move.dialog.as_mut()
-        else {
-            return;
-        };
-        let keystroke = &event.keystroke;
-        if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
-            return;
-        }
-        match keystroke.key.as_str() {
-            "backspace" => {
-                name.pop();
-                *error = None;
-            }
-            "enter" => {
-                let album = album.clone();
-                let typed = name.clone();
-                self.submit_album_rename(album, typed, cx);
-                return;
-            }
-            _ => {
-                if let Some(text) = &keystroke.key_char
-                    && !text.is_empty()
-                {
-                    // The engine refuses unusable names with a precise
-                    // message; the input simply will not carry a separator,
-                    // which no folder name can have.
-                    if text.contains('/') || text.contains('\\') {
-                        *error = Some("Folder names can't contain “/” or “\\”.".to_owned());
-                    } else if text.chars().all(|c| !c.is_control()) {
-                        name.push_str(text);
+                    } else if let Some(AlbumMoveDialog::Renaming { error, .. }) =
+                        this.album_move.dialog.as_mut()
+                    {
                         *error = None;
                     }
+                    cx.notify();
                 }
-            }
-        }
+                InputEvent::PressEnter { .. } => {
+                    let (album, typed) = this.album_rename_draft(cx);
+                    this.submit_album_rename(album, typed, cx);
+                }
+                _ => {}
+            },
+        ));
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        self.album_move.dialog = Some(AlbumMoveDialog::Renaming {
+            album,
+            input,
+            error: None,
+        });
         cx.notify();
     }
 

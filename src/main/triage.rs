@@ -326,7 +326,7 @@ impl PictureBrowser {
                         .child(
                             ui::button("triage-reject", "Reject — N", ui::ButtonVariant::Danger)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
+                                    this.people_grid_focus.focus(window, cx);
                                     this.decide_triage_current(PeopleDecision::Reject, cx);
                                 })),
                         )
@@ -338,7 +338,7 @@ impl PictureBrowser {
                             )
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
+                                    this.people_grid_focus.focus(window, cx);
                                     this.decide_triage_current(PeopleDecision::NotFace, cx);
                                 },
                             )),
@@ -346,7 +346,7 @@ impl PictureBrowser {
                         .child(
                             ui::button("triage-accept", "Accept — Y", ui::ButtonVariant::Primary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.people_grid_focus.focus(window);
+                                    this.people_grid_focus.focus(window, cx);
                                     this.decide_triage_current(PeopleDecision::Confirm, cx);
                                 })),
                         ),
@@ -433,7 +433,7 @@ impl PictureBrowser {
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
-                                                this.people_grid_focus.focus(window);
+                                                this.people_grid_focus.focus(window, cx);
                                                 this.undo_people_decision_batch(cx);
                                             }),
                                         ),
@@ -597,7 +597,6 @@ impl PictureBrowser {
                                 .child(self.render_scroll_handle_scrollbar(
                                     "triage-switcher-scrollbar",
                                     self.triage_switcher_scroll.clone(),
-                                    ScrollbarTarget::TriageSwitcher,
                                     cx,
                                 )),
                         )
@@ -628,8 +627,8 @@ impl PictureBrowser {
                     .justify_center()
                     .track_focus(&self.people_grid_focus)
                     .key_context("PeopleTriage")
-                    .on_action(cx.listener(|this, _: &TriageExit, _, cx| {
-                        if this.dismiss_top_overlay(cx) {
+                    .on_action(cx.listener(|this, _: &TriageExit, window, cx| {
+                        if this.dismiss_top_overlay(window, cx) {
                             return;
                         }
                         this.exit_people_triage(cx);
@@ -647,7 +646,7 @@ impl PictureBrowser {
                         this.move_triage_cursor(1, cx);
                     }))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        window.focus(&this.people_grid_focus);
+                        window.focus(&this.people_grid_focus, cx);
                         cx.notify();
                     }))
                     .child(center),
@@ -754,7 +753,6 @@ impl PictureBrowser {
                         .child(self.render_scroll_handle_scrollbar(
                             "triage-filmstrip-scrollbar",
                             self.triage_filmstrip_scroll.clone(),
-                            ScrollbarTarget::TriageFilmstrip,
                             cx,
                         )),
                 )

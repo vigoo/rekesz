@@ -25,8 +25,8 @@ fn open_rename(view: &Entity<PictureBrowser>, cx: &mut gpui::VisualTestContext, 
 
 /// The text in the rename card's input.
 fn draft(view: &Entity<PictureBrowser>, cx: &mut gpui::VisualTestContext) -> String {
-    view.read_with(&*cx, |view, _| match &view.album_move.dialog {
-        Some(AlbumMoveDialog::Renaming { name, .. }) => name.clone(),
+    view.read_with(&*cx, |view, cx| match &view.album_move.dialog {
+        Some(AlbumMoveDialog::Renaming { input, .. }) => input.read(cx).value().to_string(),
         other => panic!("expected the rename card, got {other:?}"),
     })
 }
@@ -182,9 +182,9 @@ fn gpui_rename_reports_an_unusable_name_inline(cx: &mut gpui::TestAppContext) {
 
     // A name that is only dots is refused when the card is submitted: the
     // card stays and the user can correct the name.
-    view.update(cx, |view, cx| {
-        if let Some(AlbumMoveDialog::Renaming { name, .. }) = view.album_move.dialog.as_mut() {
-            *name = "..".to_owned();
+    view.update_in(cx, |view, window, cx| {
+        if let Some(AlbumMoveDialog::Renaming { input, .. }) = view.album_move.dialog.as_ref() {
+            input.update(cx, |state, cx| state.set_value("..", window, cx));
         }
         cx.notify();
     });

@@ -148,7 +148,7 @@ impl PictureBrowser {
             .on_mouse_move(cx.listener(Self::map_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::map_mouse_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::map_mouse_down))
-            .on_scroll_wheel(cx.listener(Self::map_scroll_wheel))
+            .on_scroll(cx.listener(Self::map_scroll_wheel))
             .child(match &self.map_render {
                 MapRenderState::Loaded {
                     image,
@@ -278,71 +278,60 @@ impl PictureBrowser {
                         .text_color(rgb(0x9fb0b8))
                         .child("No images directly in this directory")
                         .child(
-                            div()
-                                .id("map-show-images-recursively")
-                                .debug_selector(|| "#map-show-images-recursively".to_owned())
-                                .px_4()
-                                .py_2()
-                                .rounded_sm()
-                                .bg(rgb(0x315b8f))
-                                .text_color(rgb(0xffffff))
-                                .hover(|this| this.bg(rgb(0x3d6fa9)))
-                                .cursor_pointer()
-                                .child("Show images from all subdirectories")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_recursive_grid(cx);
-                                })),
+                            ui::button(
+                                "map-show-images-recursively",
+                                "Show images from all subdirectories",
+                                ui::ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_recursive_grid(cx);
+                            })),
                         ),
                 )
             })
             .when(
                 self.settings.online_map_permission == config::OnlineMapPermission::Unknown,
                 |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(gpui::rgba(0x081015aa))
-                            .child(
-                                div()
-                                    .w(px(520.0))
-                                    .p_5()
-                                    .rounded_md()
-                                    .bg(rgb(0x1b252d))
-                                    .text_color(rgb(0xe3e8ec))
-                                    .child("Enable online map detail?")
-                                    .child(
-                                        div()
-                                            .mt_2()
-                                            .text_sm()
-                                            .text_color(rgb(0xaebbc3))
-                                            .child("OpenFreeMap receives tile coordinates for the area you view. Rekesz sends no photos, filenames, or photo metadata."),
+                    let card = ui::dialog_card("online-map-consent-dialog", 520.0)
+                        .p_5()
+                        .gap_3()
+                        .child(ui::dialog_title("Enable online map detail?"))
+                        .child(ui::dialog_subtitle(
+                            "OpenFreeMap receives tile coordinates for the area you view. Rekesz sends no photos, filenames, or photo metadata.",
+                        ))
+                        .child(
+                            ui::dialog_footer()
+                                .child(
+                                    ui::button(
+                                        "keep-map-offline",
+                                        "Keep Offline",
+                                        ui::ButtonVariant::Default,
                                     )
-                                    .child(
-                                        div()
-                                            .mt_4()
-                                            .flex()
-                                            .gap_2()
-                                            .child(map_control("enable-online-map", "Enable Online Detail").on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_online_map_permission(config::OnlineMapPermission::Enabled, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            ))
-                                            .child(map_control("keep-map-offline", "Keep Offline").on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.set_online_map_permission(config::OnlineMapPermission::Disabled, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )),
-                                    ),
-                            ),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_online_map_permission(
+                                            config::OnlineMapPermission::Disabled,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    ui::button(
+                                        "enable-online-map",
+                                        "Enable Online Detail",
+                                        ui::ButtonVariant::Primary,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_online_map_permission(
+                                            config::OnlineMapPermission::Enabled,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        );
+                    this.child(
+                        ui::dialog_backdrop("online-map-consent-backdrop")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(card),
                     )
                 },
             )
@@ -367,41 +356,53 @@ impl PictureBrowser {
                     .top(px(12.0))
                     .flex()
                     .gap_1()
-                    .child(map_control("map-zoom-out", "−").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.map_camera.zoom_by(-1.0);
-                            this.map_fit_node = None;
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(map_control("map-zoom-in", "+").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.map_camera.zoom_by(1.0);
-                            this.map_fit_node = None;
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(map_control("map-fit", "Fit").on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dismiss_map_card();
-                            this.fit_map_to_selected_images();
-                            this.map_pending_fit = None;
-                            this.request_map_render(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_map_card();
+                                    this.map_camera.zoom_by(-1.0);
+                                    this.map_fit_node = None;
+                                    this.map_pending_fit = None;
+                                    this.request_map_render(cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(map_control("map-zoom-out", "−")),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_map_card();
+                                    this.map_camera.zoom_by(1.0);
+                                    this.map_fit_node = None;
+                                    this.map_pending_fit = None;
+                                    this.request_map_render(cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(map_control("map-zoom-in", "+")),
+                    )
+                    .child(
+                        div()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dismiss_map_card();
+                                    this.fit_map_to_selected_images();
+                                    this.map_pending_fit = None;
+                                    this.request_map_render(cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(map_control("map-fit", "Fit")),
+                    ),
             )
             .child(
                 div()
@@ -486,11 +487,9 @@ impl PictureBrowser {
                                 .items_center()
                                 .justify_between()
                                 .child(format!("{} photos here", card.total))
-                                .child(map_control("map-card-close", "×").on_mouse_down(
-                                    MouseButton::Left,
+                                .child(map_control("map-card-close", "×").on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.dismiss_map_card();
-                                        cx.stop_propagation();
                                         cx.notify();
                                     }),
                                 )),
@@ -509,13 +508,9 @@ impl PictureBrowser {
                                     |this| {
                                         this.child(
                                             map_control("map-card-zoom", "Zoom to cluster")
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.zoom_to_map_card(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                ),
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.zoom_to_map_card(cx);
+                                                })),
                                         )
                                     },
                                 )
@@ -525,18 +520,14 @@ impl PictureBrowser {
                                         card.page + 1,
                                         card.page_count()
                                     ))
-                                    .child(map_control("map-card-previous", "←").on_mouse_down(
-                                        MouseButton::Left,
+                                    .child(map_control("map-card-previous", "←").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.navigate_map_card(-1, cx);
-                                            cx.stop_propagation();
                                         }),
                                     ))
-                                    .child(map_control("map-card-next", "→").on_mouse_down(
-                                        MouseButton::Left,
+                                    .child(map_control("map-card-next", "→").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.navigate_map_card(1, cx);
-                                            cx.stop_propagation();
                                         }),
                                     ))
                                 }),
@@ -744,7 +735,7 @@ impl PictureBrowser {
 
     pub(crate) fn map_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -775,18 +766,9 @@ pub(crate) fn photo_count_label(count: usize) -> String {
     }
 }
 
-pub(crate) fn map_control(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(|| format!("#{id}"))
-        .min_w(px(34.0))
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .bg(rgb(0x303b43))
-        .text_color(rgb(0xe0e7ea))
-        .text_center()
-        .cursor_pointer()
-        .hover(|this| this.bg(rgb(0x465761)))
-        .child(label)
+pub(crate) fn map_control(
+    id: &'static str,
+    label: &'static str,
+) -> gpui_kit::component::button::Button {
+    ui::button(id, label, ui::ButtonVariant::Default).min_w(px(34.0))
 }

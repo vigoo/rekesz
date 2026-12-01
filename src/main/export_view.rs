@@ -10,9 +10,8 @@ use std::{
     time::SystemTime,
 };
 
-use gpui::{
-    AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton, PathPromptOptions, Window,
-};
+use gpui::{AnyElement, Context, Entity, KeyDownEvent, PathPromptOptions, Window};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 
 use super::*;
 use rekesz::export::{
@@ -20,37 +19,24 @@ use rekesz::export::{
     ExportResizeMode, ExportSettings, ExportStatus,
 };
 
-/// Which text input inside the export dialog currently owns the caret.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ExportInputField {
-    Destination,
-    SequencePrefix,
-    NamingTemplate,
-    SequenceStart,
-    JpegQuality,
-    ResizeLongEdge,
-    ResizeMaxWidth,
-    ResizeMaxHeight,
-    ResizePercent,
-}
-
-/// Active modal export dialog state.
-#[derive(Clone, Debug)]
+/// Active modal export dialog state backed by `gpui-kit` `InputState`s and a
+/// `SliderState` for JPEG quality.
 pub(crate) struct ExportDialogState {
     pub(crate) sources: Vec<(PathBuf, Option<SystemTime>)>,
     pub(crate) scope_label: String,
     pub(crate) draft: ExportSettings,
-    pub(crate) destination_input: ui::TextFieldState,
-    pub(crate) sequence_prefix_input: ui::TextFieldState,
-    pub(crate) naming_template_input: ui::TextFieldState,
-    pub(crate) sequence_start_input: ui::TextFieldState,
-    pub(crate) jpeg_quality_input: ui::TextFieldState,
-    pub(crate) long_edge_input: ui::TextFieldState,
-    pub(crate) max_width_input: ui::TextFieldState,
-    pub(crate) max_height_input: ui::TextFieldState,
-    pub(crate) percent_input: ui::TextFieldState,
-    pub(crate) active_field: Option<ExportInputField>,
+    pub(crate) destination_input: Entity<InputState>,
+    pub(crate) sequence_prefix_input: Entity<InputState>,
+    pub(crate) naming_template_input: Entity<InputState>,
+    pub(crate) sequence_start_input: Entity<InputState>,
+    pub(crate) jpeg_quality_input: Entity<InputState>,
+    pub(crate) jpeg_quality_slider: Entity<SliderState>,
+    pub(crate) long_edge_input: Entity<InputState>,
+    pub(crate) max_width_input: Entity<InputState>,
+    pub(crate) max_height_input: Entity<InputState>,
+    pub(crate) percent_input: Entity<InputState>,
     pub(crate) error: Option<String>,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl ExportDialogState {
@@ -58,87 +44,151 @@ impl ExportDialogState {
         sources: Vec<(PathBuf, Option<SystemTime>)>,
         scope_label: String,
         mut settings: ExportSettings,
+        window: &mut Window,
+        cx: &mut Context<PictureBrowser>,
     ) -> Self {
         settings.normalize();
         let destination = settings.destination.clone().unwrap_or_else(|| {
             ExportSettings::fallback_destination(sources.first().map(|(p, _)| p.as_path()))
         });
         settings.destination = Some(destination.clone());
+
+        let destination_input = ui::new_input_state(
+            window,
+            cx,
+            "/path/to/export/folder",
+            destination.to_string_lossy().into_owned(),
+            false,
+        );
+        let sequence_prefix_input =
+            ui::new_input_state(window, cx, "photo", settings.sequence_prefix.clone(), false);
+        let naming_template_input = ui::new_input_state(
+            window,
+            cx,
+            "{date}_{name}",
+            settings.naming_template.clone(),
+            false,
+        );
+        let sequence_start_input =
+            ui::new_input_state(window, cx, "1", settings.sequence_start.to_string(), false);
+        let jpeg_quality_input =
+            ui::new_input_state(window, cx, "90", settings.jpeg_quality.to_string(), false);
+        let jpeg_quality_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(f32::from(settings.jpeg_quality))
+        });
+        let long_edge_input = ui::new_input_state(
+            window,
+            cx,
+            "2048",
+            settings.resize_long_edge.to_string(),
+            false,
+        );
+        let max_width_input = ui::new_input_state(
+            window,
+            cx,
+            "1920",
+            settings.resize_max_width.to_string(),
+            false,
+        );
+        let max_height_input = ui::new_input_state(
+            window,
+            cx,
+            "1080",
+            settings.resize_max_height.to_string(),
+            false,
+        );
+        let percent_input =
+            ui::new_input_state(window, cx, "50", settings.resize_percent.to_string(), false);
+
+        let mut subscriptions = Vec::new();
+        for input in [
+            &destination_input,
+            &sequence_prefix_input,
+            &naming_template_input,
+            &sequence_start_input,
+            &jpeg_quality_input,
+            &long_edge_input,
+            &max_width_input,
+            &max_height_input,
+            &percent_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(dialog) = this.export_dialog.as_mut() {
+                            dialog.error = None;
+                        }
+                        this.sync_export_dialog_preview(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_export_dialog(window, cx);
+                    }
+                    _ => {}
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &jpeg_quality_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                let quality = value.start().round().clamp(1.0, 100.0) as u8;
+                let input = this
+                    .export_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.jpeg_quality_input.clone());
+                if let Some(dialog) = &mut this.export_dialog {
+                    dialog.draft.jpeg_quality = quality;
+                    dialog.error = None;
+                }
+                if let Some(input) = input {
+                    input.update(cx, |state, cx| {
+                        state.set_value(quality.to_string(), window, cx);
+                    });
+                }
+                cx.notify();
+            },
+        ));
+
         Self {
             sources,
             scope_label,
-            destination_input: ui::TextFieldState::new(destination.to_string_lossy().into_owned()),
-            sequence_prefix_input: ui::TextFieldState::new(settings.sequence_prefix.clone()),
-            naming_template_input: ui::TextFieldState::new(settings.naming_template.clone()),
-            sequence_start_input: ui::TextFieldState::new(settings.sequence_start.to_string()),
-            jpeg_quality_input: ui::TextFieldState::new(settings.jpeg_quality.to_string()),
-            long_edge_input: ui::TextFieldState::new(settings.resize_long_edge.to_string()),
-            max_width_input: ui::TextFieldState::new(settings.resize_max_width.to_string()),
-            max_height_input: ui::TextFieldState::new(settings.resize_max_height.to_string()),
-            percent_input: ui::TextFieldState::new(settings.resize_percent.to_string()),
+            destination_input,
+            sequence_prefix_input,
+            naming_template_input,
+            sequence_start_input,
+            jpeg_quality_input,
+            jpeg_quality_slider,
+            long_edge_input,
+            max_width_input,
+            max_height_input,
+            percent_input,
             draft: settings,
-            active_field: None,
             error: None,
-        }
-    }
-
-    /// Returns the ordered list of currently visible text inputs for Tab
-    /// cycling.
-    fn visible_fields(&self) -> Vec<ExportInputField> {
-        let mut fields = vec![ExportInputField::Destination];
-        match self.draft.naming_rule {
-            ExportNamingRule::Original => {}
-            ExportNamingRule::Sequence => {
-                fields.push(ExportInputField::SequencePrefix);
-                fields.push(ExportInputField::SequenceStart);
-            }
-            ExportNamingRule::Template => {
-                fields.push(ExportInputField::NamingTemplate);
-                fields.push(ExportInputField::SequenceStart);
-            }
-        }
-        if self.draft.format.supports_quality() {
-            fields.push(ExportInputField::JpegQuality);
-        }
-        if self.draft.resize_enabled {
-            match self.draft.resize_mode {
-                ExportResizeMode::LongEdge => fields.push(ExportInputField::ResizeLongEdge),
-                ExportResizeMode::FitBounds => {
-                    fields.push(ExportInputField::ResizeMaxWidth);
-                    fields.push(ExportInputField::ResizeMaxHeight);
-                }
-                ExportResizeMode::Percentage => fields.push(ExportInputField::ResizePercent),
-            }
-        }
-        fields
-    }
-
-    fn field_mut(&mut self, field: ExportInputField) -> &mut ui::TextFieldState {
-        match field {
-            ExportInputField::Destination => &mut self.destination_input,
-            ExportInputField::SequencePrefix => &mut self.sequence_prefix_input,
-            ExportInputField::NamingTemplate => &mut self.naming_template_input,
-            ExportInputField::SequenceStart => &mut self.sequence_start_input,
-            ExportInputField::JpegQuality => &mut self.jpeg_quality_input,
-            ExportInputField::ResizeLongEdge => &mut self.long_edge_input,
-            ExportInputField::ResizeMaxWidth => &mut self.max_width_input,
-            ExportInputField::ResizeMaxHeight => &mut self.max_height_input,
-            ExportInputField::ResizePercent => &mut self.percent_input,
+            _subscriptions: subscriptions,
         }
     }
 
     /// Synchronizes parsed text-input values into `self.draft` (for live
     /// preview) and returns a validation error if any visible numeric input is
     /// unparseable or out of range.
-    pub(crate) fn sync_inputs_into_draft(&mut self) -> Result<(), String> {
-        let dest_trimmed = self.destination_input.text().trim();
+    pub(crate) fn sync_inputs_into_draft(&mut self, cx: &App) -> Result<(), String> {
+        let dest_val = self.destination_input.read(cx).value();
+        let dest_trimmed = dest_val.trim();
         self.draft.destination = if dest_trimmed.is_empty() {
             None
         } else {
             Some(PathBuf::from(dest_trimmed))
         };
-        self.draft.sequence_prefix = self.sequence_prefix_input.text().to_owned();
-        self.draft.naming_template = self.naming_template_input.text().to_owned();
+        self.draft.sequence_prefix = self.sequence_prefix_input.read(cx).value().to_string();
+        self.draft.naming_template = self.naming_template_input.read(cx).value().to_string();
 
         if matches!(
             self.draft.naming_rule,
@@ -146,7 +196,8 @@ impl ExportDialogState {
         ) {
             self.draft.sequence_start = self
                 .sequence_start_input
-                .text()
+                .read(cx)
+                .value()
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| "Start number must be a whole number.".to_owned())?;
@@ -154,7 +205,8 @@ impl ExportDialogState {
         if self.draft.format.supports_quality() {
             let quality = self
                 .jpeg_quality_input
-                .text()
+                .read(cx)
+                .value()
                 .trim()
                 .parse::<u16>()
                 .map_err(|_| "JPEG quality must be a number between 1 and 100.".to_owned())?;
@@ -168,7 +220,8 @@ impl ExportDialogState {
                 ExportResizeMode::LongEdge => {
                     self.draft.resize_long_edge = self
                         .long_edge_input
-                        .text()
+                        .read(cx)
+                        .value()
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| "Long edge must be a whole number of pixels.".to_owned())?;
@@ -176,13 +229,15 @@ impl ExportDialogState {
                 ExportResizeMode::FitBounds => {
                     self.draft.resize_max_width = self
                         .max_width_input
-                        .text()
+                        .read(cx)
+                        .value()
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| "Max width must be a whole number of pixels.".to_owned())?;
                     self.draft.resize_max_height = self
                         .max_height_input
-                        .text()
+                        .read(cx)
+                        .value()
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| "Max height must be a whole number of pixels.".to_owned())?;
@@ -190,7 +245,8 @@ impl ExportDialogState {
                 ExportResizeMode::Percentage => {
                     self.draft.resize_percent = self
                         .percent_input
-                        .text()
+                        .read(cx)
+                        .value()
                         .trim()
                         .parse::<u16>()
                         .map_err(|_| {
@@ -203,43 +259,60 @@ impl ExportDialogState {
     }
 
     /// Best-effort sync for live filename preview while the user is typing.
-    fn sync_for_preview(&mut self) {
-        let dest_trimmed = self.destination_input.text().trim();
+    fn sync_for_preview(&mut self, cx: &App) -> Option<u8> {
+        let dest_val = self.destination_input.read(cx).value();
+        let dest_trimmed = dest_val.trim();
         self.draft.destination = if dest_trimmed.is_empty() {
             None
         } else {
             Some(PathBuf::from(dest_trimmed))
         };
-        self.draft.sequence_prefix = self.sequence_prefix_input.text().to_owned();
-        self.draft.naming_template = self.naming_template_input.text().to_owned();
-        if let Ok(start) = self.sequence_start_input.text().trim().parse::<u32>() {
+        self.draft.sequence_prefix = self.sequence_prefix_input.read(cx).value().to_string();
+        self.draft.naming_template = self.naming_template_input.read(cx).value().to_string();
+        if let Ok(start) = self
+            .sequence_start_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+        {
             self.draft.sequence_start = start;
         }
-        if let Ok(q) = self.jpeg_quality_input.text().trim().parse::<u8>()
+        let mut updated_quality = None;
+        if let Ok(q) = self
+            .jpeg_quality_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
             && (1..=100).contains(&q)
         {
+            if self.draft.jpeg_quality != q {
+                updated_quality = Some(q);
+            }
             self.draft.jpeg_quality = q;
         }
-        if let Ok(v) = self.long_edge_input.text().trim().parse::<u32>()
+        if let Ok(v) = self.long_edge_input.read(cx).value().trim().parse::<u32>()
             && v > 0
         {
             self.draft.resize_long_edge = v;
         }
-        if let Ok(v) = self.max_width_input.text().trim().parse::<u32>()
+        if let Ok(v) = self.max_width_input.read(cx).value().trim().parse::<u32>()
             && v > 0
         {
             self.draft.resize_max_width = v;
         }
-        if let Ok(v) = self.max_height_input.text().trim().parse::<u32>()
+        if let Ok(v) = self.max_height_input.read(cx).value().trim().parse::<u32>()
             && v > 0
         {
             self.draft.resize_max_height = v;
         }
-        if let Ok(v) = self.percent_input.text().trim().parse::<u16>()
+        if let Ok(v) = self.percent_input.read(cx).value().trim().parse::<u16>()
             && v > 0
         {
             self.draft.resize_percent = v;
         }
+        updated_quality
     }
 
     fn footer_summary(&self) -> String {
@@ -333,7 +406,6 @@ impl PictureBrowser {
         if self.has_active_overlay() || self.directory_view_mode != DirectoryViewMode::Grid {
             return;
         }
-        self.show_file_menu = false;
         match &self.main_view {
             MainView::Image(view) => {
                 let path = view.path.clone();
@@ -372,8 +444,6 @@ impl PictureBrowser {
         self.path_context_menu = None;
         self.selection_context_menu = None;
         self.selections_menu_open = false;
-        self.show_file_menu = false;
-        self.show_view_menu = false;
         if paths.is_empty() {
             return;
         }
@@ -388,37 +458,64 @@ impl PictureBrowser {
             sources,
             scope_label,
             self.settings.export.clone(),
+            window,
+            cx,
         ));
-        self.export_dialog_focus.focus(window);
+        self.export_dialog_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn sync_export_dialog_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (slider, updated_quality) = {
+            let Some(dialog) = self.export_dialog.as_mut() else {
+                return;
+            };
+            let q = dialog.sync_for_preview(cx);
+            (dialog.jpeg_quality_slider.clone(), q)
+        };
+        if let Some(q) = updated_quality {
+            slider.update(cx, |state, cx| {
+                state.set_value(f32::from(q), window, cx);
+            });
+        }
     }
 
     pub(crate) fn dismiss_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.export_dialog = None;
-        window.focus(&self.main_focus);
+        window.focus(&self.main_focus, cx);
         cx.notify();
     }
 
-    pub(crate) fn choose_export_destination(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn choose_export_destination(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Choose export folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let path = match selection.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 _ => None,
             };
             if let Some(path) = path {
-                this.update(cx, |this, cx| {
+                this.update_in(cx, |this, window, cx| {
+                    let input = this
+                        .export_dialog
+                        .as_ref()
+                        .map(|dialog| dialog.destination_input.clone());
                     if let Some(dialog) = &mut this.export_dialog {
-                        dialog
-                            .destination_input
-                            .set_text(path.to_string_lossy().into_owned());
-                        dialog.draft.destination = Some(path);
+                        dialog.draft.destination = Some(path.clone());
                         dialog.error = None;
+                    }
+                    if let Some(input) = input {
+                        input.update(cx, |state, cx| {
+                            state.set_value(path.to_string_lossy().into_owned(), window, cx);
+                        });
                     }
                     cx.notify();
                 })
@@ -437,77 +534,31 @@ impl PictureBrowser {
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.dismiss_export_dialog(window, cx);
-                return;
             }
             "enter" => {
                 self.submit_export_dialog(window, cx);
-                return;
-            }
-            "tab" => {
-                if let Some(dialog) = &mut self.export_dialog {
-                    let fields = dialog.visible_fields();
-                    if !fields.is_empty() {
-                        let reverse = event.keystroke.modifiers.shift;
-                        let next = match dialog
-                            .active_field
-                            .and_then(|active| fields.iter().position(|&f| f == active))
-                        {
-                            Some(idx) if reverse => {
-                                if idx == 0 {
-                                    fields.len() - 1
-                                } else {
-                                    idx - 1
-                                }
-                            }
-                            Some(idx) => (idx + 1) % fields.len(),
-                            None if reverse => fields.len() - 1,
-                            None => 0,
-                        };
-                        dialog.active_field = Some(fields[next]);
-                        cx.notify();
-                    }
-                }
-                return;
             }
             _ => {}
-        }
-
-        let Some(active) = self.export_dialog.as_ref().and_then(|d| d.active_field) else {
-            return;
-        };
-        let clipboard_read = cx.read_from_clipboard().and_then(|item| item.text());
-        let mut clipboard_written: Option<String> = None;
-        let outcome = if let Some(dialog) = &mut self.export_dialog {
-            let outcome = dialog.field_mut(active).handle_key_down(
-                event,
-                || clipboard_read,
-                |copied| clipboard_written = Some(copied),
-            );
-            if outcome == ui::TextFieldKeyOutcome::Changed {
-                dialog.sync_for_preview();
-                dialog.error = None;
-            }
-            outcome
-        } else {
-            ui::TextFieldKeyOutcome::Ignored
-        };
-        if let Some(copied) = clipboard_written {
-            cx.write_to_clipboard(ClipboardItem::new_string(copied));
-        }
-        if outcome != ui::TextFieldKeyOutcome::Ignored {
-            cx.notify();
         }
     }
 
     pub(crate) fn submit_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.export_dialog else {
-            return;
+        let result = {
+            let Some(dialog) = &mut self.export_dialog else {
+                return;
+            };
+            dialog.sync_inputs_into_draft(cx)
         };
-        if let Err(message) = dialog.sync_inputs_into_draft() {
-            dialog.error = Some(message);
+        if let Err(message) = result {
+            if let Some(dialog) = &mut self.export_dialog {
+                dialog.error = Some(message);
+            }
             cx.notify();
             return;
         }
+        let Some(dialog) = &self.export_dialog else {
+            return;
+        };
         let settings = dialog.draft.clone();
         let sources = dialog.sources.clone();
         let scope_label = dialog.scope_label.clone();
@@ -671,13 +722,10 @@ impl PictureBrowser {
 
     pub(crate) fn render_export_dialog(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let dialog = self.export_dialog.as_ref()?;
-        let dialog_focused = self.export_dialog_focus.is_focused(window);
-        let is_focused =
-            |field: ExportInputField| dialog_focused && dialog.active_field == Some(field);
         let count = dialog.sources.len();
         let title = if count == 1 {
             "Export 1 photo".to_owned()
@@ -703,24 +751,6 @@ impl PictureBrowser {
             previews.join(", ")
         };
 
-        let make_focusable_input = |id: &'static str,
-                                    field: ExportInputField,
-                                    state: &ui::TextFieldState,
-                                    placeholder: &'static str,
-                                    cx: &mut Context<Self>| {
-            ui::text_input(id, state, placeholder, is_focused(field), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    if let Some(dialog) = &mut this.export_dialog {
-                        dialog.active_field = Some(field);
-                    }
-                    window.focus(&this.export_dialog_focus);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-        };
-
         // Section 1: Destination
         let destination_section = div()
             .flex()
@@ -733,15 +763,9 @@ impl PictureBrowser {
                     .items_center()
                     .gap_2()
                     .child(
-                        make_focusable_input(
-                            "export-destination-input",
-                            ExportInputField::Destination,
-                            &dialog.destination_input,
-                            "/path/to/export/folder",
-                            cx,
-                        )
-                        .flex_1()
-                        .min_w_0(),
+                        ui::input_field("export-destination-input", &dialog.destination_input)
+                            .flex_1()
+                            .min_w_0(),
                     )
                     .child(
                         ui::button(
@@ -749,11 +773,8 @@ impl PictureBrowser {
                             "Browse…",
                             ui::ButtonVariant::Default,
                         )
-                        .h(px(34.0))
-                        .flex()
-                        .items_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.choose_export_destination(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.choose_export_destination(window, cx);
                         })),
                     ),
             )
@@ -861,12 +882,9 @@ impl PictureBrowser {
                                         .text_color(rgb(ui::TEXT_DIM))
                                         .child("Prefix"),
                                 )
-                                .child(make_focusable_input(
+                                .child(ui::input_field(
                                     "export-sequence-prefix-input",
-                                    ExportInputField::SequencePrefix,
                                     &dialog.sequence_prefix_input,
-                                    "photo",
-                                    cx,
                                 )),
                         )
                         .child(
@@ -882,12 +900,9 @@ impl PictureBrowser {
                                         .text_color(rgb(ui::TEXT_DIM))
                                         .child("Start number"),
                                 )
-                                .child(make_focusable_input(
+                                .child(ui::input_field(
                                     "export-sequence-start-input",
-                                    ExportInputField::SequenceStart,
                                     &dialog.sequence_start_input,
-                                    "1",
-                                    cx,
                                 )),
                         ),
                 );
@@ -910,30 +925,25 @@ impl PictureBrowser {
                 );
                 for &(btn_id, token) in tokens {
                     token_row = token_row.child(
-                        div()
-                            .id(btn_id)
-                            .debug_selector(move || format!("#{btn_id}"))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(ui::DEFAULT_SURFACE))
-                            .border_1()
-                            .border_color(rgb(ui::BORDER_STRONG))
-                            .hover(|s| s.bg(rgb(ui::DEFAULT_HOVER)))
-                            .text_xs()
-                            .text_color(rgb(ui::ACCENT_TEXT))
-                            .cursor_pointer()
-                            .child(token)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        ui::button(btn_id, token, ui::ButtonVariant::Default).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                let input = this
+                                    .export_dialog
+                                    .as_ref()
+                                    .map(|dialog| dialog.naming_template_input.clone());
+                                if let Some(input) = input {
+                                    input.update(cx, |state, cx| {
+                                        state.insert(token, window, cx);
+                                    });
+                                    input.read(cx).focus_handle(cx).focus(window, cx);
+                                }
                                 if let Some(dialog) = &mut this.export_dialog {
-                                    dialog.naming_template_input.replace_selection(token);
-                                    dialog.sync_for_preview();
-                                    dialog.active_field = Some(ExportInputField::NamingTemplate);
                                     dialog.error = None;
                                 }
-                                window.focus(&this.export_dialog_focus);
+                                this.sync_export_dialog_preview(window, cx);
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     );
                 }
 
@@ -956,12 +966,9 @@ impl PictureBrowser {
                                             .text_color(rgb(ui::TEXT_DIM))
                                             .child("Template"),
                                     )
-                                    .child(make_focusable_input(
+                                    .child(ui::input_field(
                                         "export-naming-template-input",
-                                        ExportInputField::NamingTemplate,
                                         &dialog.naming_template_input,
-                                        "{date}_{name}",
-                                        cx,
                                     )),
                             )
                             .child(
@@ -977,12 +984,9 @@ impl PictureBrowser {
                                             .text_color(rgb(ui::TEXT_DIM))
                                             .child("Start number"),
                                     )
-                                    .child(make_focusable_input(
+                                    .child(ui::input_field(
                                         "export-sequence-start-input",
-                                        ExportInputField::SequenceStart,
                                         &dialog.sequence_start_input,
-                                        "1",
-                                        cx,
                                     )),
                             ),
                     )
@@ -1073,72 +1077,70 @@ impl PictureBrowser {
                 ("export-quality-95", 95),
                 ("export-quality-100", 100),
             ];
-            let mut presets_row = div().flex().items_center().gap_1();
+            let mut presets_row = ui::segmented_track("export-quality-presets");
             for &(preset_id, preset_val) in quality_presets {
                 let selected = dialog.draft.jpeg_quality == preset_val;
                 presets_row = presets_row.child(
-                    div()
-                        .id(preset_id)
-                        .debug_selector(move || format!("#{preset_id}"))
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            ui::ACCENT_BORDER
-                        } else {
-                            ui::BORDER_STRONG
-                        }))
-                        .bg(rgb(if selected {
-                            ui::ACCENT_SURFACE
-                        } else {
-                            ui::DEFAULT_SURFACE
-                        }))
-                        .text_color(rgb(if selected {
-                            ui::TEXT_EMPHASIS
-                        } else {
-                            ui::TEXT_DIM
-                        }))
-                        .hover(|s| s.bg(rgb(ui::DEFAULT_HOVER)))
-                        .child(format!("{preset_val}%"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    ui::segmented_option(preset_id, format!("{preset_val}%"), selected).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            let handles = this.export_dialog.as_ref().map(|dialog| {
+                                (
+                                    dialog.jpeg_quality_input.clone(),
+                                    dialog.jpeg_quality_slider.clone(),
+                                )
+                            });
                             if let Some(dialog) = &mut this.export_dialog {
                                 dialog.draft.jpeg_quality = preset_val;
-                                dialog.jpeg_quality_input.set_text(preset_val.to_string());
                                 dialog.error = None;
                             }
+                            if let Some((input, slider)) = handles {
+                                input.update(cx, |s, cx| {
+                                    s.set_value(preset_val.to_string(), window, cx);
+                                });
+                                slider.update(cx, |s, cx| {
+                                    s.set_value(f32::from(preset_val), window, cx);
+                                });
+                            }
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 );
             }
-            format_section = format_section.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().text_sm().text_color(rgb(ui::TEXT)).child("Quality"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(presets_row)
-                            .child(
-                                make_focusable_input(
-                                    "export-jpeg-quality-input",
-                                    ExportInputField::JpegQuality,
-                                    &dialog.jpeg_quality_input,
-                                    "90",
-                                    cx,
+            format_section = format_section
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().text_sm().text_color(rgb(ui::TEXT)).child("Quality"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(presets_row)
+                                .child(
+                                    ui::input_field(
+                                        "export-jpeg-quality-input",
+                                        &dialog.jpeg_quality_input,
+                                    )
+                                    .w(px(62.0)),
                                 )
-                                .w(px(62.0)),
-                            )
-                            .child(div().text_xs().text_color(rgb(ui::TEXT_DIM)).child("%")),
-                    ),
-            );
+                                .child(div().text_xs().text_color(rgb(ui::TEXT_DIM)).child("%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("export-jpeg-quality-slider")
+                        .debug_selector(|| "#export-jpeg-quality-slider".to_owned())
+                        .w_full()
+                        .px_1()
+                        .child(
+                            Slider::new(&dialog.jpeg_quality_slider)
+                                .accessibility_label("JPEG quality"),
+                        ),
+                );
         } else {
             format_section = format_section.child(
                 div()
@@ -1223,12 +1225,9 @@ impl PictureBrowser {
                             .items_center()
                             .gap_2()
                             .child(
-                                make_focusable_input(
+                                ui::input_field(
                                     "export-resize-long-edge-input",
-                                    ExportInputField::ResizeLongEdge,
                                     &dialog.long_edge_input,
-                                    "2048",
-                                    cx,
                                 )
                                 .w(px(110.0)),
                             )
@@ -1251,23 +1250,17 @@ impl PictureBrowser {
                             .items_center()
                             .gap_2()
                             .child(
-                                make_focusable_input(
+                                ui::input_field(
                                     "export-resize-width-input",
-                                    ExportInputField::ResizeMaxWidth,
                                     &dialog.max_width_input,
-                                    "1920",
-                                    cx,
                                 )
                                 .w(px(96.0)),
                             )
                             .child(div().text_sm().text_color(rgb(ui::TEXT_DIM)).child("×"))
                             .child(
-                                make_focusable_input(
+                                ui::input_field(
                                     "export-resize-height-input",
-                                    ExportInputField::ResizeMaxHeight,
                                     &dialog.max_height_input,
-                                    "1080",
-                                    cx,
                                 )
                                 .w(px(96.0)),
                             )
@@ -1285,12 +1278,9 @@ impl PictureBrowser {
                             .items_center()
                             .gap_2()
                             .child(
-                                make_focusable_input(
+                                ui::input_field(
                                     "export-resize-percent-input",
-                                    ExportInputField::ResizePercent,
                                     &dialog.percent_input,
-                                    "50",
-                                    cx,
                                 )
                                 .w(px(90.0)),
                             )
@@ -1346,17 +1336,6 @@ impl PictureBrowser {
         let card = ui::dialog_card("export-dialog-card", 600.0)
             .max_h(px(780.0))
             .min_h_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if let Some(dialog) = &mut this.export_dialog {
-                        dialog.active_field = None;
-                    }
-                    window.focus(&this.export_dialog_focus);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
             // Header
             .child(
                 div()
@@ -1382,7 +1361,6 @@ impl PictureBrowser {
                     .child(self.render_scroll_handle_scrollbar(
                         "export-dialog-scrollbar",
                         self.export_dialog_scroll.clone(),
-                        ScrollbarTarget::ExportDialog,
                         cx,
                     )),
             )
@@ -1453,11 +1431,18 @@ impl PictureBrowser {
         Some(
             ui::dialog_backdrop("export-dialog-backdrop")
                 .track_focus(&self.export_dialog_focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.export_dialog_key_down(event, window, cx);
+                .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                    this.dismiss_export_dialog(window, cx);
                     cx.stop_propagation();
                 }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "escape" | "enter") {
+                        this.export_dialog_key_down(event, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(card)
+                .focus_trap("export-dialog-trap", &self.export_dialog_focus)
                 .into_any_element(),
         )
     }

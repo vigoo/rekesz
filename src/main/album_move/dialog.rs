@@ -6,7 +6,7 @@
 //! move is pending, running or over. A running move has no buttons: there is
 //! nothing safe to cancel between the rename and the catalog commit.
 
-use gpui::{AnyElement, Context, Window, div, px, relative, rgb};
+use gpui::{AnyElement, Context, Window, div, rgb};
 
 use super::*;
 use crate::ui::{self, ButtonVariant};
@@ -23,20 +23,17 @@ impl PictureBrowser {
         let dialog = self.album_move.dialog.as_ref()?;
         let panel = self.render_album_move_card(dialog, cx);
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .debug_selector(|| "#album-move-dialog".to_owned())
-                .bg(gpui::rgba(ui::SCRIM))
+            ui::dialog_backdrop("album-move-dialog")
                 .track_focus(&self.album_move.focus)
+                .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                    this.handle_album_move_escape(window, cx);
+                    cx.stop_propagation();
+                }))
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     this.album_move_key_down(event, window, cx);
                 }))
                 .child(panel)
+                .focus_trap("album-move-dialog-trap", &self.album_move.focus)
                 .into_any_element(),
         )
     }
@@ -113,30 +110,14 @@ impl PictureBrowser {
             }
         };
 
-        let panel = div()
-            .w(px(520.0))
+        let panel = ui::dialog_card("album-move-card", 520.0)
             .p_5()
-            .rounded_md()
-            .debug_selector(|| "#album-move-card".to_owned())
-            .bg(rgb(ui::DIALOG))
-            .border_1()
+            .gap_3()
             .border_color(rgb(ui::ACCENT_BORDER))
-            .child(
-                div()
-                    .text_lg()
-                    .mb_3()
-                    .text_color(rgb(ui::TEXT_EMPHASIS))
-                    .child(title),
-            )
-            .child(div().mb_3().text_color(rgb(ui::TEXT)).child(line))
+            .child(ui::dialog_title(title))
+            .child(div().text_color(rgb(ui::TEXT)).child(line))
             .when(!detail.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .mb_3()
-                        .text_sm()
-                        .text_color(rgb(ui::TEXT_DIM))
-                        .child(detail),
-                )
+                panel.child(ui::dialog_subtitle(detail))
             })
             // A determinate bar while the catalog rewrite is under way —
             // the long phase of a large album. The snapshot is refreshed by
@@ -153,7 +134,6 @@ impl PictureBrowser {
                         div()
                             .debug_selector(|| "#album-job-progress".to_owned())
                             .mt_1()
-                            .mb_3()
                             .child(
                                 div()
                                     .flex()
@@ -169,31 +149,16 @@ impl PictureBrowser {
                                 div()
                                     .debug_selector(|| "#album-job-progress-track".to_owned())
                                     .mt_1()
-                                    .h(px(4.0))
-                                    .rounded_sm()
-                                    .bg(rgb(ui::BORDER))
-                                    .child(
-                                        div()
-                                            .debug_selector(|| {
-                                                "#album-job-progress-fill".to_owned()
-                                            })
-                                            .h_full()
-                                            .rounded_sm()
-                                            .bg(rgb(ui::ACCENT))
-                                            .w(relative(fraction)),
-                                    ),
+                                    .child(ui::progress_bar("album-job-progress-fill", fraction)),
                             ),
                     )
                 },
             )
             .child(match buttons {
-                Buttons::None => div(),
+                Buttons::None => div().into_any_element(),
                 // "Move" is a click, deliberately: a confirmation must not
                 // fire from a single keypress.
-                Buttons::CancelMove => div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
+                Buttons::CancelMove => ui::dialog_footer()
                     .child(
                         ui::button("album-move-cancel", "Cancel", ButtonVariant::Default).on_click(
                             cx.listener(|this, _, window, cx| {
@@ -204,14 +169,17 @@ impl PictureBrowser {
                     .child(
                         ui::button("album-move-confirm", "Move", ButtonVariant::Primary)
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_album_move(cx))),
-                    ),
-                Buttons::Dismiss => div().flex().justify_end().child(
-                    ui::button("album-move-dismiss", "OK", ButtonVariant::Default).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.dismiss_album_move(window, cx);
-                        }),
-                    ),
-                ),
+                    )
+                    .into_any_element(),
+                Buttons::Dismiss => ui::dialog_footer()
+                    .child(
+                        ui::button("album-move-dismiss", "OK", ButtonVariant::Default).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_album_move(window, cx);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
             });
         panel.into_any_element()
     }
@@ -221,130 +189,72 @@ impl PictureBrowser {
     pub(crate) fn album_move_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.album_move.refocus) {
             let tree_focus = self.tree_focus.clone();
-            cx.defer_in(window, move |_, window, _| window.focus(&tree_focus));
+            cx.defer_in(window, move |_, window, cx| window.focus(&tree_focus, cx));
         }
         if std::mem::take(&mut self.album_move.focus_card) {
             let card_focus = self.album_move.focus.clone();
-            cx.defer_in(window, move |_, window, _| window.focus(&card_focus));
+            cx.defer_in(window, move |_, window, cx| window.focus(&card_focus, cx));
         }
     }
 }
 
 impl PictureBrowser {
-    /// The rename card: the folder's name in an input, `Enter` to rename,
-    /// `Esc` to close (emptying the input first when there is text).
+    /// The rename card: the folder's name in a `gpui-kit` `Input`, `Enter` to
+    /// rename, `Esc` to close (emptying the input first when there is text).
     fn render_album_rename_card(
         &self,
         dialog: &AlbumMoveDialog,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let AlbumMoveDialog::Renaming { album, name, error } = dialog else {
+        let AlbumMoveDialog::Renaming {
+            album,
+            input,
+            error,
+        } = dialog
+        else {
             unreachable!("only called for the rename card");
         };
-        let name = name.clone();
-        let caret_visible = self.album_move.rename_caret_visible;
-        // The input edits only at the end (characters append, backspace
-        // pops), so the caret is always after the last character.
-        let input = div()
-            .id("album-rename-input")
-            .debug_selector(|| "#album-rename-input".to_owned())
-            .flex_1()
-            .min_w_0()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(rgb(if error.is_none() {
-                ui::ACCENT_BORDER
-            } else {
-                ui::DANGER_BORDER
-            }))
-            .bg(rgb(ui::CANVAS_DEEP))
-            .text_sm()
-            .child(
-                div()
-                    .id("album-rename-input-line")
-                    .debug_selector(|| "#album-rename-input-line".to_owned())
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .truncate()
-                    .when(name.is_empty(), |line| {
-                        line.child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(ui::TEXT_FAINT))
-                                .child("Folder name"),
-                        )
-                    })
-                    .when(!name.is_empty(), |line| {
-                        line.child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(ui::TEXT))
-                                .child(name.clone()),
-                        )
-                    })
-                    .when(caret_visible, |line| {
-                        line.child(
-                            div()
-                                .debug_selector(|| "#album-rename-caret".to_owned())
-                                .flex_none()
-                                .w(px(2.0))
-                                .h(px(16.0))
-                                .ml(px(0.5))
-                                .bg(rgb(ui::TEXT_EMPHASIS)),
-                        )
-                    }),
-            );
-        let mut panel = div()
-            .w(px(520.0))
+        let mut panel = ui::dialog_card("album-rename-card", 520.0)
             .p_5()
-            .rounded_md()
-            .debug_selector(|| "#album-rename-card".to_owned())
-            .bg(rgb(ui::DIALOG))
-            .border_1()
+            .gap_3()
             .border_color(rgb(ui::ACCENT_BORDER))
+            .child(ui::dialog_title("Rename album"))
             .child(
                 div()
-                    .text_lg()
-                    .mb_3()
-                    .text_color(rgb(ui::TEXT_EMPHASIS))
-                    .child("Rename album"),
-            )
-            .child(
-                div()
-                    .mb_3()
                     .text_color(rgb(ui::TEXT))
                     .child(format!("Rename “{}” to…", path_display_name(album))),
             )
-            .child(div().flex().items_center().gap_2().child(input).child(
-                ui::button("album-rename-submit", "Rename", ButtonVariant::Primary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        let (album, typed) = this.album_rename_draft();
-                        this.submit_album_rename(album, typed, cx);
-                    }),
-                ),
-            ));
-        if let Some(error) = error {
-            panel = panel.child(
+            .child(
                 div()
-                    .mt_3()
-                    .text_sm()
-                    .text_color(rgb(ui::DANGER_TEXT))
-                    .child(error.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::input_field("album-rename-input", input)),
+                    )
+                    .child(
+                        ui::button("album-rename-submit", "Rename", ButtonVariant::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let (album, typed) = this.album_rename_draft(cx);
+                                this.submit_album_rename(album, typed, cx);
+                            })),
+                    ),
             );
+        if let Some(error) = error {
+            panel = panel.child(ui::inline_error(error.clone()));
         } else {
             panel = panel.child(
                 div()
-                    .mt_3()
                     .text_xs()
                     .text_color(rgb(ui::TEXT_DIM))
                     .child("Enter renames the folder and everything in it. Esc closes."),
             );
         }
         panel
-            .child(div().mt_3().flex().justify_end().child(
+            .child(ui::dialog_footer().child(
                 ui::button("album-rename-cancel", "Cancel", ButtonVariant::Default).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.dismiss_album_move(window, cx);
@@ -355,10 +265,10 @@ impl PictureBrowser {
     }
 
     /// What the rename card's input holds right now.
-    fn album_rename_draft(&self) -> (PathBuf, String) {
+    pub(super) fn album_rename_draft(&self, cx: &App) -> (PathBuf, String) {
         match &self.album_move.dialog {
-            Some(AlbumMoveDialog::Renaming { album, name, .. }) => {
-                (album.clone(), name.trim().to_owned())
+            Some(AlbumMoveDialog::Renaming { album, input, .. }) => {
+                (album.clone(), input.read(cx).value().trim().to_owned())
             }
             _ => (PathBuf::new(), String::new()),
         }

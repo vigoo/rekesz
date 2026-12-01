@@ -26,15 +26,20 @@ none fits.
 
 ## 2. Control idioms
 
-- **Buttons** have four variants: `primary` (one per view — the action you'd
-  reach for first), `default`, `subtle` (borderless), `danger`. If two
-  actions compete for `primary`, the design is wrong — pick the one that
-  advances the task.
+- **Buttons** (`ui::button` → `gpui_kit::component::button::Button`) have four
+  variants: `primary` (one per view — the action you'd reach for first),
+  `default` (outlined), `subtle` (ghost/borderless), `danger`. If two actions
+  compete for `primary`, the design is wrong — pick the one that advances the
+  task.
 - **Chips** (small rounded rect, 11–12px) carry *state*, not actions:
   counts, filters, scopes (`person filter ✕` is a chip with a dismiss
   affordance — a chip that does something on click is a button).
-- **Toggles are checkboxes or segmented pairs** (Enabled/Disabled), never
-  cycling pill buttons. Pickers are comboboxes. This was explicit feedback.
+- **Toggles are checkboxes (`ui::checkbox` → `gpui_kit::component::checkbox::Checkbox`)
+  or segmented pairs (`ui::segmented_track` + `ui::segmented_option`)**, never
+  cycling pill buttons. Pickers are floating `gpui-kit` `Select` dropdowns
+  (`ui::select_field` + `SelectState<SearchableVec<ui::SelectOption<T>>>`),
+  never inline-reflowing lists. Continuous numeric values (e.g. JPEG quality)
+  use `gpui_kit::component::slider::{Slider, SliderState}`.
 - **Switcher buttons group by function**: browsing modes (Grid/Map/People)
   form one segmented group; unrelated toggles (Developed) sit apart. After
   any header change, re-check every adjacent grouping visually — this was
@@ -44,30 +49,41 @@ none fits.
   row belonging to the surface that understands them — never above panels
   that can't act on them.
 - **Dialogs are self-contained**: all controls inside the frame, one button
-  pair, visible draggable scrollbar when content overflows (wheel-only
-  scrolling is a defect). Always build modal dialogs with the shared
-  primitives in `src/ui.rs` (`ui::dialog_backdrop`, `ui::dialog_card`,
-  `ui::dialog_title`, `ui::dialog_subtitle`, `ui::dialog_footer`,
-  `ui::inline_error`, `ui::button`) — never hand-roll a raw `div()` modal.
-- **Context and popup menus** always use `ui::context_menu`, `ui::menu_header`,
-  `ui::menu_item`, `ui::menu_item_danger`, and `ui::menu_separator` so every
-  menu shares identical surface, border, elevation shadow, occlusion, hover
-  highlight, pointer cursor, and text contrast.
-- **Text inputs** always use `ui::TextFieldState` + `ui::text_input` (never a
-  hand-rolled `div()` with `push_str`/`pop`). Every text input must show a
-  visible focus border/halo and caret when focused, high-contrast value text
-  (`ui::TEXT_EMPHASIS`) vs muted placeholder (`ui::TEXT_FAINT`), selection
-  highlight, arrow/Home/End/Backspace/Delete navigation, and Ctrl/Cmd+A/C/X/V.
-- **Root text color & contrast**: GPUI 0.2.2 defaults inherited `text_color`
-  to black (`#000000`). The root window container sets `.bg(rgb(ui::CANVAS))`
-  and `.text_color(rgb(ui::TEXT))`, and every floating surface (`dialog_card`,
-  `context_menu`) sets `.text_color(rgb(ui::TEXT))` explicitly. Never rely on
-  GPUI's default text color, and never hard-code raw hex colors in render
-  functions when a `ui::` token or builder exists.
-- **Checkboxes** use `ui::checkbox` rather than ad-hoc styled squares.
-- **Tooltips** carry the fields that cannot be read off the item at a glance
-  (dimensions, capture time, format, flags) — see the grid tile tooltip as
-  the reference.
+  pair, visible draggable `gpui-kit` `Scrollbar` when content overflows
+  (wheel-only scrolling is a defect). Always build modal dialogs with the
+  shared `gpui-kit`-backed primitives in `src/ui.rs` (`ui::dialog_backdrop`
+  with `Role::Dialog` and `.occlude()`, `ui::dialog_card`, `ui::dialog_title`
+  / `DialogTitle`, `ui::dialog_subtitle` / `DialogDescription`,
+  `ui::dialog_footer` / `DialogFooter`, `ui::inline_error`, `ui::button`, and
+  `FocusTrapElement::focus_trap`) — never hand-roll a raw `div()` modal.
+- **Context and popup menus** always use `gpui_kit::component::menu::PopupMenu`
+  with `ui::popup_menu_item` anchored via `deferred(anchored().snap_to_window_with_margin(...))`
+  so every menu shares identical surface, border, elevation shadow, occlusion,
+  keyboard navigation, pointer cursor, and text contrast.
+- **Application menus** are declared once via `build_workspace_menus()` and
+  installed via `install_app_menus(cx)`: macOS uses the native system menu bar
+  (`cx.set_menus`) while Linux and Windows render `gpui_kit::component::menu::AppMenuBar`.
+- **Text inputs** always use `gpui_kit::component::input::{Input, InputState}`
+  via `ui::new_input_state`, `ui::input_field`, and `ui::input_field_cleanable`
+  (never a hand-rolled `div()` with `push_str`/`pop`). Do **not** call
+  `cx.stop_propagation()` unconditionally on ancestor `on_key_down` handlers
+  above a `gpui-kit` `Input`, or printable/IME input (`EntityInputHandler`)
+  will be blocked; handle Escape via `gpui_kit::component::input::Escape`.
+- **Progress bars & scrollbars & splitters**: progress bars use
+  `ui::progress_bar` / `ui::progress_bar_indeterminate` (`gpui_kit::component::progress::Progress`)
+  or `gpui_kit::base::{Progress, ProgressTrack, ProgressIndicator}` when an
+  exact non-animated fill width selector is needed. Every scrollable container
+  renders a `gpui-kit` `Scrollbar` (or `.overflow_y_scrollbar()`). Resizable
+  workspace panes use `gpui_kit::component::{h_resizable, resizable_panel, ResizableState}`.
+- **Root window & theme**: Windows open through `gpui_kit::open_window` (which
+  wraps the view in `gpui_kit::base::Root`), sync OS dark/light appearance via
+  `Theme::sync_system_appearance` + `window.observe_window_appearance`, and
+  explicitly keep the photo canvas dark (`#0b0d10` / `ui::CANVAS_DEEP`). Never
+  rely on GPUI's default text color, and never hard-code raw hex colors in
+  render functions when a `ui::` token or `cx.theme()` token exists.
+- **Tooltips** use `ui::tooltip_view` (`gpui_kit::component::tooltip::Tooltip`)
+  for text tooltips and `cx.theme().popover` / `border` / `popover_foreground`
+  for custom rich preview tooltips (dimensions, capture time, format, flags).
 
 ## 3. Layout rules
 
@@ -121,27 +137,19 @@ none fits.
   recorded-bounds assertions are part of the definition of done — see
   `ui-redesign-plan.md` § "UI testing strategy" for the per-area matrix.
   Geometry-dependent layouts get bounds tests, not eyeball checks.
-- **`debug_bounds(..).is_none()` is only reliable for elements that never
-  rendered in the window's lifetime.** gpui 0.2.2 keeps TWO frame buffers;
-  inserts go into `next_frame`, `draw()` swaps them, and `Frame::clear()`
-  never touches `debug_bounds` — so queries return the union of every draw
-  with the same parity: a removed element's entry resurfaces on
-  same-parity frames, and opposite-parity frames can report absence for an
-  element that IS rendered. Both directions are unreliable. Presence
-  asserts are sound; for absence, either (a) use a fresh window already in
-  the target state (the element never painted there), or (b) assert
-  behaviorally: click the element's last recorded position and verify the
-  handler no longer fires (see `gpui_recursive_banner_stays_in_grid_mode`,
-  and the settings-search stray-click check).
-- **Occlude-dialog remounts swallow clicks on every second instance in the
-  TEST harness** (gpui 0.2.2; isolated with a minimal overlay). Mouse
-  dispatch runs against the rendered frame; after an occlude overlay
-  closes, the next dialog instance's body hitboxes alternate with the
-  frame buffers — instance 1's clicks land, instance 2's vanish, instance
-  3's land again. Real usage repaints continuously and is unaffected. In
-  tests, open+close the dialog once more ("burn" the dead instance)
-  before clicking into a reopened dialog — see
-  `gpui_settings_dialog_cancels_and_saves_painted_control_changes`.
+- **`debug_bounds(..)` reflects the current painted frame** in `gpui-kit`
+  (`gpui-pre` 0.3.14+): unmounted elements return `None` after a redraw, so
+  both presence and absence assertions are reliable. When testing that a
+  removed control also stops receiving pointer input, record its bounds
+  *before* hiding it, assert `debug_bounds(...).is_none()` *after* hiding it,
+  and click the saved coordinates.
+- **Test harness**: headless GPUI tests open windows through
+  `open_test_browser` / `open_test_browser_with`, which initialize `gpui-kit`
+  and wrap `PictureBrowser` in `gpui_kit::base::Root`. Note that
+  `gpui_kit::component::button::Button` activates keyboard `Enter`/`Space` on
+  `KeyUpEvent` (matching real OS behavior); tests exercising keyboard
+  activation of focused `Button`s dispatch both `KeyDownEvent` and
+  `KeyUpEvent`.
 - Status-quo risk: if a test asserts on visible text that the redesign
   rewords, update the test in the same stage — never delete an assertion to
   make a restyle pass.

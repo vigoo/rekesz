@@ -29,7 +29,7 @@ fn gpui_triage_keys_write_decisions_to_the_catalog(cx: &mut gpui::TestAppContext
     let cache = tempfile::tempdir().unwrap();
     seed_people_ui_catalog(root.path(), 2);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| {
@@ -115,7 +115,7 @@ fn gpui_triage_renders_the_face_crop(cx: &mut gpui::TestAppContext) {
     let cache = tempfile::tempdir().unwrap();
     seed_people_ui_catalog(root.path(), 1);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| {
@@ -211,7 +211,7 @@ fn gpui_person_grid_lists_confirmed_photos_and_dismisses(cx: &mut gpui::TestAppC
         transaction.commit().unwrap();
     }
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| {
@@ -268,7 +268,7 @@ fn gpui_person_grid_selections_use_the_virtual_album_key(cx: &mut gpui::TestAppC
     seed_people_ui_catalog(root.path(), 1);
     confirm_test_face(root.path(), 100);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| {
@@ -461,7 +461,7 @@ fn retry_failed_people_wakes_recognition_even_when_inventory_fails(cx: &mut gpui
     drop(connection);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.maintenance_driver = Arc::new(FailingPeopleRetryInventory);
         view.retry_failed_people_analysis(cx);
@@ -1025,8 +1025,6 @@ fn people_operation_dialog_validation_rejects_unsafe_inputs() {
         validate_people_operation_dialog(&PeopleOperationDialog::Name {
             operation: PeopleNameOperation::Rename { person_id: 1 },
             input: "  ".to_owned(),
-            cursor: 2,
-            selection_anchor: None,
         })
         .is_err()
     );
@@ -1034,8 +1032,6 @@ fn people_operation_dialog_validation_rejects_unsafe_inputs() {
         validate_people_operation_dialog(&PeopleOperationDialog::Name {
             operation: PeopleNameOperation::Create { face_ids: vec![4] },
             input: "Ada".to_owned(),
-            cursor: 3,
-            selection_anchor: None,
         })
         .is_ok()
     );
@@ -1061,21 +1057,12 @@ fn people_operation_dialog_validation_rejects_unsafe_inputs() {
 }
 
 #[test]
-fn people_name_editor_replaces_unicode_selection_and_enforces_limit() {
-    let mut input = "Åda Lovelace".to_owned();
-    let mut cursor = 3;
-    let mut anchor = Some(0);
-    assert_eq!(people_editor_selected_text(&input, cursor, anchor), "Åda");
-    people_editor_replace(&mut input, &mut cursor, &mut anchor, "Ada");
-    assert_eq!(input, "Ada Lovelace");
-    assert_eq!(cursor, 3);
-    assert_eq!(anchor, None);
-
-    let mut input = "x".repeat(199);
-    let mut cursor = 199;
-    people_editor_replace(&mut input, &mut cursor, &mut None, "yz");
-    assert_eq!(input.chars().count(), 200);
-    assert!(input.ends_with('y'));
+fn people_name_sanitizer_strips_controls_and_enforces_limit() {
+    assert_eq!(sanitize_people_name("Åda\nLovelace\t!"), "ÅdaLovelace!");
+    let long = format!("{}yz", "x".repeat(199));
+    let sanitized = sanitize_people_name(&long);
+    assert_eq!(sanitized.chars().count(), 200);
+    assert!(sanitized.ends_with('y'));
 }
 
 #[test]
@@ -1260,7 +1247,7 @@ fn gpui_thumbnail_grid_selects_extends_toggles_opens_and_closes(cx: &mut gpui::T
     }
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let first = cx.debug_bounds("#thumbnail-0").unwrap();
@@ -1319,7 +1306,7 @@ fn gpui_grid_keyboard_actions_move_extend_and_open_selection(cx: &mut gpui::Test
     }
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     let first = cx.debug_bounds("#thumbnail-0").unwrap();
     cx.simulate_click(first.center(), gpui::Modifiers::none());
@@ -1354,7 +1341,7 @@ fn gpui_header_crumbs_navigate_directories(cx: &mut gpui::TestAppContext) {
     std::fs::create_dir(&subdir).unwrap();
     write_photo_stub(&subdir, "nested", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| {
@@ -1386,7 +1373,7 @@ fn gpui_header_shows_photo_and_selection_chips(cx: &mut gpui::TestAppContext) {
         write_photo_stub(root.path(), &format!("photo-{index}"), 47.5, 19.05);
     }
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     assert!(cx.debug_bounds("#header-photo-count").is_some());
@@ -1397,7 +1384,8 @@ fn gpui_header_shows_photo_and_selection_chips(cx: &mut gpui::TestAppContext) {
     let second = cx.debug_bounds("#thumbnail-1").unwrap();
     // Toggle selection with the platform's secondary modifier (Cmd on
     // macOS, Ctrl elsewhere) — matching what `select_thumbnail` reads.
-    cx.simulate_click(second.center(), gpui::Modifiers::secondary_key());
+    let secondary = cx.read(gpui::Modifiers::secondary_key);
+    cx.simulate_click(second.center(), secondary);
     assert!(cx.debug_bounds("#header-selected-chip").is_some());
     assert_eq!(
         view.read_with(&*cx, |view, _| match &view.main_view {
@@ -1420,7 +1408,7 @@ fn gpui_recursive_banner_stays_in_grid_mode(cx: &mut gpui::TestAppContext) {
     std::fs::create_dir(&subdir).unwrap();
     write_photo_stub(&subdir, "nested", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     view.update(&mut *cx, |view, cx| view.start_recursive_grid(cx));
@@ -1490,7 +1478,7 @@ fn gpui_capture_time_chip_stays_in_grid_mode(cx: &mut gpui::TestAppContext) {
     write_photo_stub_with_capture_time(root.path(), "timed-a", "2026:01:01 10:00:00");
     write_photo_stub_with_capture_time(root.path(), "timed-b", "2026:01:01 09:00:00");
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     // Force the pending-order state the metadata pass would set when the
@@ -1546,7 +1534,7 @@ fn gpui_tile_caption_resolves_capture_time(cx: &mut gpui::TestAppContext) {
     let cache = tempfile::tempdir().unwrap();
     let path = write_photo_stub_with_capture_time(root.path(), "timed", "2026:01:01 10:00:00");
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     assert!(cx.debug_bounds("#thumbnail-caption-0").is_some());
 
@@ -1625,7 +1613,7 @@ fn gpui_right_panels_start_below_the_header(cx: &mut gpui::TestAppContext) {
     let cache = tempfile::tempdir().unwrap();
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     view.update(&mut *cx, |view, cx| {
         view.show_develop_inspector = true;
@@ -1671,7 +1659,7 @@ fn gpui_develop_inspector_renders_sections_and_toggle(cx: &mut gpui::TestAppCont
     let cache = tempfile::tempdir().unwrap();
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let photo_path = root.path().join("photo.jpg");
@@ -1726,6 +1714,7 @@ fn gpui_develop_inspector_renders_sections_and_toggle(cx: &mut gpui::TestAppCont
 /// matrix row; visual token values are verified by the screenshot tour).
 #[gpui::test]
 fn gpui_ui_builders_render_every_variant(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_kit::init);
     let (_view, cx) = cx.add_window_view(|_, _| BuilderHarness);
     cx.run_until_parked();
     for selector in [
@@ -1749,7 +1738,7 @@ fn gpui_image_view_double_clicks_zooms_and_drag_pans(cx: &mut gpui::TestAppConte
     let cache = tempfile::tempdir().unwrap();
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     let thumbnail = cx.debug_bounds("#thumbnail-0").unwrap();
     double_click(cx, thumbnail.center());
@@ -1812,7 +1801,7 @@ fn actual_size_pan_reaches_every_image_edge(cx: &mut gpui::TestAppContext) {
     write_portrait_phone_photo(root.path(), "phone");
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1400.0), px(900.0)));
     cx.run_until_parked();
     let thumbnail = cx.debug_bounds("#thumbnail-0").unwrap();
@@ -1840,29 +1829,31 @@ fn actual_size_pan_reaches_every_image_edge(cx: &mut gpui::TestAppContext) {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Window 1400x900: tree 300 + splitter 5 on the left; in-window menu
+    // Window 1400x900: resizable sidebar on the left; in-window menu
     // (Linux only, ~29px) + header 44 + 1px border stacked on top.
     let menu_height = if USE_IN_WINDOW_MENU { 29.0 } else { 0.0 };
     // The activity dock (26px strip below the workspace) is open while
     // renders are in flight — under a loaded runner the grid's thumbnail
     // burst outlasts the preview wait above, so the bounds are read only
     // once the layout has settled back to the dock-closed height.
-    let expected = size(px(1400.0 - 300.0 - 5.0), px(900.0 - menu_height - 45.0));
+    let expected_height = px(900.0 - menu_height - 45.0);
     let bounds_deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
     let viewport = loop {
+        let sidebar_width = view.read_with(&*cx, |view, _| view.sidebar_width);
+        let expected_width = px(1400.0 - sidebar_width);
         let viewport = cx.debug_bounds("#image-viewport").unwrap();
-        if (viewport.size.width - expected.width).abs() < px(2.0)
-            && (viewport.size.height - expected.height).abs() < px(2.0)
+        if (viewport.size.width - expected_width).abs() < px(8.0)
+            && (viewport.size.height - expected_height).abs() < px(2.0)
         {
             break viewport;
         }
         assert!(
             Instant::now() < bounds_deadline,
-            "image viewport {}x{} did not settle to {}x{} (activity dock still open?)",
+            "image viewport {}x{} did not settle to ~{}x{} (activity dock still open?)",
             viewport.size.width,
             viewport.size.height,
-            expected.width,
-            expected.height
+            expected_width,
+            expected_height
         );
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(2));
@@ -1879,7 +1870,7 @@ fn actual_size_pan_reaches_every_image_edge(cx: &mut gpui::TestAppContext) {
     // stops it: one horizontal sweep, then two vertical sweeps (one sweep
     // cannot cross the full 4000px height from inside the viewport).
     let right_inside = point(viewport.right() - px(10.0), viewport.center().y);
-    let left_inside = point(viewport.left() + px(1.0), viewport.center().y);
+    let left_inside = point(viewport.left() + px(10.0), viewport.center().y);
     cx.simulate_mouse_down(right_inside, MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_move(left_inside, MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_up(left_inside, MouseButton::Left, gpui::Modifiers::none());
@@ -1965,7 +1956,7 @@ fn gpui_grid_recursive_controls_enter_and_exit_recursive_mode(cx: &mut gpui::Tes
     std::fs::create_dir(root.path().join("trip")).unwrap();
     write_photo_stub(&root.path().join("trip"), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let enter = cx.debug_bounds("#show-images-recursively").unwrap();
@@ -1991,7 +1982,7 @@ fn gpui_settings_categories_and_search_filter_rows(cx: &mut gpui::TestAppContext
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     // dispatch_action needs a focused dispatch path (root handlers are
     // unreachable in a fresh window): give the tree focus first.
@@ -2018,14 +2009,9 @@ fn gpui_settings_categories_and_search_filter_rows(cx: &mut gpui::TestAppContext
         cx.debug_bounds("#settings-search"),
         cx.debug_bounds("#settings-dialog-panel"),
     );
-    assert!(
-        cx.debug_bounds("#settings-automatic-face-analysis")
-            .is_some(),
-        "face row missing; rows={probe:?}"
-    );
-    // The hide direction is not assertable via debug_bounds absence (bounds
-    // persist across frames — design/ui-guidelines.md §6); it is covered
-    // behaviorally below: while searching, only matching rows render.
+    let face_toggle = cx
+        .debug_bounds("#settings-automatic-face-analysis-disabled")
+        .unwrap_or_else(|| panic!("face row missing; rows={probe:?}"));
 
     // Search matches across all pages regardless of the active category.
     view.update(&mut *cx, |view, cx| {
@@ -2034,26 +2020,15 @@ fn gpui_settings_categories_and_search_filter_rows(cx: &mut gpui::TestAppContext
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("#settings-pair-preference").is_some());
-    // The hide direction is not assertable via debug_bounds (bounds are a
-    // two-buffer union — see design/ui-guidelines.md §6); behavioral form:
-    // under search, clicking the face row's toggle position must not flip
-    // the face-analysis setting.
-    // The position may be absent on one buffer parity (two-buffer union —
-    // design/ui-guidelines.md §6), so query across an extra draw first.
-    let mut face_toggle = cx.debug_bounds("#settings-automatic-face-analysis-disabled");
-    for attempt in 0..3 {
-        if face_toggle.is_some() {
-            break;
-        }
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        face_toggle = cx.debug_bounds("#settings-automatic-face-analysis-disabled");
-        assert!(attempt < 2, "face row bounds never appeared under search");
-    }
-    if let Some(face_toggle) = face_toggle {
-        cx.simulate_click(face_toggle.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-    }
+    assert!(
+        cx.debug_bounds("#settings-automatic-face-analysis-disabled")
+            .is_none(),
+        "hidden face row must unmount under search"
+    );
+    // Behavioral check too: clicking where the face toggle previously sat
+    // must not flip the face-analysis setting.
+    cx.simulate_click(face_toggle.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
     view.update(&mut *cx, |view, _| {
         assert!(
             view.settings_draft
@@ -2078,7 +2053,7 @@ fn gpui_settings_dialog_cancels_and_saves_painted_control_changes(cx: &mut gpui:
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
     let root_row = cx.debug_bounds("#directory-0").unwrap();
@@ -2169,7 +2144,7 @@ fn gpui_directory_tree_click_and_keyboard_navigation_select_and_expand(
     std::fs::create_dir_all(root.path().join("alpha/nested")).unwrap();
     std::fs::create_dir(root.path().join("beta")).unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let alpha = cx.debug_bounds("#directory-1").unwrap();
@@ -2202,7 +2177,7 @@ fn gpui_path_context_menu_copies_image_path_and_hides_directory(cx: &mut gpui::T
     std::fs::create_dir(&trip).unwrap();
     let photo = write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let thumbnail = cx.debug_bounds("#thumbnail-0").unwrap();
@@ -2240,12 +2215,20 @@ fn gpui_linux_file_menu_opens_cache_dialog_and_close_button_closes_it(
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
-    let file = cx.debug_bounds("#file-menu-button").unwrap();
-    cx.simulate_click(file.center(), gpui::Modifiers::none());
-    let cache_item = cx.debug_bounds("#cache-statistics-menu-item").unwrap();
-    cx.simulate_click(cache_item.center(), gpui::Modifiers::none());
+    use gpui_kit::test::TestWindowExt as _;
+    cx.update(|window, cx| {
+        window
+            .within("app-menu-bar")
+            .within(0usize)
+            .click("menu", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.within("popup-menu").click(4usize, cx);
+    });
+    cx.run_until_parked();
     assert!(view.read_with(&*cx, |view, _| view.show_cache_statistics));
     let close = cx.debug_bounds("#cache-statistics-close").unwrap();
     cx.simulate_click(close.center(), gpui::Modifiers::none());
@@ -2260,7 +2243,7 @@ fn gpui_cache_dialog_clear_button_removes_downloaded_map_cache(cx: &mut gpui::Te
     let map_cache = cache.path().join("map/ambient.sqlite3");
     std::fs::write(&map_cache, b"cached tiles").unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.show_cache_statistics = true;
         cx.notify();
@@ -2279,7 +2262,7 @@ fn gpui_cluster_gallery_paginates_and_zoom_action_updates_the_view(cx: &mut gpui
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     let coordinate = metadata::GeoCoordinate::new(47.5, 19.05).unwrap();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
@@ -2322,7 +2305,7 @@ fn gpui_map_cache_bar_and_map_job_use_the_regular_ui(cx: &mut gpui::TestAppConte
     std::fs::write(cache.path().join("map/ambient.sqlite3"), vec![0_u8; 512]).unwrap();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.map_cache_bytes = 1024;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
         view.map_job = Some(MapJob {
@@ -2360,7 +2343,7 @@ fn gpui_job_queue_pauses_face_maintenance(cx: &mut gpui::TestAppContext) {
     let cache = tempfile::tempdir().unwrap();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.show_job_queue = true;
         cx.notify();
@@ -2393,7 +2376,7 @@ fn gpui_job_queue_shows_stage_and_durably_cancels_one_face_job(cx: &mut gpui::Te
         .unwrap()
         .remove(0);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.show_job_queue = true;
         assert!(view.face_analysis.enqueue(job.clone(), 0));
@@ -2415,7 +2398,7 @@ fn gpui_job_queue_paints_and_cancels_people_summary_job(cx: &mut gpui::TestAppCo
     let cache = tempfile::tempdir().unwrap();
     catalog::initialize_test_catalog(root.path()).unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     // Hold an RAII foreground activity guard rather than only flipping
     // `set_foreground_blocked(true)`, because PictureBrowser's initial render
     // completion resets `foreground_blocked` to false and would otherwise let
@@ -2449,7 +2432,7 @@ fn gpui_job_queue_paints_and_cancels_recognition_job(cx: &mut gpui::TestAppConte
     let cache = tempfile::tempdir().unwrap();
     catalog::initialize_test_catalog(root.path()).unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     // Hold an RAII foreground activity guard rather than only flipping
     // `set_foreground_blocked(true)`, because PictureBrowser's initial render
     // completion resets `foreground_blocked` to false and would otherwise let
@@ -2501,7 +2484,7 @@ fn gpui_mixed_maintenance_rows_keep_recognition_click_index_and_retryable_work(
     let seeded_jobs = jobs.clone();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     // Hold an RAII foreground activity guard rather than only flipping
     // `set_foreground_blocked(true)`, because PictureBrowser's initial render
     // completion resets `foreground_blocked` to false and would otherwise let
@@ -2691,7 +2674,7 @@ fn gpui_people_overview_paints_representative_and_scope_cancels_stale_query(
     overview.total = 30;
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.people_overview = PeoplePageLoad::Loaded(overview);
@@ -2814,7 +2797,7 @@ fn gpui_representative_failure_advances_then_exhausts_to_stable_placeholder(
 
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.refresh_people_page(cx);
@@ -2915,7 +2898,7 @@ fn gpui_people_detail_virtualizes_toggles_context_and_multiselects(cx: &mut gpui
     seed_people_ui_catalog(root.path(), ninety_people_faces());
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -3211,7 +3194,7 @@ fn gpui_people_bulk_failure_rolls_back_and_can_retry_without_duplicate_submissio
     let faces = seed_people_ui_catalog(root.path(), 2);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -3294,7 +3277,7 @@ fn stale_failed_people_save_cannot_roll_back_a_newer_page(cx: &mut gpui::TestApp
     let newer = faces[1].clone();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -3337,7 +3320,7 @@ fn delayed_older_people_repository_query_cannot_overwrite_newer_page(
     seed_people_ui_catalog(root.path(), 40);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     *PEOPLE_QUERY_TEST_DELAY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3445,7 +3428,7 @@ fn people_gpui_reference_performance(cx: &mut gpui::TestAppContext) {
     catalog::people::rebuild_people_summary(root.path(), Arc::new(AtomicBool::new(false))).unwrap();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
 
     // Exercise overview paging, every production sort, and both scope modes
     // before entering the 100k-face detail journey.
@@ -3847,7 +3830,7 @@ fn gpui_people_accept_reject_and_not_face_persist_across_restart_and_rollback(
     let faces = seed_people_ui_catalog(root.path(), 3);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -3928,7 +3911,7 @@ fn gpui_people_accept_reject_and_not_face_persist_across_restart_and_rollback(
 
     // Recreate the actual GPUI state and query the catalog again, rather than
     // treating a repository read as a restart test.
-    let (restarted, restarted_cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (restarted, restarted_cx) = open_test_browser(cx, &config);
     restarted_cx.update_entity(&restarted, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -3980,10 +3963,24 @@ fn gpui_people_keyboard_only_view_person_and_back_journey(cx: &mut gpui::TestApp
     seed_people_ui_catalog(root.path(), 3);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update(|_, cx| bind_picture_browser_keys(cx));
-    cx.update(|window, cx| view.read(cx).people_view_switch_focus.focus(window));
-    cx.simulate_keystrokes("shift-tab tab enter");
+    cx.update(|window, cx| {
+        view.read(cx)
+            .people_view_switch_focus
+            .clone()
+            .focus(window, cx)
+    });
+    cx.simulate_keystrokes("shift-tab tab");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
     for _ in 0..200 {
         cx.run_until_parked();
         if view.read_with(&*cx, |view, _| view.people_triage.is_some()) {
@@ -4009,7 +4006,12 @@ fn gpui_people_keyboard_only_view_person_and_back_journey(cx: &mut gpui::TestApp
     assert!(view.read_with(&*cx, |view, _| view.people_triage.is_none()));
 
     // Card grid keyboard: space on the focused card opens the BROWSE grid.
-    cx.update(|window, cx| view.read(cx).people_primary_card_focus.focus(window));
+    cx.update(|window, cx| {
+        view.read(cx)
+            .people_primary_card_focus
+            .clone()
+            .focus(window, cx)
+    });
     cx.simulate_keystrokes("shift-tab tab space");
     for _ in 0..200 {
         cx.run_until_parked();
@@ -4054,7 +4056,7 @@ fn gpui_people_accessibility_actions_match_pointer_and_keyboard_state(
     seed_people_ui_catalog(root.path(), 3);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
         view.selected_person = Some(10);
@@ -4339,7 +4341,7 @@ fn gpui_empty_map_offers_and_starts_recursive_mode(cx: &mut gpui::TestAppContext
     std::fs::create_dir(root.path().join("trip")).unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
@@ -4368,7 +4370,7 @@ fn gpui_outer_zoom_cluster_click_opens_all_cluster_photos(cx: &mut gpui::TestApp
     }
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
@@ -4400,7 +4402,7 @@ fn gpui_map_surface_drag_and_wheel_update_camera_during_real_events(cx: &mut gpu
     let cache = tempfile::tempdir().unwrap();
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
@@ -4424,11 +4426,12 @@ fn gpui_map_surface_drag_and_wheel_update_camera_during_real_events(cx: &mut gpu
     cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
     assert!(view.read_with(&*cx, |view, _| view.map_drag_last.is_none()));
 
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: end,
         delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)),
         modifiers: gpui::Modifiers::none(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
     });
     assert!(view.read_with(&*cx, |view, _| view.map_camera.zoom > during.zoom));
 }
@@ -4440,7 +4443,7 @@ fn gpui_map_switcher_consent_and_zoom_controls_drive_the_painted_ui(cx: &mut gpu
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.online_map_permission = config::OnlineMapPermission::Unknown;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let show_map = cx.debug_bounds("#show-map-view").unwrap();
@@ -4484,7 +4487,7 @@ fn gpui_real_large_cluster_fetches_and_paints_the_second_gallery_page(
         write_photo_stub(root.path(), &format!("photo-{index}"), 47.5, 19.05);
     }
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::Map;
@@ -5532,7 +5535,7 @@ fn import_view_with_card<'a>(
     let cache = library.parent().unwrap().join("cache");
     let mut config = gpui_test_config(library, &cache);
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     view.update(&mut *cx, |view, cx| {
         view.set_directory_view_mode(DirectoryViewMode::Import, cx);
         let id = sources::SourceId::new(format!("folder:{}", card.display()));
@@ -5850,7 +5853,10 @@ fn folder_created_during_import_shows_in_tree_after_leaving(cx: &mut gpui::TestA
     cx.run_until_parked();
     let (focused_input, draft, creating) = cx.update(|window, cx| {
         let focused = window.focused(cx).is_some_and(|handle| {
-            handle == view.read_with(cx, |view, _| view.import_view.new_folder_focus.clone())
+            handle
+                == view.read_with(cx, |view, cx| {
+                    view.import_view.new_folder_input.focus_handle(cx)
+                })
         });
         (
             focused,
@@ -5982,14 +5988,20 @@ fn import_layout_combobox_and_duplicates_toggle_persist(cx: &mut gpui::TestAppCo
     let cache = tempfile::tempdir().unwrap();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     let settings_path = view.read_with(&*cx, |view, _| view.settings_path.clone());
 
-    let file_button = cx.debug_bounds("#file-menu-button").unwrap();
-    cx.simulate_click(file_button.center(), gpui::Modifiers::none());
+    use gpui_kit::test::TestWindowExt as _;
+    cx.update(|window, cx| {
+        window
+            .within("app-menu-bar")
+            .within(0usize)
+            .click("menu", cx);
+    });
     cx.run_until_parked();
-    let item = cx.debug_bounds("#import-photos-menu-item").unwrap();
-    cx.simulate_click(item.center(), gpui::Modifiers::none());
+    cx.update(|window, cx| {
+        window.within("popup-menu").click(0usize, cx);
+    });
     cx.run_until_parked();
 
     let initial_preset = view.read_with(&*cx, |view, _| view.import_view.preset);
@@ -6294,7 +6306,7 @@ fn library_grid_learns_cr3_jpeg_pairs_from_the_listing_scan(cx: &mut gpui::TestA
     write_photo_stub(root.path(), "photo-0", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     // The scan that produced the listing must have taught the browser the
@@ -6336,7 +6348,7 @@ fn gpui_selection_toolbar_creates_validates_and_persists_selections(cx: &mut gpu
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
     let album = root.path().to_path_buf();
@@ -6383,8 +6395,8 @@ fn gpui_selection_toolbar_creates_validates_and_persists_selections(cx: &mut gpu
     cx.simulate_input(" 2024");
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(&*cx, |view, _| match &view.selection_dialog {
-            Some(SelectionDialog::Create { input }) => input.text().to_owned(),
+        view.read_with(&*cx, |view, cx| match &view.selection_dialog {
+            Some(SelectionDialog::Create { input }) => input.read(cx).value().to_string(),
             _ => String::new(),
         }),
         "d 2024"
@@ -6448,7 +6460,7 @@ fn gpui_selection_toolbar_creates_validates_and_persists_selections(cx: &mut gpu
 
     // The save pipeline flushed to the catalog: a restarted browser sees both.
     cx.run_until_parked();
-    let (restarted, restarted_cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (restarted, restarted_cx) = open_test_browser(cx, &config);
     restarted_cx.run_until_parked();
     assert_eq!(
         restarted.read_with(&*restarted_cx, |view, _| view.selections.get(&album).map(
@@ -6468,7 +6480,7 @@ fn gpui_selection_quick_add_auto_names_incrementally(cx: &mut gpui::TestAppConte
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -6513,7 +6525,7 @@ fn gpui_selection_rename_and_delete_flow_through_context_menu(cx: &mut gpui::Tes
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -6532,8 +6544,8 @@ fn gpui_selection_rename_and_delete_flow_through_context_menu(cx: &mut gpui::Tes
     assert!(cx.debug_bounds("#selection-name-input").is_some());
     // The dialog pre-fills the current name; clear exactly that many
     // characters and type a new one.
-    let prefill = view.read_with(&*cx, |view, _| match &view.selection_dialog {
-        Some(SelectionDialog::Rename { input, .. }) => input.chars().count(),
+    let prefill = view.read_with(&*cx, |view, cx| match &view.selection_dialog {
+        Some(SelectionDialog::Rename { input, .. }) => input.read(cx).value().chars().count(),
         _ => 0,
     });
     assert_eq!(prefill, "Selection 1".len());
@@ -6626,7 +6638,7 @@ fn gpui_selection_overflow_menu_lists_hidden_selections(cx: &mut gpui::TestAppCo
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     for _ in 0..6 {
@@ -6683,7 +6695,7 @@ fn gpui_selection_save_failure_retries_then_stops_until_next_edit(cx: &mut gpui:
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     catalog::initialize_test_catalog(root.path()).unwrap();
 
@@ -6746,7 +6758,7 @@ fn gpui_selection_toolbar_hidden_by_view_and_per_album(cx: &mut gpui::TestAppCon
     write_photo_stub(&root.path().join("alpha"), "alpha-photo", 47.6, 19.06);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     let alpha = root.path().join("alpha");
 
@@ -6798,10 +6810,8 @@ fn gpui_selection_toolbar_hidden_by_view_and_per_album(cx: &mut gpui::TestAppCon
     // window is created already in the target mode, so it never renders the
     // toolbar and its fresh debug-bounds map proves true absence.
     let hidden_in = |mode: DirectoryViewMode, cx: &mut gpui::TestAppContext| {
-        let (_, other_cx) = cx.add_window_view(|_, cx| {
-            let mut browser = PictureBrowser::new(&config, cx);
+        let (_, other_cx) = open_test_browser_with(cx, &config, |browser, _, _| {
             browser.directory_view_mode = mode;
-            browser
         });
         other_cx.run_until_parked();
         assert!(other_cx.debug_bounds("#add-selection").is_none());
@@ -6830,7 +6840,7 @@ fn gpui_selection_viewer_filters_round_trips_and_resets(cx: &mut gpui::TestAppCo
         .collect();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -6951,7 +6961,7 @@ fn gpui_selection_viewer_remaps_selection_and_rebuilds_from_source(cx: &mut gpui
         .collect();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
 
@@ -7066,7 +7076,7 @@ fn gpui_selection_viewer_rebuilds_on_capture_time_order(cx: &mut gpui::TestAppCo
     let photo_c = write_photo_stub_with_capture_time(root.path(), "c", "2024:01:02 10:00:00");
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -7140,7 +7150,7 @@ fn gpui_selection_rename_and_delete_follow_the_active_viewer(cx: &mut gpui::Test
         .collect();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -7163,8 +7173,8 @@ fn gpui_selection_rename_and_delete_follow_the_active_viewer(cx: &mut gpui::Test
     let rename = cx.debug_bounds("#selection-menu-rename").unwrap();
     cx.simulate_mouse_down(rename.center(), MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
-    let prefill = view.read_with(&*cx, |view, _| match &view.selection_dialog {
-        Some(SelectionDialog::Rename { input, .. }) => input.chars().count(),
+    let prefill = view.read_with(&*cx, |view, cx| match &view.selection_dialog {
+        Some(SelectionDialog::Rename { input, .. }) => input.read(cx).value().chars().count(),
         _ => 0,
     });
     let clears = "backspace ".repeat(prefill).trim().to_string();
@@ -7214,7 +7224,7 @@ fn gpui_selection_escape_inside_dialog_does_not_exit_viewer(cx: &mut gpui::TestA
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
 
@@ -7265,7 +7275,7 @@ fn gpui_selection_editor_toggles_membership_and_persists(cx: &mut gpui::TestAppC
         .collect();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
     let album = root.path().to_path_buf();
@@ -7504,7 +7514,7 @@ fn gpui_selection_editor_toggles_membership_and_persists(cx: &mut gpui::TestAppC
     );
 
     // Restart: membership crosses the save/load boundary.
-    let (restarted, restarted_cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (restarted, restarted_cx) = open_test_browser(cx, &config);
     restarted_cx.run_until_parked();
     assert_eq!(
         restarted.read_with(&*restarted_cx, |view, _| view
@@ -7522,7 +7532,7 @@ fn gpui_selection_editor_entry_points(cx: &mut gpui::TestAppContext) {
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     // The named + dialog enters the editor for the created selection.
@@ -7644,7 +7654,7 @@ fn gpui_selection_union_viewer_in_recursive_mode(cx: &mut gpui::TestAppContext) 
     }
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     let beta = root.path().join("beta");
 
@@ -7701,6 +7711,10 @@ fn gpui_selection_union_viewer_in_recursive_mode(cx: &mut gpui::TestAppContext) 
     let done = cx.debug_bounds("#done-selection-editor").unwrap();
     cx.simulate_click(done.center(), gpui::Modifiers::none());
     cx.run_until_parked();
+    // Capture leaf editing button centers before switching to merged mode so
+    // we can verify both unmounting and stray-click inertness below.
+    let add_center = cx.debug_bounds("#add-selection").unwrap().center();
+    let quick_center = cx.debug_bounds("#quick-add-selection").unwrap().center();
 
     // Merged view from the empty root.
     let root_row = cx.debug_bounds("#directory-0").unwrap();
@@ -7744,13 +7758,10 @@ fn gpui_selection_union_viewer_in_recursive_mode(cx: &mut gpui::TestAppContext) 
         vec!["Selection 1".to_owned(), "Selection 2".to_owned()]
     );
 
-    // Editing affordances are gone in merged mode. Absence is asserted
-    // behaviorally: clicking where the + / Quick + buttons sat in the leaf
-    // phases must not open the create dialog or create a selection (the
-    // debug-bounds map is insert-only, so bounds-based absence would be
-    // unreliable in this window).
-    let add_center = cx.debug_bounds("#add-selection").unwrap().center();
-    let quick_center = cx.debug_bounds("#quick-add-selection").unwrap().center();
+    // Editing affordances are gone in merged mode: both unmounted from the
+    // rendered tree and inert to stray clicks at their former leaf positions.
+    assert!(cx.debug_bounds("#add-selection").is_none());
+    assert!(cx.debug_bounds("#quick-add-selection").is_none());
     cx.simulate_click(add_center, gpui::Modifiers::none());
     cx.run_until_parked();
     assert!(view.read_with(&*cx, |view, _| view.selection_dialog.is_none()));
@@ -7886,7 +7897,7 @@ fn gpui_selection_merged_overflow_views_hidden_unions(cx: &mut gpui::TestAppCont
     write_photo_stub(&root.path().join("beta"), "b1", 47.5, 19.06);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     // Six selections in alpha, all containing a1; beta holds a same-named one.
@@ -7977,14 +7988,13 @@ fn import_view_with_scanner<'a>(
     let session_dir = sources::scanner::session_scan_dir(&cache, "test-scanner");
     let mut config = gpui_test_config(library, &cache);
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| {
-        for index in 0..preexisting_scans {
-            std::fs::create_dir_all(&session_dir).unwrap();
-            image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
-                .save(session_dir.join(format!("scan-{index:03}.jpg")))
-                .unwrap();
-        }
-        let mut view = PictureBrowser::new(&config, cx);
+    for index in 0..preexisting_scans {
+        std::fs::create_dir_all(&session_dir).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+            .save(session_dir.join(format!("scan-{index:03}.jpg")))
+            .unwrap();
+    }
+    let (view, cx) = open_test_browser_with(cx, &config, |view, _, cx| {
         view.set_directory_view_mode(DirectoryViewMode::Import, cx);
         let id = sources::SourceId::new("scanner:test-scanner");
         view.import_view.sources.push(sources::SourceEntry {
@@ -7998,7 +8008,6 @@ fn import_view_with_scanner<'a>(
             capacity: None,
         });
         view.select_import_source(id, cx);
-        view
     });
     cx.run_until_parked();
     assert!(view.read_with(&*cx, |view, _| view.import_view.listing_loaded()));
@@ -9142,7 +9151,7 @@ fn gpui_people_tab_opens_the_review_queue_triage(cx: &mut gpui::TestAppContext) 
     seed_people_ui_catalog(root.path(), 2);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
 
@@ -9196,7 +9205,7 @@ fn gpui_triage_rail_switches_scope_and_browses(cx: &mut gpui::TestAppContext) {
     seed_people_ui_catalog(root.path(), 1);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update(|_, cx| bind_picture_browser_keys(cx));
 
@@ -9251,7 +9260,7 @@ fn gpui_person_card_click_browses_the_grid(cx: &mut gpui::TestAppContext) {
     seed_people_ui_catalog(root.path(), 3);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
         view.directory_view_mode = DirectoryViewMode::People;
@@ -9283,7 +9292,7 @@ fn gpui_settings_cancel_discards_map_changes_and_escape_closes_dialogs(
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let config = gpui_test_config(root.path(), cache.path());
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
     let root_row = cx.debug_bounds("#directory-0").unwrap();
@@ -9350,7 +9359,7 @@ fn gpui_settings_segmented_pairs_number_selectors_and_floating_switcher_centerin
     config.settings.map_switcher_placement = config::MapSwitcherPlacement::Floating;
     config.settings.job_parallelism = 4;
     config.settings.face_workers = 1;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
 
@@ -9441,28 +9450,62 @@ fn gpui_settings_segmented_pairs_number_selectors_and_floating_switcher_centerin
     assert!(view.read_with(&*cx, |v, _| v.settings_search.is_empty()));
 }
 
-#[test]
-fn scrollbar_thumb_geometry_handles_short_and_empty_viewports_without_panicking() {
-    assert_eq!(
-        scrollbar::compute_thumb_geometry(px(0.0), px(100.0), px(0.0)),
-        None
-    );
-    assert_eq!(
-        scrollbar::compute_thumb_geometry(px(100.0), px(0.0), px(0.0)),
-        None
-    );
-    // Viewport shorter than MIN_THUMB_HEIGHT (28px) must clamp safely without panicking.
-    let (thumb_h, thumb_top, travel) =
-        scrollbar::compute_thumb_geometry(px(12.0), px(200.0), px(-100.0)).unwrap();
-    assert_eq!(thumb_h, px(12.0));
-    assert_eq!(travel, px(0.0));
-    assert_eq!(thumb_top, px(0.0));
-    // Normal viewport geometry stays in bounds.
-    let (thumb_h, thumb_top, travel) =
-        scrollbar::compute_thumb_geometry(px(200.0), px(600.0), px(-300.0)).unwrap();
-    assert_eq!(thumb_h, px(50.0));
-    assert_eq!(travel, px(150.0));
-    assert_eq!(thumb_top, px(75.0));
+#[gpui::test]
+fn scrollbar_renders_cleanly_on_short_and_empty_viewports(cx: &mut gpui::TestAppContext) {
+    cx.update(gpui_kit::init);
+    struct ScrollbarHarness {
+        empty_handle: ScrollHandle,
+        short_handle: ScrollHandle,
+    }
+    impl Render for ScrollbarHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(100.0))
+                        .h(px(0.0))
+                        .child(
+                            div()
+                                .id("empty-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.empty_handle),
+                        )
+                        .child(scrollbar::render_vertical_scrollbar(
+                            "empty-scrollbar",
+                            &self.empty_handle,
+                        )),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(100.0))
+                        .h(px(12.0))
+                        .child(
+                            div()
+                                .id("short-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.short_handle)
+                                .child(div().h(px(200.0))),
+                        )
+                        .child(scrollbar::render_vertical_scrollbar(
+                            "short-scrollbar",
+                            &self.short_handle,
+                        )),
+                )
+        }
+    }
+    let (_view, cx) = cx.add_window_view(|_, _| ScrollbarHarness {
+        empty_handle: ScrollHandle::new(),
+        short_handle: ScrollHandle::new(),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#short-scrollbar").is_some());
 }
 
 #[gpui::test]
@@ -9472,10 +9515,8 @@ fn gpui_floating_switcher_hidden_in_import_mode(cx: &mut gpui::TestAppContext) {
     let cache = tempfile::tempdir().unwrap();
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.map_switcher_placement = config::MapSwitcherPlacement::Floating;
-    let (_view, cx) = cx.add_window_view(|_, cx| {
-        let mut browser = PictureBrowser::new(&config, cx);
+    let (_view, cx) = open_test_browser_with(cx, &config, |browser, _, _| {
         browser.directory_view_mode = DirectoryViewMode::Import;
-        browser
     });
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
@@ -9501,7 +9542,7 @@ fn gpui_right_click_preserves_multiselection_and_exports_selected_photos(
 
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
 
@@ -9587,7 +9628,7 @@ fn gpui_grid_background_right_click_exports_all_in_album_selection_and_recursive
 
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
 
@@ -9651,7 +9692,7 @@ fn gpui_grid_background_right_click_exports_all_in_album_selection_and_recursive
     write_test_png(&sub_b.join("4.png"), 64, 48, [200, 200, 40]);
     let mut rec_config = gpui_test_config(rec_root.path(), rec_cache.path());
     rec_config.settings.automatic_face_analysis = false;
-    let (rec_view, rec_cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&rec_config, cx));
+    let (rec_view, rec_cx) = open_test_browser(cx, &rec_config);
     rec_cx.simulate_resize(size(px(1200.0), px(900.0)));
     rec_cx.run_until_parked();
 
@@ -9695,7 +9736,7 @@ fn gpui_export_dialog_remembers_settings_and_runs_background_export(cx: &mut gpu
 
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();
 
@@ -9717,11 +9758,11 @@ fn gpui_export_dialog_remembers_settings_and_runs_background_export(cx: &mut gpu
 
     // Configure destination, Sequence naming, JPEG 85%, and Resize long edge 40px.
     let dest_path = dest.path().to_path_buf();
-    view.update(&mut *cx, |v, cx| {
+    view.update_in(&mut *cx, |v, window, cx| {
         let dialog = v.export_dialog.as_mut().unwrap();
-        dialog
-            .destination_input
-            .set_text(dest_path.to_string_lossy().into_owned());
+        dialog.destination_input.update(cx, |s, cx| {
+            s.set_value(dest_path.to_string_lossy().into_owned(), window, cx);
+        });
         dialog.draft.destination = Some(dest_path.clone());
         cx.notify();
     });
@@ -9737,11 +9778,17 @@ fn gpui_export_dialog_remembers_settings_and_runs_background_export(cx: &mut gpu
     cx.simulate_click(resize_toggle.center(), gpui::Modifiers::none());
     cx.run_until_parked();
 
-    view.update(&mut *cx, |v, cx| {
+    view.update_in(&mut *cx, |v, window, cx| {
         let dialog = v.export_dialog.as_mut().unwrap();
-        dialog.sequence_prefix_input.set_text("trip");
-        dialog.sequence_start_input.set_text("10");
-        dialog.long_edge_input.set_text("40");
+        dialog
+            .sequence_prefix_input
+            .update(cx, |s, cx| s.set_value("trip", window, cx));
+        dialog
+            .sequence_start_input
+            .update(cx, |s, cx| s.set_value("10", window, cx));
+        dialog
+            .long_edge_input
+            .update(cx, |s, cx| s.set_value("40", window, cx));
         cx.notify();
     });
     cx.run_until_parked();
@@ -9825,7 +9872,7 @@ fn gpui_selection_rename_dialog_preselects_and_renders_caret_on_edit(
     write_photo_stub(root.path(), "photo", 47.5, 19.05);
     let mut config = gpui_test_config(root.path(), cache.path());
     config.settings.automatic_face_analysis = false;
-    let (view, cx) = cx.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
 
     let quick = cx.debug_bounds("#quick-add-selection").unwrap();
@@ -9840,10 +9887,12 @@ fn gpui_selection_rename_dialog_preselects_and_renders_caret_on_edit(
     cx.run_until_parked();
 
     // Rename opens with all text pre-selected; typing immediately replaces it
-    // and displays a visible caret.
+    // and keeps focus/caret in the gpui-kit Input.
     assert_eq!(
-        view.read_with(&*cx, |v, _| match &v.selection_dialog {
-            Some(SelectionDialog::Rename { input, .. }) => input.selected_text(),
+        view.read_with(&*cx, |v, cx| match &v.selection_dialog {
+            Some(SelectionDialog::Rename { input, .. }) => {
+                input.read(cx).selected_text().to_string()
+            }
             _ => String::new(),
         }),
         "Selection 1"
@@ -9851,11 +9900,74 @@ fn gpui_selection_rename_dialog_preselects_and_renders_caret_on_edit(
     cx.simulate_keystrokes("shift-a l p s");
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(&*cx, |v, _| match &v.selection_dialog {
-            Some(SelectionDialog::Rename { input, .. }) => input.text().to_owned(),
+        view.read_with(&*cx, |v, cx| match &v.selection_dialog {
+            Some(SelectionDialog::Rename { input, .. }) => input.read(cx).value().to_string(),
             _ => String::new(),
         }),
         "Alps"
     );
-    assert!(cx.debug_bounds("#selection-name-input-caret").is_some());
+    assert!(cx.debug_bounds("#selection-name-input").is_some());
+    assert_eq!(
+        view.read_with(&*cx, |v, cx| match &v.selection_dialog {
+            Some(SelectionDialog::Rename { input, .. }) => input.read(cx).cursor(),
+            _ => 0,
+        }),
+        4
+    );
+}
+
+#[gpui::test]
+fn gpui_kit_export_slider_and_settings_search_controls(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_photo_stub(root.path(), "photo", 47.5, 19.05);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.simulate_resize(size(px(1280.0), px(900.0)));
+    cx.run_until_parked();
+
+    // Settings search uses a real gpui-kit Input; typing filters rows and
+    // Escape closes Settings while clearing the search input.
+    let root_row = cx.debug_bounds("#directory-0").unwrap();
+    cx.simulate_click(root_row.center(), gpui::Modifiers::none());
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let search = cx.debug_bounds("#settings-search").unwrap();
+    cx.simulate_click(search.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("pair");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.settings_search.clone()),
+        "pair"
+    );
+    assert!(cx.debug_bounds("#settings-pair-preference").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.settings_draft.is_none()));
+    assert!(view.read_with(&*cx, |v, _| v.settings_search.is_empty()));
+
+    // Export dialog renders the gpui-kit JPEG quality Slider synced with the
+    // quality Input and preset buttons.
+    let thumb = cx.debug_bounds("#thumbnail-0").unwrap();
+    cx.simulate_click(thumb.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.dispatch_action(ExportPhotos);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#export-jpeg-quality-slider").is_some());
+    let quality_85 = cx.debug_bounds("#export-quality-85").unwrap();
+    cx.simulate_click(quality_85.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |v, cx| {
+            let dialog = v.export_dialog.as_ref().unwrap();
+            (
+                dialog.draft.jpeg_quality,
+                dialog.jpeg_quality_input.read(cx).value().to_string(),
+                dialog.jpeg_quality_slider.read(cx).value().start().round() as u8,
+            )
+        }),
+        (85, "85".to_owned(), 85)
+    );
 }

@@ -2,6 +2,8 @@
 // unused-import allowances to the binary under test.
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
+extern crate gpui_kit as gpui;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -17,12 +19,20 @@ use std::{
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, App, AppContext as _, Application, Bounds, ClickEvent, ClipboardItem, Context,
-    CursorStyle, Div, FocusHandle, FontWeight, KeyBinding, ListSizingBehavior, Menu, MenuItem,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render,
-    ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful,
-    StatefulInteractiveElement, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
-    actions, canvas, div, img, prelude::*, px, relative, rgb, size, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
+    DismissEvent, Entity, FocusHandle, Focusable as _, FontWeight, KeyBinding, ListSizingBehavior,
+    Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Render, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, relative, rgb, size, uniform_list,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, FocusTrapElement as _, GlobalState, ResizablePanelEvent,
+    ResizableState, Theme, ThemeMode, h_resizable,
+    input::{Escape as InputEscape, InputEvent, InputState},
+    menu::PopupMenu,
+    resizable_panel,
+    scroll::ScrollableElement as _,
 };
 
 mod accessibility;
@@ -63,14 +73,11 @@ mod screenshot_tour {
 use dialogs::render_lightroom_import_dialog;
 #[cfg(test)]
 use dialogs::{cache_capacity_fraction, compute_map_cache_usage};
-#[cfg(test)]
-use gpui::point;
 use map_view::photo_count_label;
 use rekesz::{
     album_move, catalog, config, discovery, export, face_engine, formats, import, jobs, map,
     metadata, preview, rendering, scheduler, sources, trace, ui,
 };
-use scrollbar::{ScrollbarDrag, ScrollbarTarget};
 
 const MAP_RENDER_OVERSCAN: u32 = 128;
 const FACE_OS_MEMORY_RESERVE: u64 = 512 * 1024 * 1024;
@@ -109,6 +116,7 @@ use scheduler::{
 actions!(
     rekesz,
     [
+        Quit,
         ToggleDeveloped,
         ToggleJobQueue,
         ToggleDevelopInspector,
@@ -117,7 +125,6 @@ actions!(
         ImportLightroom,
         ImportPhotos,
         ExportPhotos,
-        ImportNewFolderConfirm,
         TriageExit,
         TriageLeft,
         TriageRight
@@ -633,22 +640,6 @@ enum HeaderTitle {
     },
 }
 
-/// Plain-text tooltip (header breadcrumbs).
-struct TextTooltip {
-    text: SharedString,
-}
-
-impl Render for TextTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .text_color(rgb(ui::TEXT))
-            .child(self.text.clone())
-    }
-}
-
 /// A non-directory listing that drives the regular grid with all album
 /// features (ui-redesign-plan Stage 4b). Currently: the confirmed photos of
 /// one person.
@@ -726,12 +717,12 @@ enum DirectoryViewMode {
 #[derive(Clone)]
 enum SelectionDialog {
     Create {
-        input: ui::TextFieldState,
+        input: Entity<InputState>,
     },
     Rename {
         directory: PathBuf,
         name: String,
-        input: ui::TextFieldState,
+        input: Entity<InputState>,
     },
     DeleteConfirm {
         directory: PathBuf,
@@ -739,6 +730,7 @@ enum SelectionDialog {
     },
 }
 
+#[derive(Clone)]
 struct SelectionContextMenu {
     directory: PathBuf,
     name: String,
@@ -798,8 +790,6 @@ enum PeopleOperationDialog {
     Name {
         operation: PeopleNameOperation,
         input: String,
-        cursor: usize,
-        selection_anchor: Option<usize>,
     },
     Target {
         operation: PeopleTargetOperation,
@@ -860,56 +850,12 @@ fn validate_people_operation_dialog(dialog: &PeopleOperationDialog) -> Result<()
     }
 }
 
-fn people_editor_range(cursor: usize, anchor: Option<usize>) -> Range<usize> {
-    let anchor = anchor.unwrap_or(cursor);
-    anchor.min(cursor)..anchor.max(cursor)
-}
-
-fn people_editor_replace(
-    input: &mut String,
-    cursor: &mut usize,
-    anchor: &mut Option<usize>,
-    replacement: &str,
-) {
-    let mut chars = input.chars().collect::<Vec<_>>();
-    let range = people_editor_range(*cursor, *anchor);
-    let available = 200usize.saturating_sub(chars.len().saturating_sub(range.len()));
-    let replacement = replacement
+fn sanitize_people_name(input: &str) -> String {
+    input
         .chars()
         .filter(|character| !character.is_control())
-        .take(available)
-        .collect::<Vec<_>>();
-    chars.splice(range.clone(), replacement.iter().copied());
-    *cursor = range.start + replacement.len();
-    *anchor = None;
-    *input = chars.into_iter().collect();
-}
-
-fn people_editor_selected_text(input: &str, cursor: usize, anchor: Option<usize>) -> String {
-    let range = people_editor_range(cursor, anchor);
-    input.chars().skip(range.start).take(range.len()).collect()
-}
-
-fn people_editor_display(input: &str, cursor: usize, anchor: Option<usize>) -> String {
-    let chars = input.chars().collect::<Vec<_>>();
-    let range = people_editor_range(cursor, anchor);
-    let mut output = String::new();
-    for (index, character) in chars.iter().enumerate() {
-        if index == cursor {
-            output.push('▏');
-        }
-        if range.contains(&index) {
-            output.push('‹');
-            output.push(*character);
-            output.push('›');
-        } else {
-            output.push(*character);
-        }
-    }
-    if cursor == chars.len() {
-        output.push('▏');
-    }
-    output
+        .take(200)
+        .collect()
 }
 
 fn people_merge_preview_text(preview: &catalog::people::MergePeoplePreview) -> String {
@@ -1188,7 +1134,8 @@ struct PictureBrowser {
     tree_focus: FocusHandle,
     main_focus: FocusHandle,
     sidebar_width: f32,
-    resizing_sidebar: bool,
+    sidebar_resizable: Entity<ResizableState>,
+    _sidebar_resize_subscription: gpui::Subscription,
     /// Measured size of the image viewport, recorded while painting. The
     /// 1:1 layout and its pan clamp use this instead of estimating the
     /// viewport from the window size, which silently misses the in-window
@@ -1230,8 +1177,8 @@ struct PictureBrowser {
     grid_publish_scheduled: bool,
     show_job_queue: bool,
     show_develop_inspector: bool,
-    show_view_menu: bool,
-    show_file_menu: bool,
+    app_menu_bar: Entity<gpui_kit::component::menu::AppMenuBar>,
+    last_window_title: String,
     show_cache_statistics: bool,
     disk_cache_usage: Option<Result<rendering::pipeline::DiskCacheUsage, Arc<str>>>,
     cached_map_cache_usage: Option<u64>,
@@ -1242,7 +1189,8 @@ struct PictureBrowser {
     settings_draft: Option<AppSettings>,
     settings_category: &'static str,
     settings_search: String,
-    settings_search_focus: FocusHandle,
+    settings_search_input: Entity<InputState>,
+    _settings_search_subscription: gpui::Subscription,
     lightroom_import_dialog: Option<LightroomImportDialog>,
     lightroom_import_in_flight: bool,
     import_view: import_view::ImportViewState,
@@ -1254,6 +1202,7 @@ struct PictureBrowser {
     job_queue_scroll: UniformListScrollHandle,
     scheduler_refresh_scheduled: bool,
     path_context_menu: Option<PathContextMenu>,
+    path_context_popup: Option<(u64, Entity<PopupMenu>, gpui::Subscription)>,
     export_dialog: Option<export_view::ExportDialogState>,
     export_dialog_focus: FocusHandle,
     export_dialog_scroll: ScrollHandle,
@@ -1262,7 +1211,6 @@ struct PictureBrowser {
     system_clipboard: Option<arboard::Clipboard>,
     metadata_loader: MetadataLoader,
     metadata_load: Option<(NodeId, discovery::RequestId, Arc<AtomicBool>)>,
-    scrollbar_drag: Option<ScrollbarDrag>,
     settings_scroll: ScrollHandle,
     cache_stats_scroll: ScrollHandle,
     triage_switcher_scroll: ScrollHandle,
@@ -1300,6 +1248,7 @@ struct PictureBrowser {
     people_restore_grid_focus: bool,
     people_decision_error: Option<Arc<str>>,
     people_operation_dialog: Option<PeopleOperationDialog>,
+    people_operation_input: Option<(Entity<InputState>, gpui::Subscription)>,
     people_operation_focus: FocusHandle,
     people_operation_pending: bool,
     people_operation_status: Option<Arc<str>>,
@@ -1348,11 +1297,13 @@ struct PictureBrowser {
     selections_save_retries: BTreeMap<PathBuf, u32>,
     selections_dirty: BTreeSet<PathBuf>,
     selection_dialog: Option<SelectionDialog>,
+    selection_dialog_subscription: Option<gpui::Subscription>,
     selection_dialog_error: Option<String>,
     selection_dialog_focus: FocusHandle,
     selections_menu_open: bool,
     selections_menu_scroll: UniformListScrollHandle,
     selection_context_menu: Option<SelectionContextMenu>,
+    selection_context_popup: Option<(u64, Entity<PopupMenu>, gpui::Subscription)>,
     grid_selection_mode: GridSelectionMode,
     viewer_paths: Option<Vec<PathBuf>>,
     /// Drag-and-drop, the "Move to…" picker and the cards of a folder move.
@@ -1982,6 +1933,7 @@ struct RecursiveImages {
     companions: HashMap<PathBuf, PathBuf>,
 }
 
+#[derive(Clone)]
 struct PathContextMenu {
     path: Option<PathBuf>,
     position: (f32, f32),
@@ -2003,7 +1955,7 @@ struct ThumbnailTooltip {
 }
 
 impl Render for ThumbnailTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         fn detail_line(text: String) -> AnyElement {
             div()
                 .text_color(rgb(0xaeb4bf))
@@ -2017,11 +1969,11 @@ impl Render for ThumbnailTooltip {
             .gap_0p5()
             .p_2()
             .rounded_sm()
-            .bg(rgb(0x252932))
+            .bg(cx.theme().popover)
             .border_1()
-            .border_color(rgb(0x414754))
+            .border_color(cx.theme().border)
             .text_xs()
-            .text_color(rgb(0xd8dde7))
+            .text_color(cx.theme().popover_foreground)
             .child(self.filename.clone())
             .children(self.resolution.clone().map(detail_line))
             .children(self.capture_time.clone().map(detail_line))
@@ -2064,7 +2016,24 @@ impl PictureBrowser {
         }
     }
 
-    fn new(config: &Config, cx: &mut Context<Self>) -> Self {
+    fn new(config: &Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        cx.background_executor().allow_parking();
+        let app_menu_bar = gpui_kit::component::menu::AppMenuBar::new(cx);
+        let sidebar_resizable = cx.new(|_| ResizableState::default());
+        let _sidebar_resize_subscription = cx.subscribe(
+            &sidebar_resizable,
+            |this, state, event: &ResizablePanelEvent, cx| {
+                let ResizablePanelEvent::Resized = event;
+                if let Some(first) = state.read(cx).sizes().first() {
+                    let width = f32::from(*first).clamp(160.0, 640.0);
+                    if (this.sidebar_width - width).abs() > 0.5 {
+                        this.sidebar_width = width;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let settings = &config.settings;
         rendering::configure_analysis_memory_budget(settings.face_worker_memory_bytes);
         let model = DirectoryModel::new(settings.root.clone());
@@ -2137,6 +2106,17 @@ impl PictureBrowser {
         );
         let people_summary_rebuild =
             face_engine::PeopleSummaryRebuildService::new(maintenance_admission.clone());
+        let settings_search_input = ui::new_input_state(window, cx, "Search settings…", "", false);
+        let _settings_search_subscription = cx.subscribe_in(
+            &settings_search_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings_search = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
         let mut this = Self {
             model,
             visible: vec![VisibleRow {
@@ -2160,7 +2140,8 @@ impl PictureBrowser {
             tree_focus: cx.focus_handle(),
             main_focus: cx.focus_handle(),
             sidebar_width: 300.0,
-            resizing_sidebar: false,
+            sidebar_resizable,
+            _sidebar_resize_subscription,
             image_viewport_measured: None,
             pair_preference: settings.pair_preference.into(),
             work: WorkProgress::default(),
@@ -2201,8 +2182,8 @@ impl PictureBrowser {
             grid_publish_scheduled: false,
             show_job_queue: false,
             show_develop_inspector: false,
-            show_view_menu: false,
-            show_file_menu: false,
+            app_menu_bar,
+            last_window_title: String::new(),
             show_cache_statistics: false,
             disk_cache_usage: None,
             cached_map_cache_usage: None,
@@ -2213,7 +2194,7 @@ impl PictureBrowser {
             settings_draft: None,
             lightroom_import_dialog: None,
             lightroom_import_in_flight: false,
-            import_view: import_view::ImportViewState::new(settings, cx),
+            import_view: import_view::ImportViewState::new(settings, window, cx),
             settings_status: (face_workers == 0).then(||
                 "Automatic face analysis is paused: insufficient memory after OS and foreground reserves."
                     .to_owned()),
@@ -2224,6 +2205,7 @@ impl PictureBrowser {
             job_queue_scroll: UniformListScrollHandle::new(),
             scheduler_refresh_scheduled: false,
             path_context_menu: None,
+            path_context_popup: None,
             export_dialog: None,
             export_dialog_focus: cx.focus_handle(),
             export_dialog_scroll: ScrollHandle::new(),
@@ -2232,7 +2214,6 @@ impl PictureBrowser {
             system_clipboard: None,
             metadata_loader,
             metadata_load: None,
-            scrollbar_drag: None,
             settings_scroll: ScrollHandle::new(),
             cache_stats_scroll: ScrollHandle::new(),
             triage_switcher_scroll: ScrollHandle::new(),
@@ -2258,13 +2239,14 @@ impl PictureBrowser {
             pending_people_decisions: HashSet::new(),
             people_undo_pending: false,
             people_face_selection: PeopleFaceSelection::default(),
-            people_grid_focus: cx.focus_handle(),
-            people_view_switch_focus: cx.focus_handle(),
-            people_primary_card_focus: cx.focus_handle(),
-            people_back_focus: cx.focus_handle(),
+            people_grid_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            people_view_switch_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            people_primary_card_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            people_back_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             people_restore_grid_focus: false,
             people_decision_error: None,
             people_operation_dialog: None,
+            people_operation_input: None,
             people_operation_focus: cx.focus_handle(),
             people_operation_pending: false,
             people_operation_status: None,
@@ -2310,11 +2292,13 @@ impl PictureBrowser {
             selections_save_retries: BTreeMap::new(),
             selections_dirty: BTreeSet::new(),
             selection_dialog: None,
+            selection_dialog_subscription: None,
             selection_dialog_error: None,
             selection_dialog_focus: cx.focus_handle(),
             selections_menu_open: false,
             selections_menu_scroll: UniformListScrollHandle::new(),
             selection_context_menu: None,
+            selection_context_popup: None,
             grid_selection_mode: GridSelectionMode::Default,
             viewer_paths: None,
             album_move: album_move_view::AlbumMoveState::new(cx.focus_handle()),
@@ -2329,7 +2313,8 @@ impl PictureBrowser {
             people_triage_cancelled: Arc::new(AtomicBool::new(false)),
             settings_category: "library",
             settings_search: String::new(),
-            settings_search_focus: cx.focus_handle(),
+            settings_search_input,
+            _settings_search_subscription,
         };
         let catalog_work = this.work.start("Loading develop catalog…");
         let catalog_root = settings.root.clone();
@@ -3310,13 +3295,6 @@ impl PictureBrowser {
         }
     }
 
-    fn resize_sidebar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.resizing_sidebar && event.dragging() {
-            self.sidebar_width = f32::from(event.position.x).clamp(160.0, 640.0);
-            cx.notify();
-        }
-    }
-
     fn toggle(&mut self, node: NodeId, cx: &mut Context<Self>) {
         if node == HIDDEN_NODE {
             self.hidden_expanded = !self.hidden_expanded;
@@ -3452,17 +3430,11 @@ impl PictureBrowser {
         self.move_thumbnail_selection(self.grid_columns as isize, true, cx);
     }
 
-    fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.show_file_menu || self.show_view_menu {
-            self.show_file_menu = false;
-            self.show_view_menu = false;
-            cx.notify();
-            return true;
-        }
+    fn dismiss_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.settings_draft.is_some() {
             self.settings_draft = None;
             self.settings_status = None;
-            self.settings_search.clear();
+            self.clear_settings_search(window, cx);
             cx.notify();
             return true;
         }
@@ -3494,18 +3466,6 @@ impl PictureBrowser {
             cx.notify();
             return true;
         }
-        if self.import_view.layout_menu_open {
-            self.import_view.layout_menu_open = false;
-            cx.notify();
-            return true;
-        }
-        if self.import_view.scan_panel.dpi_menu_open || self.import_view.scan_panel.color_menu_open
-        {
-            self.import_view.scan_panel.dpi_menu_open = false;
-            self.import_view.scan_panel.color_menu_open = false;
-            cx.notify();
-            return true;
-        }
         if self.path_context_menu.is_some()
             || self.selection_context_menu.is_some()
             || self.selections_menu_open
@@ -3521,8 +3481,8 @@ impl PictureBrowser {
             || self.people_operation_dialog.is_some()
     }
 
-    fn close_image(&mut self, _: &CloseImage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_top_overlay(cx) {
+    fn close_image(&mut self, _: &CloseImage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_top_overlay(window, cx) {
             return;
         }
         if matches!(self.main_view, MainView::Dir(..)) {
@@ -3645,7 +3605,7 @@ impl PictureBrowser {
 
     fn image_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5401,7 +5361,7 @@ impl PictureBrowser {
         if let Some(delta) = delta {
             self.people_face_selection
                 .move_focus(&order, delta, modifiers.shift);
-        } else if event.keystroke.key == "a" && modifiers.secondary() {
+        } else if event.keystroke.key == "a" && modifiers.secondary(cx) {
             self.people_face_selection.select_all(&order);
         } else if event.keystroke.key == "escape" {
             self.people_face_selection.clear();
@@ -5463,14 +5423,40 @@ impl PictureBrowser {
         cx: &mut Context<Self>,
     ) {
         self.people_operation_status = None;
-        let cursor = input.chars().count();
+        let initial = sanitize_people_name(&input);
+        let input_state = ui::new_input_state(window, cx, "Person name…", initial.clone(), false);
+        let sub = cx.subscribe_in(
+            &input_state,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    let sanitized = sanitize_people_name(&raw);
+                    if sanitized != raw {
+                        state.update(cx, |s, cx| {
+                            s.set_value(sanitized.clone(), window, cx);
+                        });
+                    }
+                    if let Some(PeopleOperationDialog::Name { input, .. }) =
+                        &mut this.people_operation_dialog
+                    {
+                        *input = sanitized;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_people_operation(cx);
+                }
+                _ => {}
+            },
+        );
+        self.people_operation_focus = input_state.focus_handle(cx);
+        input_state.update(cx, |state, cx| state.focus(window, cx));
+        self.people_operation_input = Some((input_state, sub));
         self.people_operation_dialog = Some(PeopleOperationDialog::Name {
             operation,
-            input,
-            cursor,
-            selection_anchor: None,
+            input: initial,
         });
-        self.people_operation_focus.focus(window);
         cx.notify();
     }
 
@@ -5481,6 +5467,7 @@ impl PictureBrowser {
         cx: &mut Context<Self>,
     ) {
         self.people_operation_status = None;
+        self.people_operation_input = None;
         self.people_operation_targets.clear();
         self.people_merge_preview = None;
         self.people_operation_target_cancelled
@@ -5488,11 +5475,12 @@ impl PictureBrowser {
         self.people_operation_target_cancelled = Arc::new(AtomicBool::new(false));
         self.people_operation_target_page = 0;
         self.people_operation_target_total = 0;
+        self.people_operation_focus = cx.focus_handle();
         self.people_operation_dialog = Some(PeopleOperationDialog::Target {
             operation,
             target_person_id: None,
         });
-        self.people_operation_focus.focus(window);
+        self.people_operation_focus.focus(window, cx);
         self.load_people_operation_target_page(0, cx);
     }
 
@@ -5626,6 +5614,8 @@ impl PictureBrowser {
             if !self.people_operation_pending {
                 self.dismiss_people_operation();
             }
+            cx.stop_propagation();
+            cx.notify();
         } else if event.keystroke.key == "enter" {
             let is_destructive_merge = matches!(
                 self.people_operation_dialog,
@@ -5637,72 +5627,16 @@ impl PictureBrowser {
             if !is_destructive_merge {
                 self.submit_people_operation(cx);
             }
-        } else if let Some(PeopleOperationDialog::Name {
-            input,
-            cursor,
-            selection_anchor,
-            ..
-        }) = &mut self.people_operation_dialog
-        {
-            let secondary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-            let shift = event.keystroke.modifiers.shift;
-            let old_cursor = *cursor;
-            let len = input.chars().count();
-            if secondary && event.keystroke.key == "a" {
-                *selection_anchor = Some(0);
-                *cursor = len;
-            } else if secondary && matches!(event.keystroke.key.as_str(), "c" | "x") {
-                let selected = people_editor_selected_text(input, *cursor, *selection_anchor);
-                if !selected.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                    if event.keystroke.key == "x" {
-                        people_editor_replace(input, cursor, selection_anchor, "");
-                    }
-                }
-            } else if secondary && event.keystroke.key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    people_editor_replace(input, cursor, selection_anchor, &text);
-                }
-            } else if matches!(
-                event.keystroke.key.as_str(),
-                "left" | "right" | "home" | "end"
-            ) {
-                *cursor = match event.keystroke.key.as_str() {
-                    "left" => cursor.saturating_sub(1),
-                    "right" => cursor.saturating_add(1).min(len),
-                    "home" => 0,
-                    "end" => len,
-                    _ => *cursor,
-                };
-                if shift {
-                    selection_anchor.get_or_insert(old_cursor);
-                } else {
-                    *selection_anchor = None;
-                }
-            } else if matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
-                if people_editor_range(*cursor, *selection_anchor).is_empty() {
-                    if event.keystroke.key == "backspace" && *cursor > 0 {
-                        *selection_anchor = Some(*cursor - 1);
-                    } else if event.keystroke.key == "delete" && *cursor < len {
-                        *selection_anchor = Some(*cursor + 1);
-                    }
-                }
-                people_editor_replace(input, cursor, selection_anchor, "");
-            } else if !event.keystroke.modifiers.control
-                && !event.keystroke.modifiers.platform
-                && !event.keystroke.modifiers.alt
-                && let Some(text) = &event.keystroke.key_char
-            {
-                people_editor_replace(input, cursor, selection_anchor, text);
-            }
+            cx.stop_propagation();
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn dismiss_people_operation(&mut self) {
         self.people_operation_target_cancelled
             .store(true, Ordering::Release);
         self.people_operation_dialog = None;
+        self.people_operation_input = None;
         self.people_merge_preview = None;
         self.people_restore_grid_focus = true;
     }
@@ -5798,6 +5732,7 @@ impl PictureBrowser {
                 match result {
                     Ok((message, selected)) => {
                         this.people_operation_dialog = None;
+                        this.people_operation_input = None;
                         this.people_operation_status = Some(Arc::from(message));
                         this.people_face_selection.clear();
                         if let Some((person_id, name)) = selected {
@@ -6228,7 +6163,7 @@ impl PictureBrowser {
         let columns = self.people_grid_columns(window);
         if self.people_restore_grid_focus {
             self.people_restore_grid_focus = false;
-            self.people_grid_focus.focus(window);
+            self.people_grid_focus.focus(window, cx);
         }
         let previous_visible = self.people_rendered_face_indices.clone();
         self.people_rendered_face_indices.clear();
@@ -6346,7 +6281,7 @@ impl PictureBrowser {
                                     this.open_person_grid(person_id, person_name.clone(), cx);
                                     // Browsing is keyboard-navigable
                                     // immediately (grid arrows/Enter).
-                                    window.focus(&this.main_focus);
+                                    window.focus(&this.main_focus, cx);
                                 }))
                                 .on_key_down(cx.listener(
                                     move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -6357,7 +6292,7 @@ impl PictureBrowser {
                                                 keyboard_name.clone(),
                                                 cx,
                                             );
-                                            window.focus(&this.main_focus);
+                                            window.focus(&this.main_focus, cx);
                                             cx.stop_propagation();
                                         }
                                     },
@@ -6382,15 +6317,25 @@ impl PictureBrowser {
                     .text_color(rgb(0xaeb4bf))
                     .child("No faces on this page.")
                     .into_any_element(),
-                PeoplePageLoad::Loaded(page) => uniform_list(
-                    "people-face-rows",
-                    page.items.len().div_ceil(columns),
-                    cx.processor(Self::render_people_face_rows),
-                )
-                .h_full()
-                .track_scroll(self.people_face_scroll.clone())
-                .with_sizing_behavior(ListSizingBehavior::Auto)
-                .into_any_element(),
+                PeoplePageLoad::Loaded(page) => div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        uniform_list(
+                            "people-face-rows",
+                            page.items.len().div_ceil(columns),
+                            cx.processor(Self::render_people_face_rows),
+                        )
+                        .h_full()
+                        .track_scroll(&self.people_face_scroll)
+                        .with_sizing_behavior(ListSizingBehavior::Auto),
+                    )
+                    .child(self.render_scrollbar(
+                        "people-face-scrollbar",
+                        &self.people_face_scroll,
+                        cx,
+                    ))
+                    .into_any_element(),
             };
             let total = match &self.people_faces {
                 PeoplePageLoad::Loaded(page) => page.total,
@@ -6415,13 +6360,9 @@ impl PictureBrowser {
                         .gap_y_2()
                         .mb_4()
                         .child(
-                            div()
-                                .id("people-back")
-                                .debug_selector(|| "#people-back".to_owned())
-                                .tab_index(0)
-                                .track_focus(&self.people_back_focus)
-                                .cursor_pointer()
-                                .child(format!(
+                            ui::button(
+                                "people-back",
+                                format!(
                                     "← People / {}",
                                     self.selected_person_name.as_deref().unwrap_or(
                                         match self.people_special_page {
@@ -6430,31 +6371,19 @@ impl PictureBrowser {
                                             None => "Person",
                                         }
                                     )
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_person = None;
-                                    this.selected_person_name = None;
-                                    this.people_special_page = None;
-                                    this.people_context_mode = false;
-                                    this.people_face_context_overrides.clear();
-                                    this.people_page = 0;
-                                    this.refresh_people_page(cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                        {
-                                            this.selected_person = None;
-                                            this.selected_person_name = None;
-                                            this.people_special_page = None;
-                                            this.people_context_mode = false;
-                                            this.people_face_context_overrides.clear();
-                                            this.people_page = 0;
-                                            this.refresh_people_page(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                )),
+                                ),
+                                ui::ButtonVariant::Subtle,
+                            )
+                            .track_focus(&self.people_back_focus)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_person = None;
+                                this.selected_person_name = None;
+                                this.people_special_page = None;
+                                this.people_context_mode = false;
+                                this.people_face_context_overrides.clear();
+                                this.people_page = 0;
+                                this.refresh_people_page(cx);
+                            })),
                         )
                         .child(div().flex_1())
                         .child(people_page_controls(self.people_page, total, page_size, cx))
@@ -6464,34 +6393,13 @@ impl PictureBrowser {
                                 .gap_2()
                                 .ml_3()
                                 .child(
-                                    div()
-                                        .id("rename-person")
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(0x30343d))
-                                        .cursor_pointer()
-                                        .child("Rename")
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.open_people_name_dialog(
-                                                        PeopleNameOperation::Rename { person_id },
-                                                        this.selected_person_name
-                                                            .clone()
-                                                            .unwrap_or_default(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    ui::button(
+                                        "rename-person",
+                                        "Rename",
+                                        ui::ButtonVariant::Default,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.open_people_name_dialog(
                                                 PeopleNameOperation::Rename { person_id },
                                                 this.selected_person_name
@@ -6500,36 +6408,17 @@ impl PictureBrowser {
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("merge-person")
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(0x30343d))
-                                        .cursor_pointer()
-                                        .child("Merge…")
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.open_people_target_dialog(
-                                                        PeopleTargetOperation::Merge {
-                                                            source_person_id: person_id,
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    ui::button(
+                                        "merge-person",
+                                        "Merge…",
+                                        ui::ButtonVariant::Default,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.open_people_target_dialog(
                                                 PeopleTargetOperation::Merge {
                                                     source_person_id: person_id,
@@ -6537,139 +6426,73 @@ impl PictureBrowser {
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("person-browse")
-                                        .debug_selector(|| "#person-browse".to_owned())
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(0x315b8f))
-                                        .hover(|this| this.bg(rgb(0x3d6fa9)))
-                                        .cursor_pointer()
-                                        .child("Browse photos")
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    let name = this
-                                                        .selected_person_name
-                                                        .clone()
-                                                        .unwrap_or_default();
-                                                    this.open_person_grid(person_id, name, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    ui::button(
+                                        "person-browse",
+                                        "Browse photos",
+                                        ui::ButtonVariant::Primary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             let name = this
                                                 .selected_person_name
                                                 .clone()
                                                 .unwrap_or_default();
                                             this.open_person_grid(person_id, name, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("person-review")
-                                        .debug_selector(|| "#person-review".to_owned())
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(0x30343d))
-                                        .hover(|this| this.bg(rgb(0x3b4658)))
-                                        .cursor_pointer()
-                                        .child("Review suggestions")
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    let name = this
-                                                        .selected_person_name
-                                                        .clone()
-                                                        .unwrap_or_default();
-                                                    this.open_people_triage(person_id, name, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    ui::button(
+                                        "person-review",
+                                        "Review suggestions",
+                                        ui::ButtonVariant::Default,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             let name = this
                                                 .selected_person_name
                                                 .clone()
                                                 .unwrap_or_default();
                                             this.open_people_triage(person_id, name, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                         }))
                         .child(
-                            div()
-                                .id("people-undo-review")
-                                .tab_index(0)
-                                .ml_3()
-                                .px_3()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(0x30343d))
-                                .cursor_pointer()
-                                .child(if self.people_undo_pending {
+                            ui::button(
+                                "people-undo-review",
+                                if self.people_undo_pending {
                                     "Undoing…"
                                 } else if !self.pending_people_decisions.is_empty() {
                                     "Saving review…"
                                 } else {
                                     "Undo last review"
-                                })
-                                .on_key_down(cx.listener(
-                                    |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                        {
-                                            this.undo_people_decision_batch(cx);
-                                        }
-                                    },
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.undo_people_decision_batch(cx);
-                                })),
+                                },
+                                ui::ButtonVariant::Default,
+                            )
+                            .ml_3()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.undo_people_decision_batch(cx);
+                            })),
                         )
                         .child(
-                            div()
-                                .id("people-context-toggle")
-                                .debug_selector(|| "#people-context-toggle".to_owned())
-                                .tab_index(0)
-                                .ml_3()
-                                .px_3()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(0x30343d))
-                                .cursor_pointer()
-                                .child(if self.people_context_mode {
+                            ui::button(
+                                "people-context-toggle",
+                                if self.people_context_mode {
                                     "Show face crops"
                                 } else {
                                     "Show full context"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_people_context_default(!this.people_context_mode, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                        {
-                                            this.set_people_context_default(
-                                                !this.people_context_mode,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                )),
+                                },
+                                ui::ButtonVariant::Default,
+                            )
+                            .ml_3()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_people_context_default(!this.people_context_mode, cx);
+                            })),
                         ),
                 )
                 .children(self.people_decision_error.as_ref().map(|error| {
@@ -6733,9 +6556,15 @@ impl PictureBrowser {
                         cx.processor(Self::render_people_overview_rows),
                     )
                     .h_full()
-                    .track_scroll(self.people_overview_scroll.clone())
+                    .track_scroll(&self.people_overview_scroll)
                     .with_sizing_behavior(ListSizingBehavior::Auto),
                 )
+                .relative()
+                .child(self.render_scrollbar(
+                    "people-overview-scrollbar",
+                    &self.people_overview_scroll,
+                    cx,
+                ))
                 .into_any_element(),
         };
         let total = match &self.people_overview {
@@ -6781,35 +6610,20 @@ impl PictureBrowser {
                 .children(
                     ((diagnostics.analysis_errors + diagnostics.recognition_refresh_errors) > 0)
                         .then(|| {
-                            div()
-                                .id("people-retry-failed-analysis")
-                                .tab_index(0)
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(0x3f5570))
-                                .cursor_pointer()
-                                .child("Retry failed analysis")
-                                .on_key_down(cx.listener(
-                                    |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if matches!(
-                                            event.keystroke.key.as_str(),
-                                            "enter" | "space"
-                                        ) {
-                                            this.retry_failed_people_analysis(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.retry_failed_people_analysis(cx);
-                                }))
+                            ui::button(
+                                "people-retry-failed-analysis",
+                                "Retry failed analysis",
+                                ui::ButtonVariant::Primary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.retry_failed_people_analysis(cx);
+                            }))
                         }),
                 )
                 .into_any_element(),
             Err(error) => div()
                 .text_sm()
-                .text_color(rgb(0xffa0a0))
+                .text_color(rgb(ui::ERROR_TEXT))
                 .child(error.to_string())
                 .into_any_element(),
         });
@@ -6822,121 +6636,64 @@ impl PictureBrowser {
                     .items_center()
                     .mb_4()
                     .child(
-                        div()
-                            .id("people-library-scope")
-                            .debug_selector(|| "#people-library-scope".to_owned())
-                            .tab_index(0)
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(if self.people_whole_library {
-                                0x46658c
-                            } else {
-                                0x30343d
-                            }))
-                            .cursor_pointer()
-                            .child("Whole library")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.people_whole_library = true;
-                                this.people_page = 0;
-                                this.people_representative_offsets.clear();
-                                this.refresh_people_page(cx);
-                            }))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.people_whole_library = true;
-                                    this.people_page = 0;
-                                    this.people_representative_offsets.clear();
-                                    this.refresh_people_page(cx);
-                                    cx.stop_propagation();
-                                }
-                            })),
+                        ui::segmented_track("people-scope-switcher")
+                            .child(
+                                ui::segmented_option(
+                                    "people-library-scope",
+                                    "Whole library",
+                                    self.people_whole_library,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.people_whole_library = true;
+                                        this.people_page = 0;
+                                        this.people_representative_offsets.clear();
+                                        this.refresh_people_page(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::segmented_option(
+                                    "people-subtree-scope",
+                                    "Selected subtree",
+                                    !self.people_whole_library,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.people_whole_library = false;
+                                        this.people_page = 0;
+                                        this.people_representative_offsets.clear();
+                                        this.refresh_people_page(cx);
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        div()
-                            .id("people-subtree-scope")
-                            .debug_selector(|| "#people-subtree-scope".to_owned())
-                            .tab_index(0)
-                            .ml_2()
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(if self.people_whole_library {
-                                0x30343d
-                            } else {
-                                0x46658c
-                            }))
-                            .cursor_pointer()
-                            .child("Selected subtree")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.people_whole_library = false;
-                                this.people_page = 0;
-                                this.people_representative_offsets.clear();
-                                this.refresh_people_page(cx);
-                            }))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.people_whole_library = false;
-                                    this.people_page = 0;
-                                    this.people_representative_offsets.clear();
-                                    this.refresh_people_page(cx);
-                                    cx.stop_propagation();
+                        ui::button(
+                            "people-sort",
+                            format!("Sort: {}", people_sort_label(self.people_sort)),
+                            ui::ButtonVariant::Default,
+                        )
+                        .ml_3()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.people_sort = match this.people_sort {
+                                catalog::people::PeopleSort::Name => {
+                                    catalog::people::PeopleSort::Confirmed
                                 }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("people-sort")
-                            .debug_selector(|| "#people-sort".to_owned())
-                            .tab_index(0)
-                            .ml_3()
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x30343d))
-                            .cursor_pointer()
-                            .child(format!("Sort: {}", people_sort_label(self.people_sort)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.people_sort = match this.people_sort {
-                                    catalog::people::PeopleSort::Name => {
-                                        catalog::people::PeopleSort::Confirmed
-                                    }
-                                    catalog::people::PeopleSort::Confirmed => {
-                                        catalog::people::PeopleSort::Review
-                                    }
-                                    catalog::people::PeopleSort::Review => {
-                                        catalog::people::PeopleSort::RecentlyChanged
-                                    }
-                                    catalog::people::PeopleSort::RecentlyChanged => {
-                                        catalog::people::PeopleSort::Name
-                                    }
-                                };
-                                this.people_page = 0;
-                                this.people_representative_offsets.clear();
-                                this.refresh_people_page(cx);
-                            }))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.people_sort = match this.people_sort {
-                                        catalog::people::PeopleSort::Name => {
-                                            catalog::people::PeopleSort::Confirmed
-                                        }
-                                        catalog::people::PeopleSort::Confirmed => {
-                                            catalog::people::PeopleSort::Review
-                                        }
-                                        catalog::people::PeopleSort::Review => {
-                                            catalog::people::PeopleSort::RecentlyChanged
-                                        }
-                                        catalog::people::PeopleSort::RecentlyChanged => {
-                                            catalog::people::PeopleSort::Name
-                                        }
-                                    };
-                                    this.people_page = 0;
-                                    this.people_representative_offsets.clear();
-                                    this.refresh_people_page(cx);
-                                    cx.stop_propagation();
+                                catalog::people::PeopleSort::Confirmed => {
+                                    catalog::people::PeopleSort::Review
                                 }
-                            })),
+                                catalog::people::PeopleSort::Review => {
+                                    catalog::people::PeopleSort::RecentlyChanged
+                                }
+                                catalog::people::PeopleSort::RecentlyChanged => {
+                                    catalog::people::PeopleSort::Name
+                                }
+                            };
+                            this.people_page = 0;
+                            this.people_representative_offsets.clear();
+                            this.refresh_people_page(cx);
+                        })),
                     )
                     .child(
                         div()
@@ -7279,7 +7036,7 @@ impl PictureBrowser {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    window.focus(&this.main_focus);
+                                    window.focus(&this.main_focus, cx);
                                     let already_selected = matches!(
                                         &this.main_view,
                                         MainView::Dir(_, selection)
@@ -7307,8 +7064,6 @@ impl PictureBrowser {
                                     };
                                     this.selection_context_menu = None;
                                     this.selections_menu_open = false;
-                                    this.show_file_menu = false;
-                                    this.show_view_menu = false;
                                     this.path_context_menu = Some(PathContextMenu {
                                         path: Some(context_path.clone()),
                                         position: (
@@ -7326,11 +7081,11 @@ impl PictureBrowser {
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 let modifiers = window.modifiers();
-                                window.focus(&this.main_focus);
+                                window.focus(&this.main_focus, cx);
                                 this.select_thumbnail(
                                     index,
                                     modifiers.shift,
-                                    modifiers.secondary(),
+                                    modifiers.secondary(cx),
                                     cx,
                                 );
                                 if event.click_count() >= 2 {
@@ -7449,8 +7204,6 @@ impl PictureBrowser {
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.selection_context_menu = None;
                             this.selections_menu_open = false;
-                            this.show_file_menu = false;
-                            this.show_view_menu = false;
                             this.path_context_menu = Some(PathContextMenu {
                                 path: Some(this.model.node(select_node).path.to_path_buf()),
                                 position: (
@@ -7467,7 +7220,7 @@ impl PictureBrowser {
                         }),
                     )
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        window.focus(&this.tree_focus);
+                        window.focus(&this.tree_focus, cx);
                         this.select(select_node, cx);
                         if event.click_count() >= 2 {
                             this.open(select_node, cx);
@@ -7513,7 +7266,6 @@ impl PictureBrowser {
             return;
         }
         self.show_job_queue = !self.show_job_queue;
-        self.show_view_menu = false;
         self.job_queue_snapshot = self.scheduler.snapshot();
         self.face_job_queue_snapshot = self.face_analysis.snapshot();
         self.recognition_job_queue_snapshot = self.recognition_refresh.snapshot();
@@ -7719,7 +7471,6 @@ impl PictureBrowser {
             return;
         }
         self.show_develop_inspector = !self.show_develop_inspector;
-        self.show_view_menu = false;
         cx.notify();
     }
 
@@ -7740,8 +7491,6 @@ impl PictureBrowser {
             || self.people_operation_dialog.is_some()
             || self.import_view.report.is_some()
             || self.show_cache_statistics
-            || self.show_file_menu
-            || self.show_view_menu
             || self.path_context_menu.is_some()
             || self.selection_context_menu.is_some()
             || self.selections_menu_open
@@ -7783,7 +7532,7 @@ impl PictureBrowser {
         {
             return;
         }
-        if keystroke.key == "escape" && self.dismiss_top_overlay(cx) {
+        if keystroke.key == "escape" && self.dismiss_top_overlay(window, cx) {
             return;
         }
         let grid_has_focus = window
@@ -7873,7 +7622,6 @@ impl PictureBrowser {
             .id("develop-edit-rows")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .p_3()
             .flex()
             .flex_col()
@@ -7959,40 +7707,20 @@ impl PictureBrowser {
                 }
             }
         }
-        let toggle_segment = |cx: &mut Context<Self>,
-                              id: &'static str,
-                              label: &'static str,
-                              active: bool|
-         -> Stateful<Div> {
-            div()
-                .id(id)
-                .debug_selector(move || format!("#{id}"))
-                .tab_index(0)
-                .px_2()
-                .py_1()
-                .text_xs()
-                .bg(rgb(if active {
-                    ui::PRIMARY_SURFACE
-                } else {
-                    ui::DEFAULT_SURFACE
-                }))
-                .text_color(rgb(if active {
-                    ui::PRIMARY_TEXT
-                } else {
-                    ui::TEXT_DIM
-                }))
-                .cursor_pointer()
-                .child(label)
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+        let toggle_segment =
+            |cx: &mut Context<Self>, id: &'static str, label: &'static str, active: bool| {
+                ui::segmented_option(id, label, active)
+                    .tab_index(0)
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.toggle_developed(&ToggleDeveloped, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_developed(&ToggleDeveloped, window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_developed(&ToggleDeveloped, window, cx);
-                }))
-        };
+                    }))
+            };
         div()
             .id("develop-inspector")
             .debug_selector(|| "#develop-inspector".to_owned())
@@ -8086,7 +7814,7 @@ impl PictureBrowser {
                             })
                     }),
             )
-            .child(contents)
+            .child(contents.overflow_y_scrollbar())
             .into_any_element()
     }
 
@@ -9004,8 +8732,8 @@ fn people_review_tile(
         .border_color(rgb(if selected { 0x70a5df } else { 0x3b4658 }))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             let modifiers = window.modifiers();
-            this.people_grid_focus.focus(window);
-            this.select_people_face(selection_key, modifiers.shift, modifiers.secondary(), cx);
+            this.people_grid_focus.focus(window, cx);
+            this.select_people_face(selection_key, modifiers.shift, modifiers.secondary(cx), cx);
         }))
         .on_key_down(
             cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -9014,7 +8742,7 @@ fn people_review_tile(
                     this.select_people_face(
                         selection_key,
                         modifiers.shift,
-                        modifiers.secondary(),
+                        modifiers.secondary(cx),
                         cx,
                     );
                     cx.stop_propagation();
@@ -9276,9 +9004,7 @@ fn people_operation_dialog(
     cx: &mut Context<PictureBrowser>,
 ) -> AnyElement {
     let (title, body) = match dialog {
-        PeopleOperationDialog::Name {
-            operation, input, ..
-        } => {
+        PeopleOperationDialog::Name { operation, .. } => {
             let (title, consequence) = match operation {
                 PeopleNameOperation::Rename { .. } => {
                     ("Rename person", "Enter a new name.".to_owned())
@@ -9291,7 +9017,6 @@ fn people_operation_dialog(
                     ),
                 ),
             };
-            let _ = input;
             (title, consequence)
         }
         PeopleOperationDialog::Target { operation, .. } => {
@@ -9311,46 +9036,43 @@ fn people_operation_dialog(
             ("Choose target person", body)
         }
     };
-    let panel = div()
-        .w(px(560.0))
+    let panel = ui::dialog_card("people-operation-dialog", 560.0)
         .max_h(px(620.0))
         .overflow_hidden()
         .p_5()
-        .rounded_md()
-        .bg(rgb(0x252932))
-        .border_1()
-        .border_color(rgb(0x52749a))
-        .child(div().text_lg().mb_3().child(title))
-        .child(div().mb_3().text_color(rgb(0xaeb4bf)).child(body))
+        .gap_3()
+        .child(ui::dialog_title(title))
+        .child(ui::dialog_subtitle(body))
         .children(
-            matches!(dialog, PeopleOperationDialog::Name { .. }).then(|| {
-                div()
-                    .p_3()
-                    .mb_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x6d91b8))
-                    .child(match dialog {
-                        PeopleOperationDialog::Name {
-                            input,
-                            cursor,
-                            selection_anchor,
-                            ..
-                        } => people_editor_display(input, *cursor, *selection_anchor),
-                        _ => String::new(),
-                    })
-            }),
+            matches!(dialog, PeopleOperationDialog::Name { .. })
+                .then_some(())
+                .and_then(|_| {
+                    browser
+                        .people_operation_input
+                        .as_ref()
+                        .map(|(state, _)| ui::input_field("people-operation-name-input", state))
+                }),
         )
         .children(
             matches!(dialog, PeopleOperationDialog::Target { .. }).then(|| {
-                uniform_list(
-                    "people-target-list",
-                    browser.people_operation_targets.len(),
-                    cx.processor(PictureBrowser::render_people_operation_targets),
-                )
-                .h(px(380.0))
-                .track_scroll(browser.people_operation_target_scroll.clone())
-                .with_sizing_behavior(ListSizingBehavior::Auto)
+                div()
+                    .relative()
+                    .h(px(380.0))
+                    .child(
+                        uniform_list(
+                            "people-target-list",
+                            browser.people_operation_targets.len(),
+                            cx.processor(PictureBrowser::render_people_operation_targets),
+                        )
+                        .size_full()
+                        .track_scroll(&browser.people_operation_target_scroll)
+                        .with_sizing_behavior(ListSizingBehavior::Auto),
+                    )
+                    .child(browser.render_scrollbar(
+                        "people-target-scrollbar",
+                        &browser.people_operation_target_scroll,
+                        cx,
+                    ))
             }),
         )
         .children(
@@ -9362,35 +9084,20 @@ fn people_operation_dialog(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .mb_3()
                     .child(
-                        div()
-                            .id("people-target-previous")
-                            .debug_selector(|| "#people-target-previous".to_owned())
-                            .tab_index(0)
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x30343d))
-                            .child("Previous")
-                            .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if page > 0
-                                        && !this.people_operation_target_loading
-                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                    {
-                                        this.load_people_operation_target_page(page - 1, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if page > 0 && !this.people_operation_target_loading {
-                                    this.load_people_operation_target_page(page - 1, cx);
-                                }
-                            })),
+                        ui::button(
+                            "people-target-previous",
+                            "Previous",
+                            ui::ButtonVariant::Default,
+                        )
+                        .disabled(page == 0 || browser.people_operation_target_loading)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if page > 0 && !this.people_operation_target_loading {
+                                this.load_people_operation_target_page(page - 1, cx);
+                            }
+                        })),
                     )
-                    .child(format!(
+                    .child(div().text_sm().text_color(rgb(ui::TEXT_DIM)).child(format!(
                         "Page {} · {} people{}",
                         page + 1,
                         browser.people_operation_target_total,
@@ -9399,28 +9106,10 @@ fn people_operation_dialog(
                         } else {
                             ""
                         }
-                    ))
+                    )))
                     .child(
-                        div()
-                            .id("people-target-next")
-                            .debug_selector(|| "#people-target-next".to_owned())
-                            .tab_index(0)
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x30343d))
-                            .child("Next")
-                            .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if has_next
-                                        && !this.people_operation_target_loading
-                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                    {
-                                        this.load_people_operation_target_page(page + 1, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
+                        ui::button("people-target-next", "Next", ui::ButtonVariant::Default)
+                            .disabled(!has_next || browser.people_operation_target_loading)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if has_next && !this.people_operation_target_loading {
                                     this.load_people_operation_target_page(page + 1, cx);
@@ -9429,12 +9118,12 @@ fn people_operation_dialog(
                     )
             }),
         )
-        .children(browser.people_operation_status.as_ref().map(|error| {
-            div()
-                .mb_3()
-                .text_color(rgb(0xffa0a0))
-                .child(error.to_string())
-        }))
+        .children(
+            browser
+                .people_operation_status
+                .as_ref()
+                .map(|error| ui::inline_error(error.to_string())),
+        )
         .children(browser.people_merge_preview.as_ref().map(|preview| {
             let text = match preview {
                 PeopleMergePreviewLoad::Loading(target) => {
@@ -9446,93 +9135,71 @@ fn people_operation_dialog(
                 }
             };
             div()
-                .mb_3()
                 .p_3()
                 .rounded_sm()
-                .bg(rgb(0x31445b))
+                .bg(rgb(ui::INFO_SURFACE))
+                .border_1()
+                .border_color(rgb(ui::INFO_BORDER))
+                .text_sm()
+                .text_color(rgb(ui::INFO_TEXT))
                 .child(text)
         }))
         .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
+            ui::dialog_footer()
                 .child(
-                    div()
-                        .id("cancel-people-operation")
-                        .debug_selector(|| "#cancel-people-operation".to_owned())
-                        .tab_index(0)
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x30343d))
-                        .when(!browser.people_operation_pending, |button| {
-                            button.cursor_pointer()
-                        })
-                        .child(if browser.people_operation_pending {
+                    ui::button(
+                        "cancel-people-operation",
+                        if browser.people_operation_pending {
                             "Saving…"
                         } else {
                             "Cancel"
-                        })
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                            if !this.people_operation_pending
-                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                this.dismiss_people_operation();
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.people_operation_pending {
-                                this.dismiss_people_operation();
-                            }
-                            cx.notify();
-                        })),
+                        },
+                        ui::ButtonVariant::Default,
+                    )
+                    .disabled(browser.people_operation_pending)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.people_operation_pending {
+                            this.dismiss_people_operation();
+                        }
+                        cx.notify();
+                    })),
                 )
                 .child(
-                    div()
-                        .id("confirm-people-operation")
-                        .debug_selector(|| "#confirm-people-operation".to_owned())
-                        .tab_index(0)
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x365f48))
-                        .when(!browser.people_operation_pending, |button| {
-                            button.cursor_pointer()
-                        })
-                        .child(if browser.people_operation_pending {
+                    ui::button(
+                        "confirm-people-operation",
+                        if browser.people_operation_pending {
                             "Saving…"
                         } else {
                             "Confirm"
-                        })
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                            if !this.people_operation_pending
-                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                this.submit_people_operation(cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_people_operation(cx);
-                        })),
+                        },
+                        ui::ButtonVariant::Primary,
+                    )
+                    .disabled(browser.people_operation_pending)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_people_operation(cx);
+                    })),
                 ),
         );
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(gpui::rgba(0x000000aa))
-        .track_focus(&browser.people_operation_focus)
+    let backdrop = ui::dialog_backdrop("people-operation-backdrop")
+        .when(
+            matches!(dialog, PeopleOperationDialog::Target { .. }),
+            |this| this.track_focus(&browser.people_operation_focus),
+        )
+        .on_action(cx.listener(|this, _: &InputEscape, _, cx| {
+            if !this.people_operation_pending {
+                this.dismiss_people_operation();
+                cx.notify();
+            }
+        }))
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
             this.handle_people_operation_key(event, cx);
-            cx.stop_propagation();
         }))
-        .child(panel)
+        .child(panel);
+    backdrop
+        .focus_trap(
+            "people-operation-focus-trap",
+            &browser.people_operation_focus,
+        )
         .into_any_element()
 }
 
@@ -9590,33 +9257,14 @@ fn people_selection_toolbar(
 ) -> AnyElement {
     let action = |id: &'static str,
                   label: &'static str,
-                  color: u32,
+                  variant: ui::ButtonVariant,
                   decision: PeopleDecision,
                   cx: &mut Context<PictureBrowser>| {
-        div()
-            .id(id)
-            .debug_selector(move || format!("#{id}"))
-            .tab_index(0)
-            .px_3()
-            .py_2()
-            .rounded_sm()
-            .bg(rgb(color))
-            .cursor_pointer()
-            .child(label)
-            .on_key_down(
-                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.people_grid_focus.focus(window);
-                        this.apply_selected_people_decision(decision, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.people_grid_focus.focus(window);
-                this.apply_selected_people_decision(decision, cx);
-                cx.stop_propagation();
-            }))
+        ui::button(id, label, variant).on_click(cx.listener(move |this, _, window, cx| {
+            this.people_grid_focus.focus(window, cx);
+            this.apply_selected_people_decision(decision, cx);
+            cx.stop_propagation();
+        }))
     };
     div()
         .id("people-selection-actions")
@@ -9628,217 +9276,122 @@ fn people_selection_toolbar(
         .mb_3()
         .p_2()
         .rounded_md()
-        .bg(rgb(0x202a38))
+        .bg(rgb(ui::ACCENT_SURFACE))
         .border_1()
-        .border_color(rgb(0x52749a))
+        .border_color(rgb(ui::ACCENT_BORDER))
         .child(format!("{selected_count} selected"))
         .child(action(
             "accept-selected-faces",
             "Accept",
-            0x365f48,
+            ui::ButtonVariant::Primary,
             PeopleDecision::Confirm,
             cx,
         ))
         .child(action(
             "reject-selected-faces",
             "Reject",
-            0x613e42,
+            ui::ButtonVariant::Danger,
             PeopleDecision::Reject,
             cx,
         ))
         .child(action(
             "ignore-selected-faces",
             "Not a face",
-            0x613e42,
+            ui::ButtonVariant::Danger,
             PeopleDecision::NotFace,
             cx,
         ))
         .child(
-            div()
-                .id("create-person-from-selected")
-                .debug_selector(|| "#create-person-from-selected".to_owned())
-                .tab_index(0)
-                .px_3()
-                .py_2()
-                .rounded_sm()
-                .bg(rgb(0x3f5570))
-                .cursor_pointer()
-                .child("Create person…")
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        match prepare_selected_face_ids(&this.people_face_selection) {
-                            Ok(face_ids) => this.open_people_name_dialog(
-                                PeopleNameOperation::Create { face_ids },
-                                String::new(),
-                                window,
-                                cx,
-                            ),
-                            Err(error) => {
-                                this.people_operation_status = Some(Arc::from(error));
-                                cx.notify();
-                            }
-                        }
-                        cx.stop_propagation();
+            ui::button(
+                "create-person-from-selected",
+                "Create person…",
+                ui::ButtonVariant::Default,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                match prepare_selected_face_ids(&this.people_face_selection) {
+                    Ok(face_ids) => this.open_people_name_dialog(
+                        PeopleNameOperation::Create { face_ids },
+                        String::new(),
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.people_operation_status = Some(Arc::from(error));
+                        cx.notify();
                     }
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    match prepare_selected_face_ids(&this.people_face_selection) {
-                        Ok(face_ids) => this.open_people_name_dialog(
-                            PeopleNameOperation::Create { face_ids },
-                            String::new(),
-                            window,
-                            cx,
-                        ),
-                        Err(error) => {
-                            this.people_operation_status = Some(Arc::from(error));
-                            cx.notify();
-                        }
-                    }
-                    cx.stop_propagation();
-                })),
+                }
+                cx.stop_propagation();
+            })),
         )
         .children(selected_person.is_none().then(|| {
-            div()
-                .id("assign-existing-person")
-                .debug_selector(|| "#assign-existing-person".to_owned())
-                .tab_index(0)
-                .px_3()
-                .py_2()
-                .rounded_sm()
-                .bg(rgb(0x3f5570))
-                .cursor_pointer()
-                .child("Assign to existing…")
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        match prepare_selected_face_ids(&this.people_face_selection) {
-                            Ok(face_ids) => this.open_people_target_dialog(
-                                PeopleTargetOperation::Assign { face_ids },
-                                window,
-                                cx,
-                            ),
-                            Err(error) => {
-                                this.people_operation_status = Some(Arc::from(error));
-                                cx.notify();
-                            }
-                        }
-                        cx.stop_propagation();
+            ui::button(
+                "assign-existing-person",
+                "Assign to existing…",
+                ui::ButtonVariant::Default,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                match prepare_selected_face_ids(&this.people_face_selection) {
+                    Ok(face_ids) => this.open_people_target_dialog(
+                        PeopleTargetOperation::Assign { face_ids },
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.people_operation_status = Some(Arc::from(error));
+                        cx.notify();
                     }
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    match prepare_selected_face_ids(&this.people_face_selection) {
-                        Ok(face_ids) => this.open_people_target_dialog(
-                            PeopleTargetOperation::Assign { face_ids },
-                            window,
-                            cx,
-                        ),
-                        Err(error) => {
-                            this.people_operation_status = Some(Arc::from(error));
-                            cx.notify();
-                        }
-                    }
-                    cx.stop_propagation();
-                }))
+                }
+                cx.stop_propagation();
+            }))
         }))
         .children(selected_person.map(|person_id| {
             div()
                 .flex()
                 .gap_2()
                 .child(
-                    div()
-                        .id("move-selected-faces")
-                        .debug_selector(|| "#move-selected-faces".to_owned())
-                        .tab_index(0)
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x3f5570))
-                        .cursor_pointer()
-                        .child("Move to…")
-                        .on_key_down(cx.listener(
-                            move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    match this.selected_confirmed_face_ids(person_id) {
-                                        Ok(face_ids) => this.open_people_target_dialog(
-                                            PeopleTargetOperation::Move {
-                                                source_person_id: person_id,
-                                                face_ids,
-                                            },
-                                            window,
-                                            cx,
-                                        ),
-                                        Err(error) => {
-                                            this.people_operation_status = Some(Arc::from(error));
-                                            cx.notify();
-                                        }
-                                    }
-                                    cx.stop_propagation();
-                                }
-                            },
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            match this.selected_confirmed_face_ids(person_id) {
-                                Ok(face_ids) => this.open_people_target_dialog(
-                                    PeopleTargetOperation::Move {
-                                        source_person_id: person_id,
-                                        face_ids,
-                                    },
-                                    window,
-                                    cx,
-                                ),
-                                Err(error) => {
-                                    this.people_operation_status = Some(Arc::from(error));
-                                    cx.notify();
-                                }
+                    ui::button(
+                        "move-selected-faces",
+                        "Move to…",
+                        ui::ButtonVariant::Default,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        match this.selected_confirmed_face_ids(person_id) {
+                            Ok(face_ids) => this.open_people_target_dialog(
+                                PeopleTargetOperation::Move {
+                                    source_person_id: person_id,
+                                    face_ids,
+                                },
+                                window,
+                                cx,
+                            ),
+                            Err(error) => {
+                                this.people_operation_status = Some(Arc::from(error));
+                                cx.notify();
                             }
-                            cx.stop_propagation();
-                        })),
+                        }
+                        cx.stop_propagation();
+                    })),
                 )
                 .child(
-                    div()
-                        .id("set-person-representative")
-                        .debug_selector(|| "#set-person-representative".to_owned())
-                        .tab_index(0)
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x3f5570))
-                        .cursor_pointer()
-                        .child("Use as example")
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.choose_selected_people_representative(cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.choose_selected_people_representative(cx);
-                            cx.stop_propagation();
-                        })),
+                    ui::button(
+                        "set-person-representative",
+                        "Use as example",
+                        ui::ButtonVariant::Default,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choose_selected_people_representative(cx);
+                        cx.stop_propagation();
+                    })),
                 )
         }))
         .child(
-            div()
-                .id("clear-selected-faces")
-                .debug_selector(|| "#clear-selected-faces".to_owned())
-                .tab_index(0)
-                .px_3()
-                .py_2()
-                .rounded_sm()
-                .bg(rgb(0x30343d))
-                .cursor_pointer()
-                .child("Clear")
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.people_face_selection.clear();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(|this, _, _, cx| {
+            ui::button("clear-selected-faces", "Clear", ui::ButtonVariant::Subtle).on_click(
+                cx.listener(|this, _, _, cx| {
                     this.people_face_selection.clear();
                     cx.stop_propagation();
                     cx.notify();
-                })),
+                }),
+            ),
         )
         .into_any_element()
 }
@@ -10016,8 +9569,215 @@ fn speculative_indices(
         .collect()
 }
 
+impl PictureBrowser {
+    fn render_path_context_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(menu) = self.path_context_menu.clone() else {
+            self.path_context_popup = None;
+            return None;
+        };
+        let can_export = !menu.export_paths.is_empty();
+        let has_path = menu.path.is_some();
+        let show_header = menu.export_paths.len() > 1 || (can_export && !has_path);
+        let can_hide = menu.directory.is_some_and(|node| node != self.model.root());
+        // A folder listed under "Hidden" is shown, not navigated to:
+        // it is not part of the structure a move rearranges.
+        let can_move = can_hide
+            && menu.path.as_ref().is_some_and(|path| {
+                !self
+                    .hidden_subtrees
+                    .iter()
+                    .any(|hidden| path.starts_with(hidden))
+            });
+        let is_hidden_root = menu
+            .path
+            .as_ref()
+            .is_some_and(|path| self.hidden_subtrees.contains(path));
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        menu.path.hash(&mut hasher);
+        menu.export_paths.hash(&mut hasher);
+        menu.export_scope.hash(&mut hasher);
+        menu.export_label.hash(&mut hasher);
+        menu.directory.hash(&mut hasher);
+        menu.position.0.to_bits().hash(&mut hasher);
+        menu.position.1.to_bits().hash(&mut hasher);
+        can_move.hash(&mut hasher);
+        can_hide.hash(&mut hasher);
+        is_hidden_root.hash(&mut hasher);
+        let key = hasher.finish();
+
+        let needs_build = self
+            .path_context_popup
+            .as_ref()
+            .is_none_or(|(cached_key, _, _)| *cached_key != key);
+        if needs_build {
+            let browser = cx.entity().downgrade();
+            let path = menu.path.clone();
+            let export_paths = menu.export_paths.clone();
+            let export_scope = menu.export_scope.clone();
+            let export_label = menu.export_label.clone();
+            let popup = PopupMenu::build(window, cx, |mut popup, _window, _cx| {
+                popup = popup.min_w(px(236.0));
+                if show_header {
+                    popup = popup.label(export_scope.clone());
+                }
+                if can_export {
+                    let b = browser.clone();
+                    let paths = export_paths.clone();
+                    let scope = export_scope.clone();
+                    popup = popup.item(ui::popup_menu_item(
+                        "export-menu-item",
+                        export_label,
+                        false,
+                        move |window, cx| {
+                            let _ = b.update(cx, |this, cx| {
+                                if this.path_context_menu.take().is_some() {
+                                    this.path_context_popup = None;
+                                    this.open_export_dialog(
+                                        paths.clone(),
+                                        scope.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        },
+                    ));
+                }
+                if can_export && path.is_some() {
+                    popup = popup.separator();
+                }
+                if let Some(path) = path {
+                    let b_copy = browser.clone();
+                    let copy_path = path.clone();
+                    popup = popup.item(ui::popup_menu_item(
+                        "copy-absolute-path-menu-item",
+                        "Copy Absolute Path",
+                        false,
+                        move |_, cx| {
+                            let _ = b_copy.update(cx, |this, cx| {
+                                if this.path_context_menu.take().is_some() {
+                                    this.path_context_popup = None;
+                                    this.copy_absolute_path(&copy_path, cx);
+                                }
+                            });
+                        },
+                    ));
+                    if can_move {
+                        let b_rename = browser.clone();
+                        let rename_path = path.clone();
+                        popup = popup.item(ui::popup_menu_item(
+                            "rename-album-menu-item",
+                            "Rename…",
+                            false,
+                            move |window, cx| {
+                                let _ = b_rename.update(cx, |this, cx| {
+                                    if this.path_context_menu.take().is_some() {
+                                        this.path_context_popup = None;
+                                        this.request_album_rename(rename_path.clone(), window, cx);
+                                    }
+                                });
+                            },
+                        ));
+                        let b_move = browser.clone();
+                        let move_path = path.clone();
+                        popup = popup.item(ui::popup_menu_item(
+                            "move-album-menu-item",
+                            "Move to…",
+                            false,
+                            move |window, cx| {
+                                let _ = b_move.update(cx, |this, cx| {
+                                    if this.path_context_menu.take().is_some() {
+                                        this.path_context_popup = None;
+                                        this.open_album_folder_picker(
+                                            move_path.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            },
+                        ));
+                    }
+                    if can_hide {
+                        let b_hide = browser.clone();
+                        let hide_path = path;
+                        popup = popup.item(ui::popup_menu_item(
+                            "toggle-hidden-subtree-menu-item",
+                            if is_hidden_root {
+                                "Unhide Subtree"
+                            } else {
+                                "Hide Subtree"
+                            },
+                            false,
+                            move |_, cx| {
+                                let _ = b_hide.update(cx, |this, cx| {
+                                    if this.path_context_menu.take().is_some() {
+                                        this.path_context_popup = None;
+                                        this.set_subtree_hidden(
+                                            hide_path.clone(),
+                                            !is_hidden_root,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            },
+                        ));
+                    }
+                }
+                popup
+            });
+            let sub = cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
+                this.path_context_menu = None;
+                this.path_context_popup = None;
+                cx.notify();
+            });
+            self.path_context_popup = Some((key, popup, sub));
+        }
+
+        let (_, popup, _) = self.path_context_popup.as_ref()?;
+        Some(
+            deferred(
+                anchored()
+                    .position(point(px(menu.position.0), px(menu.position.1)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .id("path-context-menu")
+                            .debug_selector(|| "#path-context-menu".to_owned())
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
+                            .child(popup.clone()),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+}
+
 impl Render for PictureBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self
+            .previews
+            .take_evicted_images()
+            .into_iter()
+            .chain(self.raw_previews.take_evicted_images())
+            .chain(self.thumbnails.take_evicted_images())
+        {
+            let _ = window.drop_image(image);
+        }
         if self.tour_start_pending {
             self.tour_start_pending = false;
             screenshot_tour::maybe_start(window, cx);
@@ -10207,20 +9967,12 @@ impl Render for PictureBrowser {
             cx.defer_in(window, |this, _, cx| this.request_map_render(cx));
         }
         self.grid_columns = grid_columns_for(main_width, self.thumbnail_width);
-        let tree_scrollbar =
-            self.render_scrollbar("tree-scrollbar", ScrollbarTarget::Tree, &self.scroll, cx);
-        let grid_scrollbar = self.render_scrollbar(
-            "grid-scrollbar",
-            ScrollbarTarget::Grid,
-            &self.thumbnail_scroll,
-            cx,
-        );
+        let tree_scrollbar = self.render_scrollbar("tree-scrollbar", &self.scroll, cx);
+        let grid_scrollbar = self.render_scrollbar("grid-scrollbar", &self.thumbnail_scroll, cx);
         let tree = div()
             .id("directory-tree")
             .debug_selector(|| "#directory-tree".to_owned())
-            .w(px(self.sidebar_width))
-            .h_full()
-            .flex_none()
+            .size_full()
             .track_focus(&self.tree_focus)
             .key_context("DirectoryTree")
             .on_action(cx.listener(Self::tree_up))
@@ -10245,7 +9997,7 @@ impl Render for PictureBrowser {
                             cx.processor(Self::render_rows),
                         )
                         .size_full()
-                        .track_scroll(self.scroll.clone())
+                        .track_scroll(&self.scroll)
                         .with_sizing_behavior(ListSizingBehavior::Auto),
                     )
                     .child(tree_scrollbar),
@@ -10277,6 +10029,9 @@ impl Render for PictureBrowser {
             || !matches!(self.main_view, MainView::Dir(_, _))
         {
             self.people_accessibility.deactivate();
+        }
+        if self.directory_view_mode == DirectoryViewMode::Import {
+            self.sync_import_selects(window, cx);
         }
         let (header_title, show_back, main_content) = match &self.main_view {
             MainView::Image(state) => {
@@ -10359,8 +10114,6 @@ impl Render for PictureBrowser {
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 this.selection_context_menu = None;
                                 this.selections_menu_open = false;
-                                this.show_file_menu = false;
-                                this.show_view_menu = false;
                                 this.path_context_menu = Some(PathContextMenu {
                                     path: Some(context_path.clone()),
                                     position: (
@@ -10376,9 +10129,40 @@ impl Render for PictureBrowser {
                                 cx.notify();
                             }),
                         )
-                        .on_mouse_move(cx.listener(Self::image_mouse_move))
-                        .on_mouse_up(MouseButton::Left, cx.listener(Self::image_mouse_up))
-                        .on_scroll_wheel(cx.listener(Self::image_scroll_wheel))
+                        .on_scroll(cx.listener(Self::image_scroll_wheel))
+                        .when(zoom == ZoomLevel::ActualSize, |this| {
+                            let entity = cx.entity();
+                            this.child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |_, _, window, _| {
+                                        let entity_move = entity.clone();
+                                        window.on_mouse_event(
+                                            move |event: &MouseMoveEvent, phase, window, cx| {
+                                                if phase == gpui::DispatchPhase::Bubble {
+                                                    entity_move.update(cx, |this, cx| {
+                                                        this.image_mouse_move(event, window, cx);
+                                                    });
+                                                }
+                                            },
+                                        );
+                                        let entity_up = entity.clone();
+                                        window.on_mouse_event(
+                                            move |event: &MouseUpEvent, phase, window, cx| {
+                                                if phase == gpui::DispatchPhase::Bubble
+                                                    && event.button == MouseButton::Left
+                                                {
+                                                    entity_up.update(cx, |this, cx| {
+                                                        this.image_mouse_up(event, window, cx);
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    },
+                                )
+                                .size_0(),
+                            )
+                        })
                         .child(content)
                         .into_any_element(),
                 )
@@ -10425,7 +10209,7 @@ impl Render for PictureBrowser {
                         cx.processor(Self::render_thumbnail_rows),
                     )
                     .size_full()
-                    .track_scroll(self.thumbnail_scroll.clone())
+                    .track_scroll(&self.thumbnail_scroll)
                     .with_sizing_behavior(ListSizingBehavior::Auto)
                     .into_any_element()
                 };
@@ -10816,12 +10600,10 @@ impl Render for PictureBrowser {
                                     this.on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            window.focus(&this.main_focus);
+                                            window.focus(&this.main_focus, cx);
                                             let images = this.selected_images().to_vec();
                                             this.selection_context_menu = None;
                                             this.selections_menu_open = false;
-                                            this.show_file_menu = false;
-                                            this.show_view_menu = false;
                                             if !images.is_empty() {
                                                 let count = images.len();
                                                 let scope = this.grid_all_export_scope_label();
@@ -10960,11 +10742,8 @@ impl Render for PictureBrowser {
                         .flex()
                         .items_center()
                         .min_w_0()
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| TextTooltip {
-                                text: tooltip_path.clone().into(),
-                            })
-                            .into()
+                        .tooltip(move |window, cx| {
+                            ui::tooltip_view(tooltip_path.clone(), window, cx)
                         });
                     for (index, crumb) in crumbs.iter().enumerate() {
                         if index > 0 {
@@ -11091,124 +10870,53 @@ impl Render for PictureBrowser {
                             == config::MapSwitcherPlacement::Header,
                     |this| {
                         this.child(
-                            div()
-                                .flex()
-                                .flex_none()
+                            ui::segmented_track("header-view-switcher")
                                 .mr_3()
-                                .rounded_sm()
-                                .bg(rgb(0x252932))
                                 .child(
-                                    div()
-                                        .id("show-grid-view")
-                                        .debug_selector(|| "#show-grid-view".to_owned())
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(
-                                            if self.directory_view_mode == DirectoryViewMode::Grid {
-                                                0x46658c
-                                            } else {
-                                                0x30343d
-                                            },
-                                        ))
-                                        .child("Grid")
-                                        .on_key_down(cx.listener(
-                                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.set_directory_view_mode(
-                                                        DirectoryViewMode::Grid,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    ui::segmented_option(
+                                        "show-grid-view",
+                                        "Grid",
+                                        self.directory_view_mode == DirectoryViewMode::Grid,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.set_directory_view_mode(
                                                 DirectoryViewMode::Grid,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("show-map-view")
-                                        .debug_selector(|| "#show-map-view".to_owned())
-                                        .tab_index(0)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(
-                                            if self.directory_view_mode == DirectoryViewMode::Map {
-                                                0x46658c
-                                            } else {
-                                                0x30343d
-                                            },
-                                        ))
-                                        .child("Map")
-                                        .on_key_down(cx.listener(
-                                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.set_directory_view_mode(
-                                                        DirectoryViewMode::Map,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    ui::segmented_option(
+                                        "show-map-view",
+                                        "Map",
+                                        self.directory_view_mode == DirectoryViewMode::Map,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.set_directory_view_mode(
                                                 DirectoryViewMode::Map,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("show-people-view")
-                                        .debug_selector(|| "#show-people-view".to_owned())
-                                        .tab_index(0)
-                                        .track_focus(&self.people_view_switch_focus)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .bg(rgb(
-                                            if self.directory_view_mode == DirectoryViewMode::People
-                                            {
-                                                0x46658c
-                                            } else {
-                                                0x30343d
-                                            },
-                                        ))
-                                        .child("People")
-                                        .on_key_down(cx.listener(
-                                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.set_directory_view_mode(
-                                                        DirectoryViewMode::People,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    ui::segmented_option(
+                                        "show-people-view",
+                                        "People",
+                                        self.directory_view_mode == DirectoryViewMode::People,
+                                    )
+                                    .track_focus(&self.people_view_switch_focus)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.set_directory_view_mode(
                                                 DirectoryViewMode::People,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                     },
@@ -11261,7 +10969,11 @@ impl Render for PictureBrowser {
             .flex_col()
             .relative()
             .track_focus(&self.main_focus)
-            .key_context("MainView")
+            .when(
+                matches!(self.main_view, MainView::Image(_))
+                    || self.directory_view_mode != DirectoryViewMode::People,
+                |this| this.key_context("MainView"),
+            )
             .on_action(cx.listener(Self::open_selected_image))
             .on_action(cx.listener(Self::close_image))
             .on_action(cx.listener(Self::grid_left))
@@ -11375,26 +11087,25 @@ impl Render for PictureBrowser {
                     )
                 },
             );
-        let splitter = div()
-            .id("sidebar-splitter")
-            .debug_selector(|| "#sidebar-splitter".to_owned())
-            .w(px(5.0))
-            .h_full()
-            .flex_none()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .bg(rgb(ui::SPLITTER))
-            .hover(|this| this.bg(rgb(ui::SPLITTER_HOVER)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.resizing_sidebar = true;
-                    cx.notify();
-                }),
-            );
         let develop_inspector = if self.show_develop_inspector {
             Some(self.render_develop_inspector(cx))
         } else {
             None
+        };
+        let workspace_body: AnyElement = if self.directory_view_mode != DirectoryViewMode::Import {
+            h_resizable("workspace-split")
+                .with_state(&self.sidebar_resizable)
+                .child(
+                    resizable_panel()
+                        .size(px(self.sidebar_width))
+                        .size_range(px(160.0)..px(640.0))
+                        .fixed()
+                        .child(tree),
+                )
+                .child(resizable_panel().child(main_view))
+                .into_any_element()
+        } else {
+            main_view.into_any_element()
         };
         let workspace = div()
             .w_full()
@@ -11402,22 +11113,14 @@ impl Render for PictureBrowser {
             .flex_1()
             .min_h_0()
             .flex()
-            .on_mouse_move(cx.listener(|this, event, _, cx| {
-                this.resize_sidebar(event, cx);
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.resizing_sidebar = false;
                     this.finish_map_drag(cx);
                     cx.notify();
                 }),
             )
-            .when(
-                self.directory_view_mode != DirectoryViewMode::Import,
-                |this| this.child(tree).child(splitter),
-            )
-            .child(main_view)
+            .child(workspace_body)
             .when_some(develop_inspector, |this, panel| this.child(panel));
         let progress = if let Some((completed, total, _)) = &active_export {
             if *total == 0 {
@@ -11464,118 +11167,37 @@ impl Render for PictureBrowser {
                 // actual work instead of an optimistic generic.
                 format!("Rendering images · {} in flight", self.work.active)
             });
+        let window_title = match &self.main_view {
+            MainView::Image(view) => format!("Rekesz — {}", path_display_name(&view.path)),
+            MainView::Dir(_, _) => match self.directory_view_mode {
+                DirectoryViewMode::Import => "Rekesz — Import".to_owned(),
+                DirectoryViewMode::People => "Rekesz — People".to_owned(),
+                DirectoryViewMode::Map => "Rekesz — Map".to_owned(),
+                DirectoryViewMode::Grid => {
+                    let album = self.library_label(&self.model.node(self.selected).path);
+                    format!("Rekesz — {album}")
+                }
+            },
+        };
+        if self.last_window_title != window_title {
+            window.set_window_title(&window_title);
+            self.last_window_title = window_title;
+        }
         let menu_bar = div()
+            .id("menu-bar")
+            .debug_selector(|| "#menu-bar".to_owned())
             .h(px(30.0))
             .w_full()
             .flex_none()
             .flex()
             .items_center()
             .px_2()
-            .bg(rgb(0x20232a))
-            .text_color(rgb(0xd8dde7))
+            .bg(cx.theme().title_bar)
+            .text_color(cx.theme().foreground)
             .border_b_1()
-            .border_color(rgb(0x30343d))
-            .child(
-                div()
-                    .id("file-menu-button")
-                    .debug_selector(|| "#file-menu-button".to_owned())
-                    .h(px(24.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_sm()
-                    .hover(|this| this.bg(rgb(0x343943)))
-                    .when(self.show_file_menu, |this| this.bg(rgb(0x343943)))
-                    .child("File")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_file_menu = !this.show_file_menu;
-                        this.show_view_menu = false;
-                        this.path_context_menu = None;
-                        this.selection_context_menu = None;
-                        this.selections_menu_open = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("view-menu-button")
-                    .debug_selector(|| "#view-menu-button".to_owned())
-                    .h(px(24.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_sm()
-                    .hover(|this| this.bg(rgb(0x343943)))
-                    .when(self.show_view_menu, |this| this.bg(rgb(0x343943)))
-                    .child("View")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_view_menu = !this.show_view_menu;
-                        this.show_file_menu = false;
-                        this.path_context_menu = None;
-                        this.selection_context_menu = None;
-                        this.selections_menu_open = false;
-                        cx.notify();
-                    })),
-            );
-        let path_context_menu = self.path_context_menu.as_ref().map(|menu| {
-            let viewport = window.viewport_size();
-            let can_export = !menu.export_paths.is_empty();
-            let has_path = menu.path.is_some();
-            let show_header = menu.export_paths.len() > 1 || (can_export && !has_path);
-            let can_hide = menu.directory.is_some_and(|node| node != self.model.root());
-            // A folder listed under "Hidden" is shown, not navigated to:
-            // it is not part of the structure a move rearranges.
-            let can_move = can_hide
-                && menu.path.as_ref().is_some_and(|path| {
-                    !self
-                        .hidden_subtrees
-                        .iter()
-                        .any(|hidden| path.starts_with(hidden))
-                });
-            let menu_width = 236.0;
-            let left = menu
-                .position
-                .0
-                .min((f32::from(viewport.width) - (menu_width + 8.0)).max(0.0));
-            let estimated_height = 12.0
-                + if show_header { 28.0 } else { 0.0 }
-                + if has_path { 28.0 } else { 0.0 }
-                + if can_move { 56.0 } else { 0.0 }
-                + if can_hide { 28.0 } else { 0.0 }
-                + if can_export { 28.0 } else { 0.0 };
-            let top = menu
-                .position
-                .1
-                .min((f32::from(viewport.height) - estimated_height).max(0.0));
-            let is_hidden_root = menu
-                .path
-                .as_ref()
-                .is_some_and(|path| self.hidden_subtrees.contains(path));
-            (
-                menu.path.clone(),
-                menu.export_paths.clone(),
-                menu.export_scope.clone(),
-                menu.export_label.clone(),
-                show_header,
-                left,
-                top,
-                menu_width,
-                can_export,
-                can_move,
-                can_hide,
-                is_hidden_root,
-            )
-        });
+            .border_color(cx.theme().border)
+            .child(self.app_menu_bar.clone());
+        let path_context_menu = self.render_path_context_menu(window, cx);
         let export_dialog = self.render_export_dialog(window, cx);
         let album_move_dialog = self.render_album_move_dialog(cx);
         let settings_dialog = self
@@ -11590,10 +11212,9 @@ impl Render for PictureBrowser {
             && self.directory_view_mode == DirectoryViewMode::Grid
             && self.recursive_grid.is_none();
         let selection_context_menu = if selections_ui_visible {
-            self.selection_context_menu
-                .as_ref()
-                .map(|menu| self.render_selection_context_menu(menu, window, cx))
+            self.render_selection_context_menu(window, cx)
         } else {
+            self.selection_context_popup = None;
             None
         };
         let selections_overflow_menu = if selections_ui_visible
@@ -11644,6 +11265,7 @@ impl Render for PictureBrowser {
                             offset: gpui::point(px(0.0), px(6.0)),
                             blur_radius: px(18.0),
                             spread_radius: px(0.0),
+                            inset: false,
                         }])
                         .child(
                             div()
@@ -11732,16 +11354,28 @@ impl Render for PictureBrowser {
                                 + self.recognition_job_queue_snapshot.len()
                                 + self.summary_job_queue_snapshot.len();
                             if job_count > 0 {
-                                uniform_list(
-                                    "job-queue-rows",
-                                    job_count,
-                                    cx.processor(Self::render_job_queue_rows),
-                                )
-                                .flex_1()
-                                .min_h_0()
-                                .track_scroll(self.job_queue_scroll.clone())
-                                .with_sizing_behavior(ListSizingBehavior::Auto)
-                                .into_any_element()
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .child(
+                                        uniform_list(
+                                            "job-queue-rows",
+                                            job_count,
+                                            cx.processor(Self::render_job_queue_rows),
+                                        )
+                                        .flex_1()
+                                        .min_h_0()
+                                        .track_scroll(&self.job_queue_scroll)
+                                        .with_sizing_behavior(ListSizingBehavior::Auto),
+                                    )
+                                    .child(self.render_scrollbar(
+                                        "job-queue-scrollbar",
+                                        &self.job_queue_scroll,
+                                        cx,
+                                    ))
+                                    .into_any_element()
                             } else {
                                 div()
                                     .flex_1()
@@ -11810,17 +11444,8 @@ impl Render for PictureBrowser {
                         bar.child(
                             div()
                                 .w(px(120.0))
-                                .h(px(4.0))
                                 .flex_none()
-                                .rounded_sm()
-                                .bg(rgb(0x23262e))
-                                .child(
-                                    div()
-                                        .w(relative(progress))
-                                        .h_full()
-                                        .rounded_sm()
-                                        .bg(rgb(0x3d6fa9)),
-                                ),
+                                .child(ui::progress_bar("activity-progress", progress)),
                         )
                     })
                     .child(
@@ -11868,12 +11493,8 @@ impl Render for PictureBrowser {
                     // when more than one survived a stop-propagating setter.
                     let had_menu = this.path_context_menu.take().is_some()
                         | this.selection_context_menu.take().is_some()
-                        | this.selections_menu_open
-                        | this.show_file_menu
-                        | this.show_view_menu;
+                        | this.selections_menu_open;
                     this.selections_menu_open = false;
-                    this.show_file_menu = false;
-                    this.show_view_menu = false;
                     if had_menu {
                         cx.notify();
                     }
@@ -11884,12 +11505,8 @@ impl Render for PictureBrowser {
                 cx.listener(|this, _, _, cx| {
                     let had_menu = this.path_context_menu.take().is_some()
                         | this.selection_context_menu.take().is_some()
-                        | this.selections_menu_open
-                        | this.show_file_menu
-                        | this.show_view_menu;
+                        | this.selections_menu_open;
                     this.selections_menu_open = false;
-                    this.show_file_menu = false;
-                    this.show_view_menu = false;
                     if had_menu {
                         cx.notify();
                     }
@@ -11944,234 +11561,7 @@ impl Render for PictureBrowser {
             .when(progress_active || self.show_job_queue, |this| {
                 this.child(dock)
             })
-            .when(USE_IN_WINDOW_MENU && self.show_file_menu, |this| {
-                this.child(
-                    ui::context_menu("file-dropdown-menu", 8.0, 29.0, 236.0)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                        )
-                        .child(
-                            ui::menu_item("import-photos-menu-item", "Import Photos…").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.import_photos(&ImportPhotos, window, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            ui::menu_item("export-photos-menu-item", "Export…").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.trigger_export_action(&ExportPhotos, window, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            ui::menu_item(
-                                "import-lightroom-menu-item",
-                                "Import Lightroom Catalog…",
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.import_lightroom(&ImportLightroom, window, cx);
-                                },
-                            )),
-                        )
-                        .child(ui::menu_separator())
-                        .child(
-                            ui::menu_item("cache-statistics-menu-item", "Cache Statistics…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_cache_statistics(&OpenCacheStatistics, window, cx);
-                                })),
-                        )
-                        .child(ui::menu_item("settings-menu-item", "Settings…").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_settings(&OpenSettings, window, cx);
-                            }),
-                        )),
-                )
-            })
-            .when(USE_IN_WINDOW_MENU && self.show_view_menu, |this| {
-                this.child(
-                    ui::context_menu("view-dropdown-menu", 52.0, 29.0, 230.0)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                        )
-                        .child(
-                            ui::menu_item(
-                                "toggle-job-queue-menu-item",
-                                if self.show_job_queue {
-                                    "✓ Job Queue"
-                                } else {
-                                    "Job Queue"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_job_queue(&ToggleJobQueue, window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::menu_item(
-                                "toggle-develop-inspector-menu-item",
-                                if self.show_develop_inspector {
-                                    "✓ Develop Edits"
-                                } else {
-                                    "Develop Edits"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_develop_inspector(
-                                        &ToggleDevelopInspector,
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::menu_item(
-                                "toggle-developed-menu-item",
-                                if self.developed {
-                                    "✓ Developed / Baseline"
-                                } else {
-                                    "Developed / Baseline"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.show_view_menu = false;
-                                    this.toggle_developed(&ToggleDeveloped, window, cx);
-                                },
-                            )),
-                        ),
-                )
-            })
-            .when_some(
-                path_context_menu,
-                |this,
-                 (
-                    path,
-                    export_paths,
-                    export_scope,
-                    export_label,
-                    show_header,
-                    left,
-                    top,
-                    menu_width,
-                    can_export,
-                    can_move,
-                    is_directory,
-                    is_hidden_root,
-                )| {
-                    let menu_scope = export_scope.clone();
-                    this.child(
-                        ui::context_menu("path-context-menu", left, top, menu_width)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                            )
-                            .when(show_header, |menu| menu.child(ui::menu_header(menu_scope)))
-                            .when(can_export, |menu| {
-                                menu.child(
-                                    ui::menu_item("export-menu-item", export_label).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_export_dialog(
-                                                export_paths.clone(),
-                                                export_scope.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                                )
-                            })
-                            .when(can_export && path.is_some(), |menu| {
-                                menu.child(ui::menu_separator())
-                            })
-                            .when_some(path, |menu, path| {
-                                let copy_path = path.clone();
-                                let hidden_path = path.clone();
-                                let moving_path = path.clone();
-                                let renaming_path = path;
-                                menu.child(
-                                    ui::menu_item(
-                                        "copy-absolute-path-menu-item",
-                                        "Copy Absolute Path",
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.copy_absolute_path(&copy_path, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                                )
-                                .when(can_move, |menu| {
-                                    menu.child(
-                                        ui::menu_item("rename-album-menu-item", "Rename…")
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.request_album_rename(
-                                                        renaming_path.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        ui::menu_item("move-album-menu-item", "Move to…")
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.open_album_folder_picker(
-                                                        moving_path.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                }),
-                                            ),
-                                    )
-                                })
-                                .when(is_directory, |menu| {
-                                    menu.child(
-                                        ui::menu_item(
-                                            "toggle-hidden-subtree-menu-item",
-                                            if is_hidden_root {
-                                                "Unhide Subtree"
-                                            } else {
-                                                "Hide Subtree"
-                                            },
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.set_subtree_hidden(
-                                                    hidden_path.clone(),
-                                                    !is_hidden_root,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                    )
-                                })
-                            }),
-                    )
-                },
-            )
+            .when_some(path_context_menu, |this, menu| this.child(menu))
             .when_some(settings_dialog, |this, dialog| this.child(dialog))
             .when_some(cache_statistics_dialog, |this, dialog| this.child(dialog))
             .when_some(lightroom_import_dialog, |this, dialog| this.child(dialog))
@@ -12226,6 +11616,85 @@ fn bgra_to_rgba(pixels: &mut [u8]) {
     }
 }
 
+fn build_workspace_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("Import Photos…", ImportPhotos),
+                MenuItem::action("Export…", ExportPhotos),
+                MenuItem::action("Import Lightroom Catalog…", ImportLightroom),
+                MenuItem::separator(),
+                MenuItem::action("Cache Statistics…", OpenCacheStatistics),
+                MenuItem::action("Settings…", OpenSettings),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Job Queue", ToggleJobQueue),
+                MenuItem::action("Develop Edits", ToggleDevelopInspector),
+                MenuItem::action("Developed / Baseline", ToggleDeveloped),
+            ],
+            disabled: false,
+        },
+    ]
+}
+
+fn install_app_menus(cx: &mut App) {
+    let in_window_menus = build_workspace_menus()
+        .into_iter()
+        .map(Menu::owned)
+        .collect();
+    GlobalState::global_mut(cx).set_app_menus(in_window_menus);
+
+    let mut os_menus = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        os_menus.push(Menu {
+            name: "Rekesz".into(),
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Rekesz", Quit),
+            ],
+            disabled: false,
+        });
+    }
+    let mut workspace = build_workspace_menus().into_iter();
+    if let Some(file_menu) = workspace.next() {
+        os_menus.push(file_menu);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+        os_menus.push(Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::action("Undo", Undo),
+                MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", Cut),
+                MenuItem::action("Copy", Copy),
+                MenuItem::action("Paste", Paste),
+                MenuItem::action("Select All", SelectAll),
+            ],
+            disabled: false,
+        });
+    }
+    os_menus.extend(workspace);
+    cx.set_menus(os_menus);
+}
+
+fn init_rekesz_app(cx: &mut App) {
+    gpui_kit::init(cx);
+    Theme::change(ThemeMode::Dark, None, cx);
+    bind_picture_browser_keys(cx);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    install_app_menus(cx);
+}
+
 #[cfg(not(test))]
 fn main() -> Result<()> {
     let config = config::from_env()?;
@@ -12238,41 +11707,49 @@ fn main() -> Result<()> {
         config.settings.face_workers,
     ));
     rendering::assert_hevc_decoder_available()?;
-    Application::new().run(move |cx: &mut App| {
-        bind_picture_browser_keys(cx);
-        cx.set_menus(vec![
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("Import Photos…", ImportPhotos),
-                    MenuItem::action("Export…", ExportPhotos),
-                    MenuItem::action("Import Lightroom Catalog…", ImportLightroom),
-                    MenuItem::action("Cache Statistics…", OpenCacheStatistics),
-                    MenuItem::action("Settings…", OpenSettings),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Developed / Baseline", ToggleDeveloped),
-                    MenuItem::action("Develop Edits", ToggleDevelopInspector),
-                    MenuItem::action("Job Queue", ToggleJobQueue),
-                ],
-            },
-        ]);
+    gpui_kit::application().run(move |cx: &mut App| {
+        init_rekesz_app(cx);
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
-        cx.open_window(
+        let (_, browser) = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.0), px(600.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Rekesz".into()),
+                    ..Default::default()
+                }),
                 // Linux desktops match this id to assets/linux/rekesz.desktop
                 // to find the taskbar icon; other platforms ignore it.
                 app_id: Some("rekesz".into()),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| PictureBrowser::new(&config, cx)),
+            cx,
+            |window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx);
+                    })
+                    .detach();
+                let view = cx.new(|cx| PictureBrowser::new(&config, window, cx));
+                let close_view = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    close_view
+                        .read_with(cx, |browser, _| !browser.album_move.holds_catalog_writers())
+                        .unwrap_or(true)
+                });
+                view
+            },
         )
         .expect("failed to open window");
+        let _ = browser;
         cx.activate(true);
     });
     Ok(())
@@ -12305,7 +11782,6 @@ fn bind_picture_browser_keys(cx: &mut App) {
             ToggleJobQueue,
             None,
         ),
-        KeyBinding::new("enter", ImportNewFolderConfirm, Some("ImportNewFolder")),
         KeyBinding::new("escape", TriageExit, Some("PeopleTriage")),
         KeyBinding::new("left", TriageLeft, Some("PeopleTriage")),
         KeyBinding::new("right", TriageRight, Some("PeopleTriage")),
@@ -12313,20 +11789,110 @@ fn bind_picture_browser_keys(cx: &mut App) {
     // Platform accelerators (guidelines §7): Cmd on macOS, Ctrl elsewhere —
     // they power the native menus and never collide with the plain-letter
     // triage/mode shortcuts.
-    let accel = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     cx.bind_keys([
-        KeyBinding::new(&format!("{accel}-,"), OpenSettings, None),
-        KeyBinding::new(&format!("{accel}-o"), ImportPhotos, None),
-        KeyBinding::new(&format!("{accel}-shift-e"), ExportPhotos, None),
-        KeyBinding::new(&format!("{accel}-l"), ImportLightroom, None),
-        KeyBinding::new(&format!("{accel}-j"), ToggleJobQueue, None),
-        KeyBinding::new(&format!("{accel}-e"), ToggleDevelopInspector, None),
-        KeyBinding::new(&format!("{accel}-b"), ToggleDeveloped, None),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-q"
+            } else {
+                "ctrl-q"
+            },
+            Quit,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            },
+            OpenSettings,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-o"
+            } else {
+                "ctrl-o"
+            },
+            ImportPhotos,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-e"
+            } else {
+                "ctrl-shift-e"
+            },
+            ExportPhotos,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-l"
+            } else {
+                "ctrl-l"
+            },
+            ImportLightroom,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-j"
+            } else {
+                "ctrl-j"
+            },
+            ToggleJobQueue,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-e"
+            } else {
+                "ctrl-e"
+            },
+            ToggleDevelopInspector,
+            None,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-b"
+            } else {
+                "ctrl-b"
+            },
+            ToggleDeveloped,
+            None,
+        ),
     ]);
+}
+
+#[cfg(test)]
+pub(crate) fn open_test_browser<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    config: &Config,
+) -> (Entity<PictureBrowser>, &'a mut gpui::VisualTestContext) {
+    open_test_browser_with(cx, config, |_, _, _| {})
+}
+
+#[cfg(test)]
+pub(crate) fn open_test_browser_with<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    config: &Config,
+    configure: impl FnOnce(&mut PictureBrowser, &mut Window, &mut Context<PictureBrowser>),
+) -> (Entity<PictureBrowser>, &'a mut gpui::VisualTestContext) {
+    if !cx.read(|cx| cx.has_global::<Theme>()) {
+        cx.update(init_rekesz_app);
+    }
+    let mut browser = None;
+    let (_root, visual_cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = PictureBrowser::new(config, window, cx);
+            configure(&mut view, window, cx);
+            view
+        });
+        browser = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    (browser.unwrap(), visual_cx)
 }
 
 #[cfg(test)]

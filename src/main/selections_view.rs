@@ -184,15 +184,51 @@ impl PictureBrowser {
             return;
         }
         self.selection_dialog_error = None;
+        let input_entity = match &dialog {
+            SelectionDialog::Create { input } | SelectionDialog::Rename { input, .. } => {
+                Some(input.clone())
+            }
+            SelectionDialog::DeleteConfirm { .. } => None,
+        };
+        self.selection_dialog_subscription = input_entity.as_ref().map(|input| {
+            cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let current = input.read(cx).value().to_string();
+                        if current.contains('/') || current.contains('\\') {
+                            let cleaned: String = current
+                                .chars()
+                                .filter(|ch| *ch != '/' && *ch != '\\')
+                                .collect();
+                            input.update(cx, |state, cx| state.set_value(cleaned, window, cx));
+                            this.selection_dialog_error =
+                                Some("Selection names cannot contain “/” or “\\”.".to_owned());
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_selection_dialog(window, cx);
+                    }
+                    _ => {}
+                },
+            )
+        });
         self.selection_dialog = Some(dialog);
-        self.selection_dialog_focus.focus(window);
+        if let Some(input) = input_entity {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.selection_dialog_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
     pub(crate) fn dismiss_selection_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection_dialog = None;
+        self.selection_dialog_subscription = None;
         self.selection_dialog_error = None;
-        window.focus(&self.main_focus);
+        window.focus(&self.main_focus, cx);
         cx.notify();
     }
 
@@ -202,8 +238,9 @@ impl PictureBrowser {
         };
         match dialog {
             SelectionDialog::Create { input } => {
+                let raw = input.read(cx).value().to_string();
                 let directory = self.selection_album();
-                match self.validated_selection_name(&directory, &input, None) {
+                match self.validated_selection_name(&directory, &raw, None) {
                     Ok(name) => {
                         self.dismiss_selection_dialog(window, cx);
                         let mut selections = self.album_selections(&directory);
@@ -225,42 +262,45 @@ impl PictureBrowser {
                 directory,
                 name,
                 input,
-            } => match self.validated_selection_name(&directory, &input, Some(&name)) {
-                Ok(new_name) => {
-                    self.dismiss_selection_dialog(window, cx);
-                    if new_name == name {
-                        return;
-                    }
-                    // A mode targeting the renamed selection must follow the
-                    // rename, or its rebuild lookup silently empties the grid.
-                    let renamed_active = self.selection_album() == directory
-                        && matches!(
-                            &self.grid_selection_mode,
-                            GridSelectionMode::Viewer { name: active }
-                                | GridSelectionMode::Editor { name: active }
-                                    if *active == name
-                        );
-                    let mut selections = self.album_selections(&directory);
-                    for selection in &mut selections {
-                        if selection.name == name {
-                            selection.name = new_name.clone();
+            } => {
+                let raw = input.read(cx).value().to_string();
+                match self.validated_selection_name(&directory, &raw, Some(&name)) {
+                    Ok(new_name) => {
+                        self.dismiss_selection_dialog(window, cx);
+                        if new_name == name {
+                            return;
+                        }
+                        // A mode targeting the renamed selection must follow the
+                        // rename, or its rebuild lookup silently empties the grid.
+                        let renamed_active = self.selection_album() == directory
+                            && matches!(
+                                &self.grid_selection_mode,
+                                GridSelectionMode::Viewer { name: active }
+                                    | GridSelectionMode::Editor { name: active }
+                                        if *active == name
+                            );
+                        let mut selections = self.album_selections(&directory);
+                        for selection in &mut selections {
+                            if selection.name == name {
+                                selection.name = new_name.clone();
+                            }
+                        }
+                        self.replace_album_selections(directory, selections, cx);
+                        if renamed_active {
+                            match &mut self.grid_selection_mode {
+                                GridSelectionMode::Viewer { name }
+                                | GridSelectionMode::Editor { name } => *name = new_name,
+                                _ => {}
+                            }
+                            self.rebuild_viewer_paths(cx);
                         }
                     }
-                    self.replace_album_selections(directory, selections, cx);
-                    if renamed_active {
-                        match &mut self.grid_selection_mode {
-                            GridSelectionMode::Viewer { name }
-                            | GridSelectionMode::Editor { name } => *name = new_name,
-                            _ => {}
-                        }
-                        self.rebuild_viewer_paths(cx);
+                    Err(message) => {
+                        self.selection_dialog_error = Some(message);
+                        cx.notify();
                     }
                 }
-                Err(message) => {
-                    self.selection_dialog_error = Some(message);
-                    cx.notify();
-                }
-            },
+            }
             SelectionDialog::DeleteConfirm { directory, name } => {
                 self.dismiss_selection_dialog(window, cx);
                 if self.selection_album() == directory
@@ -282,10 +322,8 @@ impl PictureBrowser {
         }
     }
 
-    /// Key handling for the modal selection dialog: full single-line editing
-    /// via `ui::TextFieldState`, Escape dismisses, Enter submits.
-    /// The overlay stops propagation for every key, so neither the root
-    /// plain-key listener nor the MainView keymap can react behind the dialog.
+    /// Key handling for the modal selection dialog: Escape dismisses, Enter
+    /// submits; printable editing is handled by the focused `gpui-kit` `Input`.
     pub(crate) fn selection_dialog_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -295,50 +333,11 @@ impl PictureBrowser {
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.dismiss_selection_dialog(window, cx);
-                return;
             }
             "enter" => {
                 self.submit_selection_dialog(window, cx);
-                return;
             }
             _ => {}
-        }
-        if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.platform
-            && !event.keystroke.modifiers.alt
-            && let Some(text) = &event.keystroke.key_char
-            && (text.contains('/') || text.contains('\\'))
-        {
-            self.selection_dialog_error =
-                Some("Selection names cannot contain “/” or “\\”.".to_owned());
-            cx.notify();
-            return;
-        }
-        let clipboard_read = cx.read_from_clipboard().and_then(|item| item.text());
-        let mut clipboard_written: Option<String> = None;
-        let outcome = if let Some(dialog) = self.mutable_selection_input() {
-            dialog.handle_key_down(
-                event,
-                || clipboard_read,
-                |copied| clipboard_written = Some(copied),
-            )
-        } else {
-            ui::TextFieldKeyOutcome::Ignored
-        };
-        if let Some(copied) = clipboard_written {
-            cx.write_to_clipboard(ClipboardItem::new_string(copied));
-        }
-        if outcome != ui::TextFieldKeyOutcome::Ignored {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn mutable_selection_input(&mut self) -> Option<&mut ui::TextFieldState> {
-        match &mut self.selection_dialog {
-            Some(SelectionDialog::Create { input }) => Some(input),
-            Some(SelectionDialog::Rename { input, .. }) => Some(input),
-            Some(SelectionDialog::DeleteConfirm { .. }) => None,
-            None => None,
         }
     }
 
@@ -632,16 +631,8 @@ impl PictureBrowser {
         } else {
             self.album_selections(&directory)
         };
-        let overflow = if merged {
-            0
-        } else {
-            album.len().saturating_sub(SELECTIONS_TOOLBAR_LIMIT)
-        };
-        let visible = if merged {
-            album.len()
-        } else {
-            album.len().min(SELECTIONS_TOOLBAR_LIMIT)
-        };
+        let overflow = album.len().saturating_sub(SELECTIONS_TOOLBAR_LIMIT);
+        let visible = album.len().min(SELECTIONS_TOOLBAR_LIMIT);
         let group = div()
             .flex()
             .items_center()
@@ -709,7 +700,7 @@ impl PictureBrowser {
                         // The listing is keyboard-navigable after the click:
                         // hand focus back to the grid instead of leaving it
                         // on the toolbar swatch.
-                        window.focus(&this.main_focus);
+                        window.focus(&this.main_focus, cx);
                         })
                     })
                     .when(!merged, |this| {
@@ -773,10 +764,10 @@ impl PictureBrowser {
                         .child("+")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.selections_menu_open = false;
+                            let input =
+                                ui::new_input_state(window, cx, "Selection name", "", false);
                             this.open_selection_dialog(
-                                SelectionDialog::Create {
-                                    input: ui::TextFieldState::default(),
-                                },
+                                SelectionDialog::Create { input },
                                 window,
                                 cx,
                             );
@@ -823,80 +814,129 @@ impl PictureBrowser {
     }
 
     pub(crate) fn render_selection_context_menu(
-        &self,
-        menu: &SelectionContextMenu,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let viewport = window.viewport_size();
-        let left = menu
-            .position
-            .0
-            .min((f32::from(viewport.width) - 190.0).max(0.0));
-        let top = menu
-            .position
-            .1
-            .min((f32::from(viewport.height) - 114.0).max(0.0));
-        ui::context_menu("selection-context-menu", left, top, 184.0)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+    ) -> Option<AnyElement> {
+        let Some(menu) = self.selection_context_menu.clone() else {
+            self.selection_context_popup = None;
+            return None;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        menu.directory.hash(&mut hasher);
+        menu.name.hash(&mut hasher);
+        menu.position.0.to_bits().hash(&mut hasher);
+        menu.position.1.to_bits().hash(&mut hasher);
+        let key = hasher.finish();
+
+        let needs_build = self
+            .selection_context_popup
+            .as_ref()
+            .is_none_or(|(cached_key, _, _)| *cached_key != key);
+        if needs_build {
+            let browser = cx.entity().downgrade();
+            let popup = PopupMenu::build(window, cx, |popup, _window, _cx| {
+                let b_edit = browser.clone();
+                let b_rename = browser.clone();
+                let b_delete = browser.clone();
+                popup
+                    .min_w(px(184.0))
+                    .item(ui::popup_menu_item(
+                        "selection-menu-edit",
+                        "Edit",
+                        false,
+                        move |_, cx| {
+                            let _ = b_edit.update(cx, |this, cx| {
+                                if let Some(menu) = this.selection_context_menu.take() {
+                                    this.selection_context_popup = None;
+                                    this.enter_editor_mode(menu.name, cx);
+                                }
+                            });
+                        },
+                    ))
+                    .item(ui::popup_menu_item(
+                        "selection-menu-rename",
+                        "Rename…",
+                        false,
+                        move |window, cx| {
+                            let _ = b_rename.update(cx, |this, cx| {
+                                if let Some(menu) = this.selection_context_menu.take() {
+                                    this.selection_context_popup = None;
+                                    let input = ui::new_input_state(
+                                        window,
+                                        cx,
+                                        "Selection name",
+                                        menu.name.clone(),
+                                        true,
+                                    );
+                                    this.open_selection_dialog(
+                                        SelectionDialog::Rename {
+                                            directory: menu.directory,
+                                            name: menu.name,
+                                            input,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        },
+                    ))
+                    .separator()
+                    .item(ui::popup_menu_item(
+                        "selection-menu-delete",
+                        "Delete…",
+                        true,
+                        move |window, cx| {
+                            let _ = b_delete.update(cx, |this, cx| {
+                                if let Some(menu) = this.selection_context_menu.take() {
+                                    this.selection_context_popup = None;
+                                    this.open_selection_dialog(
+                                        SelectionDialog::DeleteConfirm {
+                                            directory: menu.directory,
+                                            name: menu.name,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        },
+                    ))
+            });
+            let sub = cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
+                this.selection_context_menu = None;
+                this.selection_context_popup = None;
+                cx.notify();
+            });
+            self.selection_context_popup = Some((key, popup, sub));
+        }
+
+        let (_, popup, _) = self.selection_context_popup.as_ref()?;
+        Some(
+            deferred(
+                anchored()
+                    .position(point(px(menu.position.0), px(menu.position.1)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .id("selection-context-menu")
+                            .debug_selector(|| "#selection-context-menu".to_owned())
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
+                            .child(popup.clone()),
+                    ),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            )
-            .child(ui::menu_item("selection-menu-edit", "Edit").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    let pending = this.selection_context_menu.take();
-                    if let Some(menu) = pending {
-                        this.enter_editor_mode(menu.name, cx);
-                    }
-                    cx.stop_propagation();
-                }),
-            ))
-            .child(
-                ui::menu_item("selection-menu-rename", "Rename…").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        let pending = this.selection_context_menu.take();
-                        if let Some(menu) = pending {
-                            this.open_selection_dialog(
-                                SelectionDialog::Rename {
-                                    directory: menu.directory,
-                                    name: menu.name.clone(),
-                                    input: ui::TextFieldState::selected(menu.name),
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .child(ui::menu_separator())
-            .child(
-                ui::menu_item_danger("selection-menu-delete", "Delete…").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        let pending = this.selection_context_menu.take();
-                        if let Some(menu) = pending {
-                            this.open_selection_dialog(
-                                SelectionDialog::DeleteConfirm {
-                                    directory: menu.directory,
-                                    name: menu.name,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        cx.stop_propagation();
-                    }),
-                ),
-            )
-            .into_any_element()
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     /// Overflow menu for albums with more selections than the toolbar shows.
@@ -958,12 +998,11 @@ impl PictureBrowser {
                             cx.processor(Self::render_selections_overflow_rows),
                         )
                         .size_full()
-                        .track_scroll(self.selections_menu_scroll.clone())
+                        .track_scroll(&self.selections_menu_scroll)
                         .with_sizing_behavior(ListSizingBehavior::Auto),
                     )
                     .child(self.render_scrollbar(
                         "selections-menu-scrollbar",
-                        ScrollbarTarget::SelectionsMenu,
                         &self.selections_menu_scroll,
                         cx,
                     )),
@@ -1063,13 +1102,18 @@ impl PictureBrowser {
                                             cx.listener(
                                                 move |this, _: &MouseDownEvent, window, cx| {
                                                     this.selections_menu_open = false;
+                                                    let input = ui::new_input_state(
+                                                        window,
+                                                        cx,
+                                                        "Selection name",
+                                                        rename_name.clone(),
+                                                        true,
+                                                    );
                                                     this.open_selection_dialog(
                                                         SelectionDialog::Rename {
                                                             directory: rename_directory.clone(),
                                                             name: rename_name.clone(),
-                                                            input: ui::TextFieldState::selected(
-                                                                rename_name.clone(),
-                                                            ),
+                                                            input,
                                                         },
                                                         window,
                                                         cx,
@@ -1120,7 +1164,7 @@ impl PictureBrowser {
 
     pub(crate) fn render_selection_dialog(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(dialog) = self.selection_dialog.as_ref() else {
@@ -1151,31 +1195,13 @@ impl PictureBrowser {
                 ui::ButtonVariant::Danger,
             ),
         };
-        let focused = self.selection_dialog_focus.is_focused(window);
-        let has_error = self.selection_dialog_error.is_some();
         let panel = ui::dialog_card("selection-dialog-card", 480.0)
             .p_5()
             .gap_3()
             .child(ui::dialog_title(title))
             .child(ui::dialog_subtitle(hint))
             .when_some(input, |panel, input| {
-                panel.child(
-                    ui::text_input(
-                        "selection-name-input",
-                        input,
-                        "Selection name",
-                        focused,
-                        has_error,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.selection_dialog_focus);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-                )
+                panel.child(ui::input_field("selection-name-input", input))
             })
             .when_some(self.selection_dialog_error.clone(), |panel, error| {
                 panel.child(ui::inline_error(error))
@@ -1201,11 +1227,18 @@ impl PictureBrowser {
             );
         ui::dialog_backdrop("selection-dialog-backdrop")
             .track_focus(&self.selection_dialog_focus)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                this.selection_dialog_key_down(event, window, cx);
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                this.dismiss_selection_dialog(window, cx);
                 cx.stop_propagation();
             }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "escape" | "enter") {
+                    this.selection_dialog_key_down(event, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(panel)
+            .focus_trap("selection-dialog-trap", &self.selection_dialog_focus)
             .into_any_element()
     }
 }

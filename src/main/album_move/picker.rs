@@ -13,17 +13,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{
-    AnyElement, Context, Div, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle, Stateful, Window, canvas, div, point, px, rgb,
-};
+use gpui::{AnyElement, Context, Div, Stateful, Window, div, px, rgb};
 
 use super::*;
 use crate::ui::{self, ButtonVariant};
 
 /// The highest the folder list grows before it scrolls.
 const LIST_MAX_HEIGHT: f32 = 264.0;
-const MIN_THUMB_HEIGHT: f32 = 28.0;
 
 /// The folder list of the "Move to…" card.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,18 +38,13 @@ pub(crate) struct AlbumFolderPicker {
     hint: Option<String>,
     /// Discards a listing that arrives after the user navigated on.
     generation: u64,
-    /// The name being typed while the "New folder" row is open.
-    new_folder: Option<String>,
+    /// The `gpui-kit` name input while the "New folder" row is open.
+    new_folder: Option<Entity<InputState>>,
     /// A note for the new-folder input, when one is open ("" = none).
     error: String,
 }
 
 impl AlbumFolderPicker {
-    /// Open the "New folder" row with a name already typed into it.
-    pub(super) fn name_new_folder(&mut self, name: impl Into<String>) {
-        self.new_folder = Some(name.into());
-    }
-
     /// Whether the folder on screen has been read. Until it has, nothing
     /// can be moved into it.
     pub(crate) fn is_read(&self) -> bool {
@@ -138,34 +129,6 @@ fn picker_row_body(
         .into_any_element()
 }
 
-/// The thumb of the folder list's scrollbar, relative to the list's top.
-struct Thumb {
-    height: Pixels,
-    /// How far the thumb can move.
-    travel: Pixels,
-    top: Pixels,
-}
-
-/// `None` while the list fits and there is nothing to scroll.
-fn scroll_thumb(handle: &ScrollHandle) -> Option<Thumb> {
-    let viewport_height = handle.bounds().size.height;
-    let max_offset = handle.max_offset().height;
-    if viewport_height <= px(0.0) || max_offset <= px(0.0) {
-        return None;
-    }
-    let content_height = viewport_height + max_offset;
-    let height = (viewport_height * (viewport_height / content_height))
-        .clamp(px(MIN_THUMB_HEIGHT), viewport_height);
-    let travel = (viewport_height - height).max(px(0.0));
-    // A scrolled-down list keeps a negative offset.
-    let scroll_offset = (-handle.offset().y).clamp(px(0.0), max_offset);
-    Some(Thumb {
-        height,
-        travel,
-        top: travel * (scroll_offset / max_offset),
-    })
-}
-
 impl PictureBrowser {
     /// The context menu's "Move to…".
     pub(crate) fn open_album_folder_picker(
@@ -179,7 +142,7 @@ impl PictureBrowser {
         self.selections_menu_open = false;
         let root = self.settings.root.clone();
         self.album_move.dialog = Some(AlbumMoveDialog::Picker(AlbumFolderPicker::new(album, root)));
-        window.focus(&self.album_move.focus);
+        window.focus(&self.album_move.focus, cx);
         self.load_album_folder_picker(cx);
         cx.notify();
     }
@@ -298,6 +261,7 @@ impl PictureBrowser {
     /// Returns whether there was one to dismiss.
     pub(crate) fn album_folder_picker_dismiss_new_folder(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut() else {
@@ -305,11 +269,57 @@ impl PictureBrowser {
         };
         if picker.new_folder.take().is_some() {
             picker.error.clear();
+            self.album_move.input_subscription = None;
+            window.focus(&self.album_move.focus, cx);
             cx.notify();
             true
         } else {
             false
         }
+    }
+
+    pub(crate) fn open_album_folder_picker_new_folder(
+        &mut self,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = ui::new_input_state(window, cx, "Folder name", initial, false);
+        self.album_move.input_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let current = input.read(cx).value().to_string();
+                    if current.contains('/') || current.contains('\\') {
+                        let cleaned: String = current
+                            .chars()
+                            .filter(|ch| *ch != '/' && *ch != '\\')
+                            .collect();
+                        input.update(cx, |state, cx| state.set_value(cleaned, window, cx));
+                        if let Some(AlbumMoveDialog::Picker(picker)) =
+                            this.album_move.dialog.as_mut()
+                        {
+                            picker.error = "Folder names can't contain \"/\" or \"\\\".".to_owned();
+                        }
+                    } else if let Some(AlbumMoveDialog::Picker(picker)) =
+                        this.album_move.dialog.as_mut()
+                    {
+                        picker.error.clear();
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.album_folder_picker_create_folder(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        if let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut() {
+            picker.new_folder = Some(input);
+        }
+        cx.notify();
     }
 
     /// "Move here": the folder on screen becomes the album's new parent.
@@ -327,73 +337,26 @@ impl PictureBrowser {
         self.request_album_move(picker.album, picker.directory, false, window, cx);
     }
 
-    /// Keys of the "Move to…" card, other than `Esc`, which the card itself
-    /// handles. Enter names a new folder while that row is open; it never
-    /// moves the album — that takes the button, as after a drop.
-    pub(crate) fn album_folder_picker_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
-            return;
-        }
-        let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut() else {
-            return;
-        };
-        let error = &mut picker.error;
-        let Some(draft) = picker.new_folder.as_mut() else {
-            return;
-        };
-        match keystroke.key.as_str() {
-            "backspace" => {
-                draft.pop();
-            }
-            "enter" => {
-                self.album_folder_picker_create_folder(window, cx);
-                return;
-            }
-            _ => {
-                // The same idiom as the rename card: a separator is never
-                // part of a folder's name, and the card says so; control
-                // characters are not inserted.
-                if let Some(text) = &keystroke.key_char
-                    && (text.contains('/') || text.contains('\\'))
-                {
-                    *error = "Folder names can't contain \"/\" or \"\\\".".to_owned();
-                } else if let Some(text) = &keystroke.key_char
-                    && text
-                        .chars()
-                        .all(|c| !c.is_control() && c != '/' && c != '\\')
-                {
-                    draft.push_str(text);
-                    error.clear();
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn album_folder_picker_create_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn album_folder_picker_create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The screenshot tour against the real library must not create
         // folders in it; the scratch suite does.
         if crate::screenshot_tour::real_suite_tour_active() {
             return;
         }
-        let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut() else {
-            return;
+        let name = match &self.album_move.dialog {
+            Some(AlbumMoveDialog::Picker(picker)) => picker
+                .new_folder
+                .as_ref()
+                .map(|input| input.read(cx).value().trim().to_owned())
+                .unwrap_or_default(),
+            _ => return,
         };
-        let name = picker
-            .new_folder
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
         if name.is_empty() || name.chars().all(|c| c == '.') {
             return;
         }
+        let Some(AlbumMoveDialog::Picker(picker)) = self.album_move.dialog.as_mut() else {
+            return;
+        };
         let target = picker.directory.join(&name);
         if let Err(error) = fs::create_dir(&target) {
             picker.error = format!("The folder could not be created: {error}");
@@ -402,6 +365,8 @@ impl PictureBrowser {
         }
         // The tree lists this folder from an earlier scan: read it again.
         let parent = picker.directory.clone();
+        self.album_move.input_subscription = None;
+        window.focus(&self.album_move.focus, cx);
         if let Some(node) = self.model.node_id(&parent) {
             self.model.invalidate(node);
             self.ensure_directory_loaded(node, DirectoryScanPriority::Interactive, cx);
@@ -449,77 +414,13 @@ impl PictureBrowser {
         )
     }
 
-    /// The scroll thumb of the folder list. A list that only scrolls with
-    /// the wheel is a defect in this app.
+    /// The scroll thumb of the folder list (`gpui-kit` `Scrollbar`).
     fn picker_scrollbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(geometry) = scroll_thumb(&self.album_move.picker_scroll) else {
-            return div().into_any_element();
-        };
-        let entity = cx.entity();
-        let top_when_painted = geometry.top;
-        div()
-            .id("album-move-picker-scrollbar")
-            .debug_selector(|| "#album-move-picker-scrollbar".to_owned())
-            .absolute()
-            .top(geometry.top)
-            .right(px(3.0))
-            .w(px(8.0))
-            .h(geometry.height)
-            .rounded_lg()
-            .bg(rgb(ui::SCROLL_THUMB))
-            .hover(|this| this.bg(rgb(ui::SCROLL_THUMB_HOVER)))
-            .child(canvas(
-                |_, _, _| (),
-                move |thumb_bounds, _, window, _| {
-                    window.on_mouse_event({
-                        let entity = entity.clone();
-                        move |event: &MouseDownEvent, _, _, cx| {
-                            if !thumb_bounds.contains(&event.position) {
-                                return;
-                            }
-                            // Where the thumb was when it was grabbed, so
-                            // that the pointer's travel moves it, not the
-                            // pointer's distance from its top.
-                            let grabbed = (event.position.y, top_when_painted);
-                            entity.update(cx, |this, cx| {
-                                this.album_move.picker_scroll_drag = Some(grabbed);
-                                cx.notify();
-                            });
-                        }
-                    });
-                    window.on_mouse_event({
-                        let entity = entity.clone();
-                        move |_: &MouseUpEvent, _, _, cx| {
-                            entity.update(cx, |this, cx| {
-                                if this.album_move.picker_scroll_drag.take().is_some() {
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                        if !event.dragging() {
-                            return;
-                        }
-                        let grabbed = entity.read(cx).album_move.picker_scroll_drag;
-                        let handle = entity.read(cx).album_move.picker_scroll.clone();
-                        let (Some((grabbed_at, top_when_grabbed)), Some(geometry)) =
-                            (grabbed, scroll_thumb(&handle))
-                        else {
-                            return;
-                        };
-                        if geometry.travel <= px(0.0) {
-                            return;
-                        }
-                        let moved = event.position.y - grabbed_at;
-                        let fraction =
-                            ((top_when_grabbed + moved) / geometry.travel).clamp(0.0, 1.0);
-                        handle.set_offset(point(px(0.0), -(handle.max_offset().height * fraction)));
-                        entity.update(cx, |_, cx| cx.notify());
-                    });
-                },
-            ))
-            .into_any_element()
+        self.render_scroll_handle_scrollbar(
+            "album-move-picker-scrollbar",
+            self.album_move.picker_scroll.clone(),
+            cx,
+        )
     }
 
     /// The card: the folder on screen, how to leave it, what is in it, and
@@ -592,7 +493,7 @@ impl PictureBrowser {
                 }
             }
         }
-        if let Some(draft) = &picker.new_folder {
+        if let Some(input) = &picker.new_folder {
             list = list.child(
                 div()
                     .w_full()
@@ -603,32 +504,9 @@ impl PictureBrowser {
                     .px_1()
                     .child(
                         div()
-                            .id("album-move-picker-new-folder-input")
-                            .debug_selector(|| "#album-move-picker-new-folder-input".to_owned())
                             .flex_1()
                             .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(if picker.error.is_empty() {
-                                ui::ACCENT_BORDER
-                            } else {
-                                ui::DANGER_BORDER
-                            }))
-                            .bg(rgb(ui::CANVAS_DEEP))
-                            .text_sm()
-                            .text_color(rgb(if draft.is_empty() {
-                                ui::TEXT_FAINT
-                            } else {
-                                ui::TEXT
-                            }))
-                            .truncate()
-                            .child(if draft.is_empty() {
-                                "Folder name".to_owned()
-                            } else {
-                                draft.clone()
-                            }),
+                            .child(ui::input_field("album-move-picker-new-folder-input", input)),
                     )
                     .child(
                         ui::button("album-move-picker-create", "Create", ButtonVariant::Default)
@@ -642,30 +520,34 @@ impl PictureBrowser {
                             "Cancel",
                             ButtonVariant::Subtle,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(AlbumMoveDialog::Picker(picker)) =
-                                this.album_move.dialog.as_mut()
-                            {
-                                picker.new_folder = None;
-                                picker.error.clear();
-                            }
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.album_folder_picker_dismiss_new_folder(window, cx);
                         })),
                     ),
             );
         } else {
-            list = list.child(self.picker_row(
-                "album-move-picker-new-folder",
-                "📁 New folder…".to_owned(),
-                true,
-                |this, cx| {
-                    if let Some(AlbumMoveDialog::Picker(picker)) = this.album_move.dialog.as_mut() {
-                        picker.name_new_folder("");
-                    }
-                    cx.notify();
-                },
-                cx,
-            ));
+            list = list.child(
+                div()
+                    .id("album-move-picker-new-folder")
+                    .debug_selector(|| "#album-move-picker-new-folder".to_owned())
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded_sm()
+                    .text_sm()
+                    .text_color(rgb(ui::TEXT))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(ui::DEFAULT_SURFACE)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_album_folder_picker_new_folder("", window, cx);
+                    }))
+                    .truncate()
+                    .child("📁 New folder…")
+                    .into_any_element(),
+            );
         }
 
         let note = (!picker.error.is_empty()).then(|| picker.error.clone());
@@ -695,34 +577,17 @@ impl PictureBrowser {
             .text_color(rgb(ui::TEXT_INACTIVE))
         };
         let on_screen = self.library_label(&picker.directory);
-        div()
-            .w(px(520.0))
+        ui::dialog_card("album-move-picker", 520.0)
             .p_5()
-            .rounded_md()
-            .debug_selector(|| "#album-move-picker".to_owned())
-            .bg(rgb(ui::DIALOG))
-            .border_1()
+            .gap_3()
             .border_color(rgb(ui::ACCENT_BORDER))
+            .child(ui::dialog_title("Move album"))
             .child(
                 div()
-                    .text_lg()
-                    .mb_3()
-                    .text_color(rgb(ui::TEXT_EMPHASIS))
-                    .child("Move album"),
-            )
-            .child(
-                div()
-                    .mb_3()
                     .text_color(rgb(ui::TEXT))
                     .child(format!("Move “{album_name}” into…")),
             )
-            .child(
-                div()
-                    .mb_2()
-                    .text_sm()
-                    .text_color(rgb(ui::TEXT_DIM))
-                    .child(format!("Folders in {on_screen}")),
-            )
+            .child(ui::dialog_subtitle(format!("Folders in {on_screen}")))
             .child(
                 // The list and its thumb share an origin, so the thumb's
                 // place is the list's.
@@ -731,30 +596,10 @@ impl PictureBrowser {
                     .child(list)
                     .child(self.picker_scrollbar(cx)),
             )
-            .when_some(note, |panel, note| {
-                panel.child(
-                    div()
-                        .mt_3()
-                        .text_sm()
-                        .text_color(rgb(ui::TEXT_DIM))
-                        .child(note),
-                )
-            })
-            .when_some(hint, |panel, hint| {
-                panel.child(
-                    div()
-                        .mt_3()
-                        .text_sm()
-                        .text_color(rgb(ui::TEXT_DIM))
-                        .child(hint),
-                )
-            })
+            .when_some(note, |panel, note| panel.child(ui::inline_error(note)))
+            .when_some(hint, |panel, hint| panel.child(ui::dialog_subtitle(hint)))
             .child(
-                div()
-                    .mt_4()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
+                ui::dialog_footer()
                     .child(
                         ui::button("album-move-picker-cancel", "Cancel", ButtonVariant::Default)
                             .on_click(cx.listener(|this, _, window, cx| {

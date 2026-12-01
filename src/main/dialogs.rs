@@ -1,13 +1,28 @@
 //! Modal dialogs: Settings, Cache Statistics, and Lightroom Import.
 
 use super::*;
+use gpui_kit::{
+    base::{Progress as BaseProgress, ProgressIndicator, ProgressTrack},
+    component::{
+        Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::Escape as InputEscape,
+    },
+};
 use std::sync::atomic::Ordering;
 
 impl PictureBrowser {
+    pub(crate) fn clear_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_search.clear();
+        self.settings_search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
     pub(crate) fn open_settings(
         &mut self,
         _: &OpenSettings,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A move card is modal: an accelerator behind it does nothing.
@@ -17,8 +32,7 @@ impl PictureBrowser {
         self.settings_draft = Some(self.settings.clone());
         self.show_cache_statistics = false;
         self.settings_status = None;
-        self.settings_search.clear();
-        self.show_file_menu = false;
+        self.clear_settings_search(window, cx);
         cx.notify();
     }
 
@@ -37,7 +51,6 @@ impl PictureBrowser {
     pub(crate) fn show_cache_statistics(&mut self, cx: &mut Context<Self>) {
         self.show_cache_statistics = true;
         self.settings_draft = None;
-        self.show_file_menu = false;
         self.refresh_disk_cache_usage(cx);
     }
 
@@ -177,7 +190,7 @@ impl PictureBrowser {
         .detach();
     }
 
-    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut draft) = self.settings_draft.clone() else {
             return;
         };
@@ -209,7 +222,7 @@ impl PictureBrowser {
                 self.pair_preference = draft.pair_preference.into();
                 self.settings = draft;
                 self.settings_draft = None;
-                self.settings_search.clear();
+                self.clear_settings_search(window, cx);
                 self.settings_status = Some(if cache_size_changed {
                     "Settings saved. Image cache size applied immediately; restart Rekesz to apply service and library changes."
                 } else {
@@ -319,7 +332,6 @@ impl PictureBrowser {
             return;
         }
         self.lightroom_import_in_flight = true;
-        self.show_file_menu = false;
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -424,255 +436,128 @@ impl PictureBrowser {
         draft: AppSettings,
         status: Option<String>,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> AnyElement {
         let preference = draft.pair_preference;
         let visible = |category: &'static str, title: &'static str| -> bool {
             self.settings_row_visible(category, title)
         };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui::rgba(ui::SCRIM))
-            .flex()
-            .flex_col()
-            .p_4()
+        let panel = ui::dialog_card("settings-dialog-panel", 780.0)
+            .max_h(px(860.0))
+            .min_h_0()
+            .p_5()
+            .child(div().flex_none().mb_3().child(ui::dialog_title("Settings")))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("settings-dialog-panel")
-                            .debug_selector(|| "#settings-dialog-panel".to_owned())
-                            .w(px(780.0))
-                            .max_h(px(860.0))
-                            .min_h_0()
+                    .gap_4()
+                    .min_w_0()
+                    .child({
+                        // Category sidebar (Stage 5): filters
+                        // the rows; search matches across
+                        // all pages.
+                        let categories: &[(&'static str, &'static str)] = &[
+                            ("library", "Library"),
+                            ("performance", "Performance"),
+                            ("faces", "Faces"),
+                            ("map", "Map"),
+                            ("import", "Import"),
+                        ];
+                        let mut sidebar = div()
+                            .w(px(170.0))
+                            .flex_none()
+                            .h_full()
                             .flex()
                             .flex_col()
-                            .p_5()
-                            .rounded_md()
-                            .bg(rgb(ui::DIALOG))
-                            .text_color(rgb(ui::TEXT))
-                            .border_1()
-                            .border_color(rgb(ui::DIALOG_BORDER))
+                            .gap_1();
+                        for (category_index, (name, label)) in categories.iter().enumerate() {
+                            let active = self.settings_category == *name;
+                            let button = Button::new(("settings-category", category_index))
+                                .debug_selector(move || format!("#settings-category-{name}"))
+                                .small()
+                                .selected(active)
+                                .w_full()
+                                .justify_start()
+                                .label(*label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings_category = *name;
+                                    cx.notify();
+                                }));
+                            let button = if active {
+                                button.secondary()
+                            } else {
+                                button.ghost()
+                            };
+                            sidebar = sidebar.child(button);
+                        }
+                        sidebar = sidebar.child(
+                            div().mt_3().child(ui::input_field_cleanable(
+                                "settings-search",
+                                &self.settings_search_input,
+                            )),
+                        );
+                        sidebar
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .relative()
                             .child(
                                 div()
-                                    .flex_none()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .mb_3()
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .gap_4()
-                                    .min_w_0()
-                                    .child({
-                                        // Category sidebar (Stage 5): filters
-                                        // the rows; search matches across
-                                        // all pages.
-                                        let categories: &[(&'static str, &'static str)] = &[
-                                            ("library", "Library"),
-                                            ("performance", "Performance"),
-                                            ("faces", "Faces"),
-                                            ("map", "Map"),
-                                            ("import", "Import"),
-                                        ];
-                                        let mut sidebar = div()
-                                            .w(px(170.0))
-                                            .flex_none()
-                                            .h_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1();
-                                        for (category_index, (name, label)) in
-                                            categories.iter().enumerate()
-                                        {
-                                            let active = self.settings_category == *name;
-                                            sidebar = sidebar.child(
-                                                div()
-                                                    .id(("settings-category", category_index))
-                                                    .debug_selector(move || {
-                                                        format!("#settings-category-{name}")
-                                                    })
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_sm()
-                                                    .text_sm()
-                                                    .cursor_pointer()
-                                                    .when(active, |this| {
-                                                        this.bg(rgb(ui::ACCENT_SURFACE))
-                                                    })
-                                                    .when(!active, |this| {
-                                                        this.hover(|this| {
-                                                            this.bg(rgb(ui::DEFAULT_SURFACE))
-                                                        })
-                                                    })
-                                                    .text_color(rgb(if active {
-                                                        ui::TEXT_EMPHASIS
-                                                    } else {
-                                                        ui::TEXT_DIM
-                                                    }))
-                                                    .child(*label)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.settings_category = *name;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            );
-                                        }
-                                        sidebar = sidebar.child(
+                                    .id("settings-rows")
+                                    .debug_selector(|| "#settings-rows".to_owned())
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.settings_scroll)
+                                    .pr_3()
+                                    .when(visible("library", "Picture library"), |rows| {
+                                        rows.child(
                                             div()
-                                                .id("settings-search")
-                                                .debug_selector(|| {
-                                                    "#settings-search".to_owned()
-                                                })
-                                                .mt_3()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_sm()
-                                                .text_sm()
-                                                .bg(rgb(ui::DEFAULT_SURFACE))
-                                                .border_1()
-                                                .border_color(rgb(ui::BORDER_STRONG))
-                                                .cursor_text()
-                                                .track_focus(&self.settings_search_focus)
-                                                .on_click(cx.listener(
-                                                    |this, _, window, cx| {
-                                                        window.focus(
-                                                            &this.settings_search_focus,
-                                                        );
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .on_key_down(cx.listener(
-                                                    |this,
-                                                     event: &gpui::KeyDownEvent,
-                                                     _window,
-                                                     cx| {
-                                                        let key =
-                                                            event.keystroke.key.as_str();
-                                                        match key {
-                                                            "backspace" => {
-                                                                this.settings_search.pop();
-                                                            }
-                                                            "space" => {
-                                                                this.settings_search
-                                                                    .push(' ');
-                                                            }
-                                                            key if key.chars().count() == 1
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .control
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .alt
-                                                                && !event
-                                                                    .keystroke
-                                                                    .modifiers
-                                                                    .platform =>
-                                                            {
-                                                                this.settings_search
-                                                                    .push_str(key);
-                                                            }
-                                                            _ => {
-                                                                return;
-                                                            }
-                                                        }
-                                                        // Consumed before the
-                                                        // root plain-letter
-                                                        // shortcuts see it.
-                                                        cx.stop_propagation();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(if self.settings_search.is_empty() {
+                                                .py_2()
+                                                .border_b_1()
+                                                .border_color(rgb(ui::ROW_DIVIDER))
+                                                .child("Picture library")
+                                                .child(
                                                     div()
-                                                        .text_color(rgb(ui::TEXT_FAINT))
-                                                        .child("Search settings…")
-                                                } else {
-                                                    div()
-                                                        .truncate()
-                                                        .child(self.settings_search.clone())
-                                                }),
-                                        );
-                                        sidebar
+                                                        .mt_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .mr_2()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .text_color(rgb(ui::CHIP_TEXT))
+                                                                .child(
+                                                                    draft
+                                                                        .root
+                                                                        .to_string_lossy()
+                                                                        .into_owned(),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            ui::button(
+                                                                "settings-browse-root",
+                                                                "Browse…",
+                                                                ui::ButtonVariant::Default,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.choose_settings_directory(
+                                                                        true, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
                                     })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .min_h_0()
-                                            .relative()
-                                            .child(
-                                                div()
-                                                    .id("settings-rows")
-                                                    .debug_selector(|| {
-                                                        "#settings-rows".to_owned()
-                                                    })
-                                                    .size_full()
-                                                    .overflow_y_scroll()
-                                                    .track_scroll(&self.settings_scroll)
-                                                    .pr_3()
-                                            .when(
-                                                visible("library", "Picture library"),
-                                                |rows| {
-                                                    rows.child(
-                                                        div()
-                                                            .py_2()
-                                                            .border_b_1()
-                                                            .border_color(rgb(ui::ROW_DIVIDER))
-                                                            .child("Picture library")
-                                                            .child(
-                                                                div()
-                                                                    .mt_1()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_between()
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .mr_2()
-                                                                            .truncate()
-                                                                            .text_sm()
-                                                                            .text_color(rgb(ui::CHIP_TEXT))
-                                                                            .child(
-                                                                                draft.root.to_string_lossy().into_owned(),
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .id("settings-browse-root")
-                                                                            .debug_selector(|| {
-                                                                                "#settings-browse-root".to_owned()
-                                                                            })
-                                                                            .px_3()
-                                                                            .py_1()
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(ui::CONTROL_SURFACE))
-                                                                            .hover(|this| this.bg(rgb(ui::CONTROL_HOVER)))
-                                                                            .cursor_pointer()
-                                                                            .child("Browse…")
-                                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                                this.choose_settings_directory(true, cx);
-                                                                            })),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                },
-                                            )
 
                                             .when(
                                                 visible("performance", "Image cache entries"),
@@ -1070,21 +955,14 @@ impl PictureBrowser {
                                                                             ),
                                                                     )
                                                                     .child(
-                                                                        div()
-                                                                            .id("settings-browse-cache")
-                                                                            .debug_selector(|| {
-                                                                                "#settings-browse-cache".to_owned()
-                                                                            })
-                                                                            .px_3()
-                                                                            .py_1()
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(ui::CONTROL_SURFACE))
-                                                                            .hover(|this| this.bg(rgb(ui::CONTROL_HOVER)))
-                                                                            .cursor_pointer()
-                                                                            .child("Browse…")
-                                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                                this.choose_settings_directory(false, cx);
-                                                                            })),
+                                                                        ui::button(
+                                                                            "settings-browse-cache",
+                                                                            "Browse…",
+                                                                            ui::ButtonVariant::Default,
+                                                                        )
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.choose_settings_directory(false, cx);
+                                                                        })),
                                                                     ),
                                                             ),
                                                     )
@@ -1118,54 +996,43 @@ impl PictureBrowser {
                                             .child(status.unwrap_or_default()),
                                     )
                                     .child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
+                                        ui::dialog_footer()
+                                            .pt_0()
+                                            .border_t_0()
                                             .child(
-                                                div()
-                                                    .id("settings-cancel")
-                                                    .debug_selector(|| {
-                                                        "#settings-cancel".to_owned()
-                                                    })
-                                                    .tab_index(0)
-                                                    .whitespace_nowrap()
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_sm()
-                                                    .bg(rgb(ui::CONTROL_SURFACE))
-                                                    .hover(|this| this.bg(rgb(ui::CONTROL_HOVER)))
-                                                    .cursor_pointer()
-                                                    .child("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.settings_draft = None;
-                                                        this.settings_status = None;
-                                                        this.settings_search.clear();
-                                                        cx.notify();
-                                                    })),
+                                                ui::button(
+                                                    "settings-cancel",
+                                                    "Cancel",
+                                                    ui::ButtonVariant::Default,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.settings_draft = None;
+                                                    this.settings_status = None;
+                                                    this.clear_settings_search(window, cx);
+                                                    cx.notify();
+                                                })),
                                             )
                                             .child(
-                                                div()
-                                                    .id("settings-save")
-                                                    .debug_selector(|| {
-                                                        "#settings-save".to_owned()
-                                                    })
-                                                    .tab_index(0)
-                                                    .whitespace_nowrap()
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_sm()
-                                                    .bg(rgb(ui::PRIMARY_SURFACE))
-                                                    .hover(|this| this.bg(rgb(ui::PRIMARY_HOVER)))
-                                                    .cursor_pointer()
-                                                    .child("Save")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_settings(cx);
-                                                    })),
+                                                ui::button(
+                                                    "settings-save",
+                                                    "Save",
+                                                    ui::ButtonVariant::Primary,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_settings(window, cx);
+                                                })),
                                             ),
                                     ),
-                            ),
-                    ),
-            )
+                            );
+        ui::dialog_backdrop("settings-dialog-backdrop")
+            .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                this.settings_draft = None;
+                this.settings_status = None;
+                this.clear_settings_search(window, cx);
+                cx.notify();
+            }))
+            .child(panel)
+            .into_any_element()
     }
 
     /// A settings row renders when the search box matches its title (search
@@ -1183,18 +1050,13 @@ impl PictureBrowser {
     /// Thin scrollbar thumb for the settings dialog's row area. Position
     /// reflects the handle's offset; dragging it scrolls the rows.
     pub(crate) fn render_settings_scrollbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.render_scroll_handle_scrollbar(
-            "settings-scrollbar",
-            self.settings_scroll.clone(),
-            ScrollbarTarget::Settings,
-            cx,
-        )
+        self.render_scroll_handle_scrollbar("settings-scrollbar", self.settings_scroll.clone(), cx)
     }
 
     pub(crate) fn render_cache_statistics_dialog(
         &self,
         cx: &mut Context<PictureBrowser>,
-    ) -> gpui::Div {
+    ) -> AnyElement {
         let pipeline = self.render_pipeline.stats();
         let previews = self.previews.stats();
         let raw_previews = self.raw_previews.stats();
@@ -1241,216 +1103,174 @@ impl PictureBrowser {
             .saturating_add(raw_previews.estimated_memory_bytes)
             .saturating_add(thumbnails.estimated_memory_bytes);
         let map_cache_fraction = cache_capacity_fraction(map_cache.usage, map_cache.capacity);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui::rgba(ui::SCRIM))
-            .flex()
-            .items_center()
-            .justify_center()
+        let map_cache_fill_color = if map_cache_fraction >= 0.9 {
+            rgb(ui::CAPACITY_WARN)
+        } else {
+            rgb(ui::PRIMARY_SURFACE)
+        };
+        let panel = ui::dialog_card("cache-statistics-dialog", 520.0)
+            .h(px(560.0))
+            .p_4()
             .child(
                 div()
-                    .w(px(520.0))
-                    .h(px(560.0))
-                    .flex()
-                    .flex_col()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(ui::DIALOG))
-                    .text_color(rgb(ui::TEXT))
-                    .border_1()
-                    .border_color(rgb(ui::DIALOG_BORDER))
-                    .child(div().flex_none().text_xl().mb_2().child("Cache Statistics"))
+                    .flex_none()
+                    .mb_2()
+                    .child(ui::dialog_title("Cache Statistics")),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .child(
                         div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
+                            .id("cache-statistics-body")
+                            .debug_selector(|| "#cache-statistics-body".to_owned())
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.cache_stats_scroll)
+                            .pr_3()
+                            .child(memory("Image previews", previews))
+                            .child(memory("RAW previews", raw_previews))
+                            .child(memory("Thumbnails", thumbnails))
+                            .child(row(
+                                "Estimated image memory",
+                                format!("~{}", ui::format_bytes(total_memory_bytes)),
+                            ))
+                            .child(div().my_1().border_t_1().border_color(rgb(ui::ROW_DIVIDER)))
+                            .child(render_disk_cache_usage(disk_usage))
                             .child(
-                                div()
-                                    .id("cache-statistics-body")
-                                    .debug_selector(|| "#cache-statistics-body".to_owned())
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.cache_stats_scroll)
-                                    .pr_3()
-                                    .child(memory("Image previews", previews))
-                                    .child(memory("RAW previews", raw_previews))
-                                    .child(memory("Thumbnails", thumbnails))
-                                    .child(row(
-                                        "Estimated image memory",
-                                        format!("~{}", ui::format_bytes(total_memory_bytes)),
-                                    ))
-                                    .child(
-                                        div()
-                                            .my_1()
-                                            .border_t_1()
-                                            .border_color(rgb(ui::ROW_DIVIDER)),
+                                div().mt_1().child(
+                                    ui::button(
+                                        "clear-persistent-image-cache",
+                                        "Clear Persistent Image Cache",
+                                        ui::ButtonVariant::Danger,
                                     )
-                                    .child(render_disk_cache_usage(disk_usage))
-                                    .child(
-                                        div()
-                                            .id("clear-persistent-image-cache")
-                                            .debug_selector(|| {
-                                                "#clear-persistent-image-cache".to_owned()
-                                            })
-                                            .mt_1()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(rgb(ui::DANGER_SURFACE))
-                                            .hover(|this| this.bg(rgb(ui::DANGER_HOVER)))
-                                            .cursor_pointer()
-                                            .child("Clear Persistent Image Cache")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_render_disk_cache(cx)
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .my_1()
-                                            .border_t_1()
-                                            .border_color(rgb(ui::ROW_DIVIDER)),
-                                    )
-                                    .child(row(
-                                        "Downloaded map tiles",
-                                        format!(
-                                            "{} / {}",
-                                            ui::format_bytes(map_cache.usage),
-                                            ui::format_bytes(map_cache.capacity)
-                                        ),
-                                    ))
-                                    .child(
-                                        div()
-                                            .id("map-cache-capacity-bar")
-                                            .debug_selector(|| "#map-cache-capacity-bar".to_owned())
-                                            .flex_none()
-                                            .h(px(10.0))
-                                            .w_full()
-                                            .my_1()
-                                            .relative()
-                                            .overflow_hidden()
-                                            .rounded_sm()
-                                            .bg(rgb(ui::PANEL_SUNK))
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left_0()
-                                                    .w(relative(map_cache_fraction))
-                                                    .debug_selector(|| {
-                                                        "#map-cache-capacity-fill".to_owned()
-                                                    })
-                                                    .bg(if map_cache_fraction >= 0.9 {
-                                                        rgb(ui::CAPACITY_WARN)
-                                                    } else {
-                                                        rgb(ui::PRIMARY_SURFACE)
-                                                    }),
-                                            ),
-                                    )
-                                    .child(row(
-                                        "Map cache hits",
-                                        map_cache.network.hits.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Map cache misses",
-                                        map_cache.network.misses.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Map downloads",
-                                        map_cache.network.downloads.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Map revalidations",
-                                        map_cache.network.not_modified.to_string(),
-                                    ))
-                                    .child(row("Map errors", map_cache.network.errors.to_string()))
-                                    .child(
-                                        div()
-                                            .id("clear-downloaded-map-tiles")
-                                            .debug_selector(|| {
-                                                "#clear-downloaded-map-tiles".to_owned()
-                                            })
-                                            .mt_1()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(rgb(ui::DANGER_SURFACE))
-                                            .hover(|this| this.bg(rgb(ui::DANGER_HOVER)))
-                                            .cursor_pointer()
-                                            .child("Clear Downloaded Map Tiles")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_map_cache(cx)
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .my_1()
-                                            .border_t_1()
-                                            .border_color(rgb(ui::ROW_DIVIDER)),
-                                    )
-                                    .child(row(
-                                        "Persistent cache hits",
-                                        pipeline.cache_hits.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Persistent cache misses",
-                                        pipeline.cache_misses.to_string(),
-                                    ))
-                                    .child(row("Hit rate", hit_rate))
-                                    .child(row("Writes", pipeline.cache_writes.to_string()))
-                                    .child(row("Bypasses", pipeline.cache_bypasses.to_string()))
-                                    .child(row(
-                                        "Read failures",
-                                        pipeline.cache_read_failures.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Write failures",
-                                        pipeline.failed_cache_writes.to_string(),
-                                    ))
-                                    .child(row(
-                                        "Average lookup time",
-                                        format!(
-                                            "{} µs",
-                                            pipeline.cache_lookup.average_nanos() / 1_000
-                                        ),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.clear_render_disk_cache(cx),
                                     )),
+                                ),
                             )
-                            .child(self.render_scroll_handle_scrollbar(
-                                "cache-statistics-scrollbar",
-                                self.cache_stats_scroll.clone(),
-                                ScrollbarTarget::CacheStatistics,
-                                cx,
+                            .child(div().my_1().border_t_1().border_color(rgb(ui::ROW_DIVIDER)))
+                            .child(row(
+                                "Downloaded map tiles",
+                                format!(
+                                    "{} / {}",
+                                    ui::format_bytes(map_cache.usage),
+                                    ui::format_bytes(map_cache.capacity)
+                                ),
+                            ))
+                            .child(
+                                BaseProgress::new("map-cache-capacity-bar")
+                                    .debug_selector(|| "#map-cache-capacity-bar".to_owned())
+                                    .value((map_cache_fraction * 100.0).clamp(0.0, 100.0))
+                                    .accessibility_label("Downloaded map tile cache capacity")
+                                    .flex_none()
+                                    .h(px(10.0))
+                                    .w_full()
+                                    .my_1()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .rounded_sm()
+                                    .child(
+                                        ProgressTrack::new()
+                                            .absolute()
+                                            .size_full()
+                                            .bg(rgb(ui::PANEL_SUNK)),
+                                    )
+                                    .child(
+                                        ProgressIndicator::new()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left_0()
+                                            .w(relative(map_cache_fraction))
+                                            .bg(map_cache_fill_color)
+                                            .child(div().size_full().debug_selector(|| {
+                                                "#map-cache-capacity-fill".to_owned()
+                                            })),
+                                    ),
+                            )
+                            .child(row("Map cache hits", map_cache.network.hits.to_string()))
+                            .child(row(
+                                "Map cache misses",
+                                map_cache.network.misses.to_string(),
+                            ))
+                            .child(row(
+                                "Map downloads",
+                                map_cache.network.downloads.to_string(),
+                            ))
+                            .child(row(
+                                "Map revalidations",
+                                map_cache.network.not_modified.to_string(),
+                            ))
+                            .child(row("Map errors", map_cache.network.errors.to_string()))
+                            .child(
+                                div().mt_1().child(
+                                    ui::button(
+                                        "clear-downloaded-map-tiles",
+                                        "Clear Downloaded Map Tiles",
+                                        ui::ButtonVariant::Danger,
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.clear_map_cache(cx)),
+                                    ),
+                                ),
+                            )
+                            .child(div().my_1().border_t_1().border_color(rgb(ui::ROW_DIVIDER)))
+                            .child(row(
+                                "Persistent cache hits",
+                                pipeline.cache_hits.to_string(),
+                            ))
+                            .child(row(
+                                "Persistent cache misses",
+                                pipeline.cache_misses.to_string(),
+                            ))
+                            .child(row("Hit rate", hit_rate))
+                            .child(row("Writes", pipeline.cache_writes.to_string()))
+                            .child(row("Bypasses", pipeline.cache_bypasses.to_string()))
+                            .child(row(
+                                "Read failures",
+                                pipeline.cache_read_failures.to_string(),
+                            ))
+                            .child(row(
+                                "Write failures",
+                                pipeline.failed_cache_writes.to_string(),
+                            ))
+                            .child(row(
+                                "Average lookup time",
+                                format!("{} µs", pipeline.cache_lookup.average_nanos() / 1_000),
                             )),
                     )
-                    .child(
-                        div().flex_none().mt_4().flex().justify_end().child(
-                            div()
-                                .id("cache-statistics-close")
-                                .debug_selector(|| "#cache-statistics-close".to_owned())
-                                .px_4()
-                                .py_2()
-                                .rounded_sm()
-                                .bg(rgb(ui::PRIMARY_SURFACE))
-                                .hover(|this| this.bg(rgb(ui::PRIMARY_HOVER)))
-                                .cursor_pointer()
-                                .child("Close")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_cache_statistics = false;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                    .child(self.render_scroll_handle_scrollbar(
+                        "cache-statistics-scrollbar",
+                        self.cache_stats_scroll.clone(),
+                        cx,
+                    )),
             )
+            .child(
+                ui::dialog_footer().mt_3().child(
+                    ui::button(
+                        "cache-statistics-close",
+                        "Close",
+                        ui::ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_cache_statistics = false;
+                        cx.notify();
+                    })),
+                ),
+            );
+        ui::dialog_backdrop("cache-statistics-backdrop")
+            .child(panel)
+            .into_any_element()
     }
 }
 
 pub(crate) fn render_lightroom_import_dialog(
     dialog: LightroomImportDialog,
     cx: &mut Context<PictureBrowser>,
-) -> gpui::Div {
+) -> AnyElement {
     let running = matches!(dialog.state, LightroomImportState::Running);
     let status = match &dialog.state {
         LightroomImportState::Running => "Reading and importing the Lightroom catalog…".to_owned(),
@@ -1463,74 +1283,37 @@ pub(crate) fn render_lightroom_import_dialog(
         ),
         LightroomImportState::Failed(error) => format!("Import failed: {error}"),
     };
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(gpui::rgba(ui::SCRIM))
-        .flex()
-        .items_center()
-        .justify_center()
+    let panel = ui::dialog_card("lightroom-import-dialog", 620.0)
+        .p_5()
+        .gap_3()
+        .child(ui::dialog_title("Import Lightroom Catalog"))
         .child(
-            div()
-                .id("lightroom-import-dialog")
-                .debug_selector(|| "#lightroom-import-dialog".to_owned())
-                .w(px(620.0))
-                .p_5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(ui::DIALOG_BORDER))
-                .bg(rgb(ui::DIALOG))
-                .text_color(rgb(ui::TEXT))
-                .child(div().text_xl().mb_2().child("Import Lightroom Catalog"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(rgb(ui::STATUS_TEXT))
-                        .mb_4()
-                        .child(dialog.path.to_string_lossy().into_owned()),
-                )
-                .child(status)
-                .when(running, |panel| {
-                    panel.child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(12.0))
-                            .mt_4()
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .bg(rgb(ui::PANEL_SUNK))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(0.65))
-                                    .bg(rgb(ui::PRIMARY_SURFACE)),
-                            ),
-                    )
-                })
-                .when(!running, |panel| {
-                    panel.child(
-                        div()
-                            .id("close-lightroom-import-dialog")
-                            .debug_selector(|| "#close-lightroom-import-dialog".to_owned())
-                            .mt_4()
-                            .px_4()
-                            .py_2()
-                            .rounded_sm()
-                            .bg(rgb(ui::PRIMARY_SURFACE))
-                            .hover(|this| this.bg(rgb(ui::PRIMARY_HOVER)))
-                            .cursor_pointer()
-                            .child("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.lightroom_import_dialog = None;
-                                cx.notify();
-                            })),
-                    )
-                }),
+            ui::dialog_subtitle(dialog.path.to_string_lossy().into_owned())
+                .min_w_0()
+                .truncate(),
         )
+        .child(div().text_sm().child(status))
+        .when(running, |panel| {
+            panel.child(ui::progress_bar_indeterminate("lightroom-import-progress"))
+        })
+        .when(!running, |panel| {
+            panel.child(
+                ui::dialog_footer().child(
+                    ui::button(
+                        "close-lightroom-import-dialog",
+                        "Close",
+                        ui::ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.lightroom_import_dialog = None;
+                        cx.notify();
+                    })),
+                ),
+            )
+        });
+    ui::dialog_backdrop("lightroom-import-backdrop")
+        .child(panel)
+        .into_any_element()
 }
 
 fn settings_number_row(
@@ -1554,32 +1337,22 @@ fn settings_number_row(
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
-                        .id(SharedString::from(format!("settings-minus-{slug}")))
+                    Button::new(SharedString::from(format!("settings-minus-{slug}")))
                         .debug_selector(move || format!("#settings-minus-{slug}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(ui::CONTROL_SURFACE))
-                        .hover(|this| this.bg(rgb(ui::CONTROL_HOVER)))
-                        .cursor_pointer()
-                        .child("−")
+                        .small()
+                        .outline()
+                        .label("−")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.adjust_setting(field, -1, cx);
                         })),
                 )
                 .child(div().w(px(42.0)).text_center().child(value.to_string()))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("settings-plus-{slug}")))
+                    Button::new(SharedString::from(format!("settings-plus-{slug}")))
                         .debug_selector(move || format!("#settings-plus-{slug}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(ui::CONTROL_SURFACE))
-                        .hover(|this| this.bg(rgb(ui::CONTROL_HOVER)))
-                        .cursor_pointer()
-                        .child("+")
+                        .small()
+                        .outline()
+                        .label("+")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.adjust_setting(field, 1, cx);
                         })),
@@ -1640,19 +1413,7 @@ fn render_disk_cache_usage(
         .child(
             div()
                 .mt_2()
-                .h(px(14.0))
-                .w_full()
-                .rounded_sm()
-                .bg(rgb(ui::PANEL_SUNK))
-                .border_1()
-                .border_color(rgb(ui::DIALOG_BORDER))
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(fraction))
-                        .rounded_sm()
-                        .bg(rgb(ui::PRIMARY_HOVER)),
-                ),
+                .child(ui::progress_bar("disk-cache-capacity-bar", fraction)),
         )
         .child(
             div()

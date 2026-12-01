@@ -423,20 +423,16 @@ fn apply_file_menu(
     _: &TourContext,
 ) -> bool {
     this.tour_tooltip_index = None;
-    this.show_view_menu = false;
-    this.show_file_menu = true;
     cx.notify();
     true
 }
 
 fn apply_view_menu(
-    this: &mut PictureBrowser,
+    _this: &mut PictureBrowser,
     _: &mut Window,
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
-    this.show_file_menu = false;
-    this.show_view_menu = true;
     cx.notify();
     true
 }
@@ -447,7 +443,6 @@ fn apply_thumbnail_context_menu(
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
-    this.show_view_menu = false;
     let Some(path) = this.selected_images().first().cloned() else {
         return false;
     };
@@ -477,7 +472,11 @@ fn apply_export_dialog(
     this.open_export_dialog(paths, format!("{count} selected photos"), window, cx);
     if let Some(dialog) = &mut this.export_dialog {
         dialog.draft.resize_enabled = true;
-        dialog.active_field = Some(export_view::ExportInputField::Destination);
+        dialog
+            .destination_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
     cx.notify();
     true
@@ -568,11 +567,11 @@ fn ready_import_sources(this: &PictureBrowser, _: &TourContext) -> bool {
 
 fn apply_select_folder_source(
     this: &mut PictureBrowser,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
-    this.import_view.layout_menu_open = false;
+    window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
     this.import_view.destination_picker_open = false;
     let entry = this
         .import_view
@@ -616,23 +615,30 @@ fn ready_destination_picker(this: &PictureBrowser, _: &TourContext) -> bool {
 
 fn apply_layout_combobox(
     this: &mut PictureBrowser,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
     this.import_view.destination_picker_open = false;
-    this.import_view.layout_menu_open = true;
+    this.import_view
+        .layout_select
+        .focus_handle(cx)
+        .focus(window, cx);
+    window.dispatch_action(
+        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+        cx,
+    );
     cx.notify();
     true
 }
 
 fn apply_select_scanner_source(
     this: &mut PictureBrowser,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PictureBrowser>,
     _: &TourContext,
 ) -> bool {
-    this.import_view.layout_menu_open = false;
+    window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
     let entry = this
         .import_view
         .sources
@@ -951,11 +957,8 @@ fn apply_selection_create_dialog(
     _: &TourContext,
 ) -> bool {
     this.lightroom_import_dialog = None;
-    this.selection_dialog = Some(SelectionDialog::Create {
-        input: ui::TextFieldState::new("Best of 2026"),
-    });
-    this.selection_dialog_focus.focus(window);
-    cx.notify();
+    let input = ui::new_input_state(window, cx, "Selection name", "Best of 2026", false);
+    this.open_selection_dialog(SelectionDialog::Create { input }, window, cx);
     true
 }
 
@@ -1131,8 +1134,6 @@ fn apply_album_rename(
 
 fn dismiss_overlays(this: &mut PictureBrowser) {
     this.album_move.dialog = None;
-    this.show_file_menu = false;
-    this.show_view_menu = false;
     this.path_context_menu = None;
     this.selection_context_menu = None;
     this.selections_menu_open = false;

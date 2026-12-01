@@ -90,9 +90,8 @@ fn open<'a>(
     test: &'a mut gpui::TestAppContext,
     library: &Library,
 ) -> (Entity<PictureBrowser>, &'a mut gpui::VisualTestContext) {
-    test.update(bind_picture_browser_keys);
     let config = gpui_test_config(library.root(), library.cache.path());
-    let (view, cx) = test.add_window_view(|_, cx| PictureBrowser::new(&config, cx));
+    let (view, cx) = open_test_browser(test, &config);
     cx.run_until_parked();
     (view, cx)
 }

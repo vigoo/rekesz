@@ -302,7 +302,7 @@ impl PictureBrowser {
         }
         self.press_done();
         if let Some(window) = window {
-            window.focus(&self.tree_focus);
+            window.focus(&self.tree_focus, cx);
         }
         cx.notify();
     }
@@ -426,7 +426,7 @@ impl PictureBrowser {
                     return;
                 };
                 let handle = this.scroll.0.borrow().base_handle.clone();
-                let furthest = handle.max_offset().height;
+                let furthest = handle.max_offset().y;
                 let distance = px(AUTOSCROLL_PIXELS);
                 let offset = handle.offset();
                 // gpui keeps a scrolled-down offset negative: the content

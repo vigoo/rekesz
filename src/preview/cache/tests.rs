@@ -257,3 +257,20 @@ fn cancelling_matching_request_restores_unloaded_state() {
     assert!(matches!(cache.state(path), PreviewState::Unloaded));
     assert!(!cache.cancel(path, request));
 }
+
+#[test]
+fn eviction_and_clear_queue_render_images_for_gpu_release() {
+    let mut cache = PreviewCache::new(1);
+    load(&mut cache, Path::new("first.jpg"));
+    assert!(cache.take_evicted_images().is_empty());
+
+    // Loading a second image evicts the first and queues its RenderImage.
+    load(&mut cache, Path::new("second.jpg"));
+    let evicted = cache.take_evicted_images();
+    assert_eq!(evicted.len(), 1);
+    assert!(cache.take_evicted_images().is_empty());
+
+    // Clearing queues all remaining loaded RenderImages.
+    cache.clear();
+    assert_eq!(cache.take_evicted_images().len(), 1);
+}

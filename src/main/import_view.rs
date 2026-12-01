@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use super::*;
 use crate::sources::SourceBacking;
+use gpui_kit::component::{
+    IndexPath,
+    select::{SearchableVec, SelectEvent, SelectState},
+};
 
 const IMPORT_SOURCE_POLL: Duration = Duration::from_secs(3);
 const IMPORT_PROGRESS_POLL: Duration = Duration::from_millis(250);
@@ -97,8 +101,19 @@ pub(crate) struct ImportViewState {
     pub(crate) picker_generation: u64,
     pub(crate) creating_folder: bool,
     pub(crate) new_folder_name: String,
-    pub(crate) new_folder_focus: FocusHandle,
-    pub(crate) layout_menu_open: bool,
+    pub(crate) new_folder_input: Entity<InputState>,
+    pub(crate) _new_folder_subscription: gpui::Subscription,
+    pub(crate) layout_select:
+        Entity<SelectState<SearchableVec<ui::SelectOption<import::DestinationPreset>>>>,
+    pub(crate) layout_select_synced: import::DestinationPreset,
+    pub(crate) _layout_select_subscription: gpui::Subscription,
+    pub(crate) scan_dpi_select: Entity<SelectState<SearchableVec<ui::SelectOption<u32>>>>,
+    pub(crate) scan_dpi_synced: (Vec<u32>, u32),
+    pub(crate) _scan_dpi_subscription: gpui::Subscription,
+    pub(crate) scan_color_select:
+        Entity<SelectState<SearchableVec<ui::SelectOption<config::ScanColorMode>>>>,
+    pub(crate) scan_color_synced: (Vec<config::ScanColorMode>, config::ScanColorMode),
+    pub(crate) _scan_color_subscription: gpui::Subscription,
     pub(crate) include_duplicates: bool,
     pub(crate) import_scroll: UniformListScrollHandle,
     pub(crate) job: Option<ImportJobHandle>,
@@ -256,8 +271,6 @@ pub(crate) struct ScanPanel {
     pub region: ScanRegionFractions,
     pub dpi: u32,
     pub color: config::ScanColorMode,
-    pub dpi_menu_open: bool,
-    pub color_menu_open: bool,
     pub job: Option<ScanJobHandle>,
     /// When a job gave up with Busy: since when, and what to re-invoke.
     pub busy_since: Option<(std::time::Instant, ScanJobKind)>,
@@ -319,8 +332,6 @@ impl ScanPanel {
             region: ScanRegionFractions::FULL,
             dpi: settings.import_scan_dpi,
             color: settings.import_scan_color,
-            dpi_menu_open: false,
-            color_menu_open: false,
             job: None,
             busy_since: None,
             last_result: None,
@@ -408,8 +419,204 @@ struct LoadedListing {
     findings: Vec<String>,
 }
 
+fn layout_select_options() -> SearchableVec<ui::SelectOption<import::DestinationPreset>> {
+    SearchableVec::new(
+        import::destination::ALL_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(index, (preset, label))| ui::SelectOption {
+                value: *preset,
+                label: SharedString::from(*label),
+                option_prefix: "import-layout-option",
+                index,
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn scan_dpi_options(resolutions: &[u32]) -> SearchableVec<ui::SelectOption<u32>> {
+    SearchableVec::new(
+        resolutions
+            .iter()
+            .enumerate()
+            .map(|(index, &resolution)| ui::SelectOption {
+                value: resolution,
+                label: SharedString::from(format!("{resolution} dpi")),
+                option_prefix: "scan-dpi-option",
+                index,
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn scan_color_options(
+    choices: &[config::ScanColorMode],
+) -> SearchableVec<ui::SelectOption<config::ScanColorMode>> {
+    SearchableVec::new(
+        choices
+            .iter()
+            .enumerate()
+            .map(|(index, &mode)| ui::SelectOption {
+                value: mode,
+                label: SharedString::from(mode.label()),
+                option_prefix: "scan-color-option",
+                index,
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn available_scan_color_modes(panel: &ScanPanel) -> Vec<config::ScanColorMode> {
+    const ALL: [config::ScanColorMode; 3] = [
+        config::ScanColorMode::Rgb,
+        config::ScanColorMode::Gray,
+        config::ScanColorMode::BlackAndWhite,
+    ];
+    let advertised = match &panel.caps {
+        ScanCapsState::Loaded(caps) if !caps.color_modes.is_empty() => Some(&caps.color_modes),
+        _ => None,
+    };
+    let choices: Vec<config::ScanColorMode> = ALL
+        .iter()
+        .copied()
+        .filter(|mode| {
+            advertised.is_none_or(|modes| {
+                modes
+                    .iter()
+                    .any(|supported| supported == mode.to_escl().as_str())
+            })
+        })
+        .collect();
+    if choices.is_empty() {
+        ALL.to_vec()
+    } else {
+        choices
+    }
+}
+
+fn sanitize_import_folder_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect()
+}
+
 impl ImportViewState {
-    pub(crate) fn new(settings: &config::AppSettings, cx: &mut Context<PictureBrowser>) -> Self {
+    pub(crate) fn new(
+        settings: &config::AppSettings,
+        window: &mut Window,
+        cx: &mut Context<PictureBrowser>,
+    ) -> Self {
+        let new_folder_input = ui::new_input_state(window, cx, "Folder name", "", false);
+        let _new_folder_subscription = cx.subscribe_in(
+            &new_folder_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    let sanitized = sanitize_import_folder_name(&raw);
+                    if sanitized != raw {
+                        state.update(cx, |s, cx| {
+                            s.set_value(sanitized.clone(), window, cx);
+                        });
+                    }
+                    this.import_view.new_folder_name = sanitized;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.create_destination_folder(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let initial_preset = settings.import_destination_preset;
+        let layout_ix = import::destination::ALL_PRESETS
+            .iter()
+            .position(|(preset, _)| *preset == initial_preset)
+            .map(IndexPath::new);
+        let layout_select =
+            cx.new(|cx| SelectState::new(layout_select_options(), layout_ix, window, cx));
+        let _layout_select_subscription = cx.subscribe_in(
+            &layout_select,
+            window,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<ui::SelectOption<import::DestinationPreset>>>,
+             _,
+             cx| {
+                if let SelectEvent::Confirm(Some(preset)) = event {
+                    let preset = *preset;
+                    this.import_view.preset = preset;
+                    this.import_view.layout_select_synced = preset;
+                    this.settings.import_destination_preset = preset;
+                    if let Err(error) = config::save(&this.settings_path, &this.settings) {
+                        eprintln!("cannot save import destination preset: {error:#}");
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let initial_dpi = settings.import_scan_dpi;
+        let initial_dpis = vec![initial_dpi];
+        let scan_dpi_select = cx.new(|cx| {
+            SelectState::new(
+                scan_dpi_options(&initial_dpis),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let _scan_dpi_subscription = cx.subscribe_in(
+            &scan_dpi_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ui::SelectOption<u32>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(resolution)) = event {
+                    let resolution = *resolution;
+                    this.import_view.scan_panel.dpi = resolution;
+                    this.import_view.scan_dpi_synced.1 = resolution;
+                    this.settings.import_scan_dpi = resolution;
+                    if let Err(error) = config::save(&this.settings_path, &this.settings) {
+                        eprintln!("cannot save scan dpi: {error:#}");
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let initial_color = settings.import_scan_color;
+        let initial_colors = vec![
+            config::ScanColorMode::Rgb,
+            config::ScanColorMode::Gray,
+            config::ScanColorMode::BlackAndWhite,
+        ];
+        let color_ix = initial_colors
+            .iter()
+            .position(|mode| *mode == initial_color)
+            .map(IndexPath::new);
+        let scan_color_select = cx
+            .new(|cx| SelectState::new(scan_color_options(&initial_colors), color_ix, window, cx));
+        let _scan_color_subscription = cx.subscribe_in(
+            &scan_color_select,
+            window,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<ui::SelectOption<config::ScanColorMode>>>,
+             _,
+             cx| {
+                if let SelectEvent::Confirm(Some(mode)) = event {
+                    let mode = *mode;
+                    this.import_view.scan_panel.color = mode;
+                    this.import_view.scan_color_synced.1 = mode;
+                    this.settings.import_scan_color = mode;
+                    if let Err(error) = config::save(&this.settings_path, &this.settings) {
+                        eprintln!("cannot save scan color mode: {error:#}");
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
         Self {
             sources: Vec::new(),
             selected: None,
@@ -438,7 +645,7 @@ impl ImportViewState {
             index_files: 0,
             index_building: false,
             recursive: false,
-            preset: settings.import_destination_preset,
+            preset: initial_preset,
             destination_base: None,
             touched_directories: BTreeSet::new(),
             destination_picker_open: false,
@@ -447,8 +654,17 @@ impl ImportViewState {
             picker_generation: 0,
             creating_folder: false,
             new_folder_name: String::new(),
-            new_folder_focus: cx.focus_handle(),
-            layout_menu_open: false,
+            new_folder_input,
+            _new_folder_subscription,
+            layout_select,
+            layout_select_synced: initial_preset,
+            _layout_select_subscription,
+            scan_dpi_select,
+            scan_dpi_synced: (initial_dpis, initial_dpi),
+            _scan_dpi_subscription,
+            scan_color_select,
+            scan_color_synced: (initial_colors, initial_color),
+            _scan_color_subscription,
             include_duplicates: settings.import_include_duplicates,
             import_scroll: UniformListScrollHandle::new(),
             job: None,
@@ -502,7 +718,6 @@ impl PictureBrowser {
         if self.album_move.dialog.is_some() {
             return;
         }
-        self.show_file_menu = false;
         self.open_import_view(window, cx);
     }
 
@@ -1131,12 +1346,15 @@ impl PictureBrowser {
         if self.import_view.destination_picker_open {
             self.import_view.creating_folder = false;
             self.import_view.new_folder_name.clear();
+            self.import_view.new_folder_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
             self.import_view.picker_dir = self.destination_root();
             self.load_picker_entries(cx);
         } else {
             // The input (if rendered) is going away; drop focus so MainView
             // shortcuts keep working.
-            window.blur();
+            window.blur(cx);
         }
         cx.notify();
     }
@@ -1144,7 +1362,7 @@ impl PictureBrowser {
     fn navigate_picker(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.import_view.picker_dir = dir;
         self.import_view.creating_folder = false;
-        window.blur();
+        window.blur(cx);
         self.load_picker_entries(cx);
     }
 
@@ -1210,6 +1428,9 @@ impl PictureBrowser {
             .insert(self.import_view.picker_dir.clone());
         self.import_view.creating_folder = false;
         self.import_view.new_folder_name.clear();
+        self.import_view.new_folder_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
         // Land inside the created folder: the next "Use this folder" picks
         // it, and the picker header shows where you are.
         self.navigate_picker(target, window, cx);
@@ -1222,32 +1443,7 @@ impl PictureBrowser {
             .insert(self.import_view.picker_dir.clone());
         self.import_view.destination_base = Some(self.import_view.picker_dir.clone());
         self.import_view.destination_picker_open = false;
-        window.blur();
-        cx.notify();
-    }
-
-    fn import_new_folder_key_down(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
-        // Enter is handled by the ImportNewFolderConfirm action binding so it
-        // takes precedence over the MainView keymap.
-        let mut handled = false;
-        if event.keystroke.key == "backspace" {
-            self.import_view.new_folder_name.pop();
-            handled = true;
-        } else if !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.platform
-            && let Some(text) = &event.keystroke.key_char
-            && text
-                .chars()
-                .all(|c| !c.is_control() && c != '/' && c != '\\')
-        {
-            self.import_view.new_folder_name.push_str(text);
-            handled = true;
-        }
-        if handled {
-            // Consumed keys must not reach the root plain-key shortcut
-            // listener (a typed "d" would otherwise toggle the view).
-            cx.stop_propagation();
-        }
+        window.blur(cx);
         cx.notify();
     }
 
@@ -1482,6 +1678,49 @@ impl PictureBrowser {
 }
 
 impl PictureBrowser {
+    pub(crate) fn sync_import_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preset = self.import_view.preset;
+        if self.import_view.layout_select_synced != preset {
+            self.import_view.layout_select_synced = preset;
+            self.import_view.layout_select.update(cx, |state, cx| {
+                state.set_selected_value(&preset, window, cx);
+            });
+        }
+
+        let resolutions: Vec<u32> = match &self.import_view.scan_panel.caps {
+            ScanCapsState::Loaded(caps) => caps.resolutions.clone(),
+            _ => vec![self.import_view.scan_panel.dpi],
+        };
+        let dpi = self.import_view.scan_panel.dpi;
+        if self.import_view.scan_dpi_synced.0 != resolutions {
+            self.import_view.scan_dpi_synced = (resolutions.clone(), dpi);
+            self.import_view.scan_dpi_select.update(cx, |state, cx| {
+                state.set_items(scan_dpi_options(&resolutions), window, cx);
+                state.set_selected_value(&dpi, window, cx);
+            });
+        } else if self.import_view.scan_dpi_synced.1 != dpi {
+            self.import_view.scan_dpi_synced.1 = dpi;
+            self.import_view.scan_dpi_select.update(cx, |state, cx| {
+                state.set_selected_value(&dpi, window, cx);
+            });
+        }
+
+        let colors = available_scan_color_modes(&self.import_view.scan_panel);
+        let color = self.import_view.scan_panel.color;
+        if self.import_view.scan_color_synced.0 != colors {
+            self.import_view.scan_color_synced = (colors.clone(), color);
+            self.import_view.scan_color_select.update(cx, |state, cx| {
+                state.set_items(scan_color_options(&colors), window, cx);
+                state.set_selected_value(&color, window, cx);
+            });
+        } else if self.import_view.scan_color_synced.1 != color {
+            self.import_view.scan_color_synced.1 = color;
+            self.import_view.scan_color_select.update(cx, |state, cx| {
+                state.set_selected_value(&color, window, cx);
+            });
+        }
+    }
+
     pub(crate) fn render_import_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let sources_rail = self.render_import_sources_rail(cx);
         let content = self.render_import_content(cx);
@@ -1646,11 +1885,8 @@ impl PictureBrowser {
                     .when(selected, |this| this.bg(rgb(0x334b6e)))
                     .hover(|this| this.bg(rgb(0x292d36)))
                     .when_some(capacity_tooltip.clone(), |this, tooltip| {
-                        this.tooltip(move |_, cx| {
-                            cx.new(|_| crate::TextTooltip {
-                                text: tooltip.clone().into(),
-                            })
-                            .into()
+                        this.tooltip(move |window, cx| {
+                            ui::tooltip_view(tooltip.clone(), window, cx)
                         })
                     })
                     .child(
@@ -1911,7 +2147,7 @@ impl PictureBrowser {
                     uniform_list("import-rows", rows, cx.processor(Self::render_import_rows))
                         .flex_1()
                         .min_h_0()
-                        .track_scroll(self.import_view.import_scroll.clone())
+                        .track_scroll(&self.import_view.import_scroll)
                         .with_sizing_behavior(ListSizingBehavior::Auto);
                 div()
                     .size_full()
@@ -1932,7 +2168,19 @@ impl PictureBrowser {
                                 .child(notice),
                         )
                     })
-                    .child(grid)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(grid)
+                            .child(self.render_scrollbar(
+                                "import-grid-scrollbar",
+                                &self.import_view.import_scroll,
+                                cx,
+                            )),
+                    )
                     .into_any_element()
             }
         };
@@ -2246,7 +2494,7 @@ impl PictureBrowser {
             .border_l_1()
             .border_color(rgb(0x30343d))
             .bg(rgb(0x20242c))
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 div()
                     .flex()
@@ -2514,60 +2762,38 @@ impl PictureBrowser {
             }
         }
         if self.import_view.creating_folder {
-            let draft = self.import_view.new_folder_name.clone();
             panel = panel.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
+                    .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                        this.import_view.creating_folder = false;
+                        this.import_view.new_folder_name.clear();
+                        this.import_view.new_folder_input.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
+                        window.blur(cx);
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().min_w_0().child(ui::input_field(
+                        "import-new-folder-input",
+                        &self.import_view.new_folder_input,
+                    )))
                     .child(
-                        div()
-                            .id("import-new-folder-input")
-                            .key_context("ImportNewFolder")
-                            .track_focus(&self.import_view.new_folder_focus)
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(0x10131a))
-                            .border_1()
-                            .border_color(rgb(0x3b4658))
-                            .text_sm()
-                            .on_action(cx.listener(
-                                |this, _: &ImportNewFolderConfirm, window, cx| {
-                                    this.create_destination_folder(window, cx);
-                                },
-                            ))
-                            .on_key_down(cx.listener(|this, event, _, cx| {
-                                this.import_new_folder_key_down(event, cx);
-                            }))
-                            .child(div().child(if draft.is_empty() {
-                                "Folder name".to_owned()
-                            } else {
-                                draft
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("import-new-folder-create")
-                            .debug_selector(|| "#import-new-folder-create".to_owned())
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .bg(rgb(0x315b8f))
-                            .hover(|this| this.bg(rgb(0x3d6fa9)))
-                            .cursor_pointer()
-                            .child("Create")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_destination_folder(window, cx);
-                            })),
+                        ui::button(
+                            "import-new-folder-create",
+                            "Create",
+                            ui::ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.create_destination_folder(window, cx);
+                        })),
                     ),
             );
         }
         panel = panel
-            .child(div().my_1().border_t_1().border_color(rgb(0x30343d)))
+            .child(div().my_1().border_t_1().border_color(rgb(ui::ROW_DIVIDER)))
             .child(
                 div()
                     .flex()
@@ -2582,28 +2808,23 @@ impl PictureBrowser {
                             |this, window, cx| {
                                 this.import_view.creating_folder = true;
                                 this.import_view.new_folder_name.clear();
-                                window.focus(&this.import_view.new_folder_focus);
+                                this.import_view.new_folder_input.update(cx, |state, cx| {
+                                    state.set_value("", window, cx);
+                                    state.focus(window, cx);
+                                });
                                 cx.notify();
                             },
                         ))
                     })
                     .child(
-                        div()
-                            .id("picker-use-folder")
-                            .debug_selector(|| "#picker-use-folder".to_owned())
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .bg(rgb(0x2c4a7c))
-                            .border_1()
-                            .border_color(rgb(0x3c5f9e))
-                            .hover(|this| this.bg(rgb(0x3d6fa9)))
-                            .cursor_pointer()
-                            .child("Use this folder")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_destination(window, cx);
-                            })),
+                        ui::button(
+                            "picker-use-folder",
+                            "Use this folder",
+                            ui::ButtonVariant::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_destination(window, cx);
+                        })),
                     ),
             );
         panel.into_any_element()
@@ -2641,84 +2862,14 @@ impl PictureBrowser {
             .into_any_element()
     }
 
-    /// Combobox-style layout selector: a trigger button with an inline
-    /// option list.
-    fn render_layout_combobox(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.import_view.preset;
-        let current_label = import::destination::ALL_PRESETS
-            .iter()
-            .find(|(preset, _)| *preset == current)
-            .map(|(_, label)| *label)
-            .unwrap_or("");
-        let mut container = div().flex().flex_col().gap_1().child(
-            div()
-                .id("import-layout-button")
-                .debug_selector(|| "#import-layout-button".to_owned())
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .bg(rgb(0x30343d))
-                .hover(|this| this.bg(rgb(0x3b4658)))
-                .cursor_pointer()
-                .child(div().truncate().child(current_label.to_owned()))
-                .child(div().text_color(rgb(0x9da7b6)).child("▾"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.import_view.layout_menu_open = !this.import_view.layout_menu_open;
-                    cx.notify();
-                })),
-        );
-        if self.import_view.layout_menu_open {
-            let options = import::destination::ALL_PRESETS
-                .iter()
-                .enumerate()
-                .map(|(index, (preset, label))| {
-                    let is_current = *preset == current;
-                    let preset = *preset;
-                    div()
-                        .id(("import-layout-option", index))
-                        .debug_selector(move || format!("#import-layout-option-{index}"))
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .rounded_sm()
-                        .when(is_current, |this| this.bg(rgb(0x334b6e)))
-                        .hover(|this| this.bg(rgb(0x292d36)))
-                        .cursor_pointer()
-                        .child(if is_current {
-                            format!("✓ {label}")
-                        } else {
-                            (*label).to_owned()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.import_view.preset = preset;
-                            this.import_view.layout_menu_open = false;
-                            this.settings.import_destination_preset = preset;
-                            if let Err(error) = config::save(&this.settings_path, &this.settings) {
-                                eprintln!("cannot save import destination preset: {error:#}");
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            container = container.child(
-                div()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x3b4658))
-                    .bg(rgb(0x181c24))
-                    .p_1()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(options),
-            );
-        }
-        container.into_any_element()
+    /// Floating `gpui-kit` layout selector (`Select`).
+    fn render_layout_combobox(&self, _cx: &mut Context<Self>) -> AnyElement {
+        ui::select_field(
+            "import-layout-button",
+            &self.import_view.layout_select,
+            false,
+        )
+        .into_any_element()
     }
 
     fn render_import_checkbox(
@@ -2729,35 +2880,7 @@ impl PictureBrowser {
         checked: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        div()
-            .id(id)
-            .debug_selector(move || format!("#{id}"))
-            .flex()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .hover(|this| this.text_color(rgb(0xd8dde7)))
-            .child(
-                div()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .rounded_xs()
-                    .border_1()
-                    .border_color(rgb(0x59637a))
-                    .when(checked, |this| {
-                        this.bg(rgb(0x315b8f)).border_color(rgb(0x6f9ddd))
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .child(if checked {
-                        "✓".to_owned()
-                    } else {
-                        String::new()
-                    }),
-            )
-            .child(div().text_xs().child(label.to_owned()))
+        ui::checkbox(id, label.to_owned(), checked)
             .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
             .into_any_element()
     }
@@ -2793,34 +2916,22 @@ impl PictureBrowser {
             .child(
                 div()
                     .flex_1()
-                    .h(px(8.0))
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .bg(rgb(0x181a20))
-                    .child(div().h_full().w(relative(fraction)).bg(rgb(0x3d6fa9))),
+                    .child(ui::progress_bar("import-job-progress", fraction)),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x9da7b6))
+                    .text_color(rgb(ui::STATUS_TEXT))
                     .truncate()
                     .max_w(px(320.0))
                     .child(progress.current.clone()),
             )
             .child(
-                div()
-                    .id("import-cancel")
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .bg(rgb(0x6b3535))
-                    .hover(|this| this.bg(rgb(0x7d4040)))
-                    .cursor_pointer()
-                    .child("Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                ui::button("import-cancel", "Cancel", ui::ButtonVariant::Danger).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.cancel_import(cx);
-                    })),
+                    }),
+                ),
             )
     }
 
@@ -3057,11 +3168,7 @@ impl PictureBrowser {
             .child(
                 div()
                     .flex_1()
-                    .h(px(8.0))
-                    .rounded_sm()
-                    .overflow_hidden()
-                    .bg(rgb(0x181a20))
-                    .child(div().h_full().w(relative(fraction)).bg(rgb(0x3d6fa9))),
+                    .child(ui::progress_bar("import-thumb-progress", fraction)),
             )
     }
 }
@@ -3069,7 +3176,7 @@ impl PictureBrowser {
 fn render_import_report_dialog(
     dialog: ImportReportDialog,
     cx: &mut Context<PictureBrowser>,
-) -> gpui::Div {
+) -> AnyElement {
     let report = &dialog.report;
     let mut failed_names = report
         .failed
@@ -3077,90 +3184,68 @@ fn render_import_report_dialog(
         .map(|failure| failure.name.clone())
         .collect::<Vec<_>>();
     failed_names.truncate(6);
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(gpui::rgba(0x000000aa))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .id("import-report-dialog")
-                .w(px(560.0))
-                .p_5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0x4a5260))
-                .bg(rgb(0x252932))
-                .text_color(rgb(0xd8dde7))
-                .child(div().text_xl().mb_2().child(dialog.status))
-                .child(div().text_sm().mb_2().child(format!(
-                    "Copied {} file{} ({}) into {} destination folder{}.",
-                    report.copied_files,
-                    if report.copied_files == 1 { "" } else { "s" },
-                    crate::ui::format_bytes(report.copied_bytes),
-                    report.directories.len(),
-                    if report.directories.len() == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                )))
-                .when(report.renamed_files > 0, |this| {
-                    this.child(div().text_sm().mb_2().child(format!(
-                        "{} file{} renamed to avoid overwriting.",
-                        report.renamed_files,
-                        if report.renamed_files == 1 { "" } else { "s" },
-                    )))
-                })
-                .when(!report.failed.is_empty(), |this| {
+    let panel = ui::dialog_card("import-report-dialog", 560.0)
+        .p_5()
+        .gap_2()
+        .child(ui::dialog_title(dialog.status))
+        .child(div().text_sm().child(format!(
+            "Copied {} file{} ({}) into {} destination folder{}.",
+            report.copied_files,
+            if report.copied_files == 1 { "" } else { "s" },
+            crate::ui::format_bytes(report.copied_bytes),
+            report.directories.len(),
+            if report.directories.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+        )))
+        .when(report.renamed_files > 0, |this| {
+            this.child(div().text_sm().child(format!(
+                "{} file{} renamed to avoid overwriting.",
+                report.renamed_files,
+                if report.renamed_files == 1 { "" } else { "s" },
+            )))
+        })
+        .when(!report.failed.is_empty(), |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(ui::ERROR_TEXT))
+                    .child(format!(
+                        "{} file{} failed:",
+                        report.failed.len(),
+                        if report.failed.len() == 1 { "" } else { "s" },
+                    )),
+            )
+            .children(failed_names.iter().map(|name| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(ui::ERROR_TEXT))
+                    .child(name.clone())
+            }))
+            .when_some(
+                report.failed.first().map(|failure| failure.message.clone()),
+                |this, message| {
                     this.child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(0xf2b8b5))
-                            .mb_2()
-                            .child(format!(
-                                "{} file{} failed:",
-                                report.failed.len(),
-                                if report.failed.len() == 1 { "" } else { "s" },
-                            )),
-                    )
-                    .children(failed_names.iter().map(|name| {
-                        div()
                             .text_xs()
-                            .text_color(rgb(0xf2b8b5))
-                            .child(name.clone())
-                    }))
-                    .when_some(
-                        report.failed.first().map(|failure| failure.message.clone()),
-                        |this, message| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x9da7b6))
-                                    .mb_2()
-                                    .child(message.to_string()),
-                            )
-                        },
+                            .text_color(rgb(ui::STATUS_TEXT))
+                            .child(message.to_string()),
                     )
-                })
-                .child(
-                    div()
-                        .id("close-import-report")
-                        .mt_4()
-                        .px_4()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(rgb(0x315b8f))
-                        .cursor_pointer()
-                        .child("Close")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismiss_import_report(cx);
-                        })),
-                ),
-        )
+                },
+            )
+        })
+        .child(ui::dialog_footer().mt_2().child(
+            ui::button("close-import-report", "Close", ui::ButtonVariant::Primary).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.dismiss_import_report(cx);
+                }),
+            ),
+        ));
+    ui::dialog_backdrop("import-report-backdrop")
+        .child(panel)
+        .into_any_element()
 }
 
 impl PictureBrowser {
@@ -4044,7 +4129,7 @@ impl PictureBrowser {
 
     /// Wheel zoom about the pointer, cursor-anchored: the fraction under
     /// the cursor stays put while the scale changes. Ignored during a drag.
-    fn scan_preview_wheel(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn scan_preview_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let Some((width, height)) = self.scan_preview_pixel_size() else {
             return;
         };
@@ -4172,7 +4257,7 @@ impl PictureBrowser {
                     uniform_list("import-rows", rows, cx.processor(Self::render_import_rows))
                         .flex_1()
                         .min_h_0()
-                        .track_scroll(self.import_view.import_scroll.clone())
+                        .track_scroll(&self.import_view.import_scroll)
                         .with_sizing_behavior(ListSizingBehavior::Auto);
                 div()
                     .id("scan-list")
@@ -4184,7 +4269,6 @@ impl PictureBrowser {
                     .child(list)
                     .child(self.render_scrollbar(
                         "scan-list-scrollbar",
-                        ScrollbarTarget::ImportRows,
                         &self.import_view.import_scroll,
                         cx,
                     ))
@@ -4208,27 +4292,8 @@ impl PictureBrowser {
         id: &'static str,
         label: &'static str,
         enabled: bool,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .debug_selector(move || format!("#{id}"))
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_xs()
-            .whitespace_nowrap()
-            .child(label)
-            .map(|this| {
-                if enabled {
-                    this.bg(rgb(0x30343d))
-                        .hover(|this| this.bg(rgb(0x3b4658)))
-                        .cursor_pointer()
-                } else {
-                    this.bg(rgb(0x252a33))
-                        .text_color(rgb(0x6b7686))
-                        .cursor_default()
-                }
-            })
+    ) -> gpui_kit::component::button::Button {
+        ui::button(id, label, ui::ButtonVariant::Default).disabled(!enabled)
     }
 
     fn render_scan_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4468,7 +4533,7 @@ impl PictureBrowser {
                     this.scan_drag_up(cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 this.scan_preview_wheel(event, cx);
             }));
 
@@ -4605,207 +4670,27 @@ impl PictureBrowser {
             .into_any_element()
     }
 
-    fn render_scan_dpi_combobox(&self, cx: &mut Context<Self>) -> AnyElement {
-        let panel = &self.import_view.scan_panel;
-        let resolutions: Vec<u32> = match &panel.caps {
-            ScanCapsState::Loaded(caps) => caps.resolutions.clone(),
-            _ => vec![panel.dpi],
-        };
-        let mut container = div().flex().flex_col().gap_1().child(
-            div()
-                .id("scan-dpi-button")
-                .debug_selector(|| "#scan-dpi-button".to_owned())
-                .flex()
-                .items_center()
-                .justify_between()
-                .w(px(120.0))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .bg(rgb(0x30343d))
-                .hover(|this| this.bg(rgb(0x3b4658)))
-                .cursor_pointer()
-                .child(div().truncate().child(format!("{} dpi", panel.dpi)))
-                .child(div().text_color(rgb(0x9da7b6)).child("▾"))
-                .map(|this| {
-                    if self.import_view.scan_panel.job.is_some() {
-                        this.cursor_default()
-                    } else {
-                        this.cursor_pointer()
-                    }
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.import_view.scan_panel.job.is_some() {
-                        return;
-                    }
-                    let opening = !this.import_view.scan_panel.dpi_menu_open;
-                    this.import_view.scan_panel.dpi_menu_open = opening;
-                    if opening {
-                        this.import_view.scan_panel.color_menu_open = false;
-                    }
-                    cx.notify();
-                })),
-        );
-        if panel.dpi_menu_open {
-            let options: Vec<AnyElement> = resolutions
-                .iter()
-                .enumerate()
-                .map(|(index, resolution)| {
-                    let resolution = *resolution;
-                    let is_current = resolution == panel.dpi;
-                    div()
-                        .id(("scan-dpi-option", index))
-                        .debug_selector(move || format!("#scan-dpi-option-{index}"))
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .rounded_sm()
-                        .when(is_current, |this| this.bg(rgb(0x334b6e)))
-                        .hover(|this| this.bg(rgb(0x292d36)))
-                        .cursor_pointer()
-                        .child(if is_current {
-                            format!("✓ {resolution} dpi")
-                        } else {
-                            format!("{resolution} dpi")
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.import_view.scan_panel.dpi = resolution;
-                            this.import_view.scan_panel.dpi_menu_open = false;
-                            this.settings.import_scan_dpi = resolution;
-                            if let Err(error) = config::save(&this.settings_path, &this.settings) {
-                                eprintln!("cannot save scan dpi: {error:#}");
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                })
-                .collect();
-            container = container.child(
-                div().flex().flex_col().child(
-                    div()
-                        .children(options)
-                        .bg(rgb(0x242b37))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(0x30343d)),
-                ),
-            );
-        }
-        container.into_any_element()
+    fn render_scan_dpi_combobox(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let disabled = self.import_view.scan_panel.job.is_some();
+        div()
+            .w(px(120.0))
+            .child(ui::select_field(
+                "scan-dpi-button",
+                &self.import_view.scan_dpi_select,
+                disabled,
+            ))
+            .into_any_element()
     }
 
-    fn render_scan_color_combobox(&self, cx: &mut Context<Self>) -> AnyElement {
-        const ALL: [(config::ScanColorMode, &str); 3] = [
-            (config::ScanColorMode::Rgb, "Color"),
-            (config::ScanColorMode::Gray, "Grayscale"),
-            (config::ScanColorMode::BlackAndWhite, "Black & white"),
-        ];
-        let panel = &self.import_view.scan_panel;
-        let mut container = div().flex().flex_col().gap_1().child(
-            div()
-                .id("scan-color-button")
-                .debug_selector(|| "#scan-color-button".to_owned())
-                .flex()
-                .items_center()
-                .justify_between()
-                .w(px(140.0))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .bg(rgb(0x30343d))
-                .hover(|this| this.bg(rgb(0x3b4658)))
-                .cursor_pointer()
-                .child(div().truncate().child(panel.color.label().to_owned()))
-                .child(div().text_color(rgb(0x9da7b6)).child("▾"))
-                .map(|this| {
-                    if self.import_view.scan_panel.job.is_some() {
-                        this.cursor_default()
-                    } else {
-                        this.cursor_pointer()
-                    }
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.import_view.scan_panel.job.is_some() {
-                        return;
-                    }
-                    let opening = !this.import_view.scan_panel.color_menu_open;
-                    this.import_view.scan_panel.color_menu_open = opening;
-                    if opening {
-                        this.import_view.scan_panel.dpi_menu_open = false;
-                    }
-                    cx.notify();
-                })),
-        );
-        if panel.color_menu_open {
-            let advertised = match &panel.caps {
-                ScanCapsState::Loaded(caps) if !caps.color_modes.is_empty() => {
-                    Some(&caps.color_modes)
-                }
-                _ => None,
-            };
-            let choices: Vec<(config::ScanColorMode, &str)> = ALL
-                .iter()
-                .copied()
-                .filter(|(mode, _)| {
-                    advertised.is_none_or(|modes| {
-                        modes
-                            .iter()
-                            .any(|supported| supported == mode.to_escl().as_str())
-                    })
-                })
-                .collect();
-            let choices = if choices.is_empty() {
-                ALL.to_vec()
-            } else {
-                choices
-            };
-            container =
-                container.child(
-                    div().flex().flex_col().child(
-                        div()
-                            .children(choices.into_iter().enumerate().map(
-                                |(index, (mode, label))| {
-                                    let is_current = mode == panel.color;
-                                    div()
-                                        .id(("scan-color-option", index))
-                                        .debug_selector(move || {
-                                            format!("#scan-color-option-{index}")
-                                        })
-                                        .px_2()
-                                        .py_1()
-                                        .text_xs()
-                                        .rounded_sm()
-                                        .when(is_current, |this| this.bg(rgb(0x334b6e)))
-                                        .hover(|this| this.bg(rgb(0x292d36)))
-                                        .cursor_pointer()
-                                        .child(if is_current {
-                                            format!("✓ {label}")
-                                        } else {
-                                            label.to_owned()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.import_view.scan_panel.color = mode;
-                                            this.import_view.scan_panel.color_menu_open = false;
-                                            this.settings.import_scan_color = mode;
-                                            if let Err(error) =
-                                                config::save(&this.settings_path, &this.settings)
-                                            {
-                                                eprintln!("cannot save scan color mode: {error:#}");
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .into_any_element()
-                                },
-                            ))
-                            .bg(rgb(0x242b37))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(0x30343d)),
-                    ),
-                );
-        }
-        container.into_any_element()
+    fn render_scan_color_combobox(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let disabled = self.import_view.scan_panel.job.is_some();
+        div()
+            .w(px(140.0))
+            .child(ui::select_field(
+                "scan-color-button",
+                &self.import_view.scan_color_select,
+                disabled,
+            ))
+            .into_any_element()
     }
 }

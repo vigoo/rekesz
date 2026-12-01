@@ -24,6 +24,7 @@ pub struct DecodedPreview {
 pub struct PreviewCache {
     entries: HashMap<(PathBuf, RenderIdentity, RenderVariant), PreviewState>,
     last_used: HashMap<(PathBuf, RenderIdentity, RenderVariant), u64>,
+    evicted_images: Vec<Arc<RenderImage>>,
     capacity: usize,
     next_request: RequestId,
     access_clock: u64,
@@ -44,9 +45,23 @@ impl PreviewCache {
         Self {
             entries: HashMap::new(),
             last_used: HashMap::new(),
+            evicted_images: Vec::new(),
             capacity,
             next_request: 0,
             access_clock: 0,
+        }
+    }
+
+    /// Drains GPU [`RenderImage`] handles that were evicted, replaced, or
+    /// cleared since the last drain so the window can release their GPU atlas
+    /// textures via `window.drop_image(...)`.
+    pub fn take_evicted_images(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted_images)
+    }
+
+    fn record_evicted(&mut self, state: PreviewState) {
+        if let PreviewState::Loaded(preview) = state {
+            self.evicted_images.push(Arc::clone(&preview.image));
         }
     }
 
@@ -93,7 +108,10 @@ impl PreviewCache {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        let removed: Vec<PreviewState> = self.entries.drain().map(|(_, state)| state).collect();
+        for state in removed {
+            self.record_evicted(state);
+        }
         self.last_used.clear();
     }
 
@@ -159,7 +177,9 @@ impl PreviewCache {
             self.state_for_variant(path, identity, variant),
             PreviewState::Loaded(_)
         ) {
-            self.entries.remove(&key);
+            if let Some(old) = self.entries.remove(&key) {
+                self.record_evicted(old);
+            }
             self.last_used.remove(&key);
         }
         if !matches!(
@@ -251,7 +271,9 @@ impl PreviewCache {
         }
         let key = (path.to_path_buf(), identity, variant);
         let is_terminal = matches!(result, PreviewState::Loaded(_) | PreviewState::Error(_));
-        self.entries.insert(key.clone(), result);
+        if let Some(old) = self.entries.insert(key.clone(), result) {
+            self.record_evicted(old);
+        }
         if is_terminal {
             self.evict_over_capacity();
         } else {
@@ -324,7 +346,9 @@ impl PreviewCache {
                 .min_by_key(|(id, _)| self.last_used.get(*id).copied().unwrap_or(0))
                 .map(|(id, _)| id.clone());
             if let Some(evicted) = evicted {
-                self.entries.remove(&evicted);
+                if let Some(old) = self.entries.remove(&evicted) {
+                    self.record_evicted(old);
+                }
                 self.last_used.remove(&evicted);
             }
         }

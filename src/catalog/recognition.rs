@@ -28,7 +28,7 @@ pub const PROTOTYPE_ALGORITHM_VERSION: i64 = 1;
 pub const ANN_INDEX_VERSION: i64 = 1;
 pub const PRODUCTION_SFACE_MODEL_ID: &str = "sface-2021dec";
 pub const PRODUCTION_SFACE_POLICY_DIGEST: &str =
-    "9e1218b2c771d4767db94fb9062e5d2a22bedfa4b8d32de0824caf698c2f8802";
+    "f1f5a806cb3d2d3c7c96f0b4f2aebc2bce9c933f8ca833c5bb38d45a98aa722d";
 const PRODUCTION_SFACE_MODEL_DIGEST: &str =
     "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 const PRODUCTION_SFACE_POLICY: &[u8] =
@@ -224,9 +224,9 @@ fn validate_calibration_report(report: &CalibrationReport, license: &PolicyLicen
         || data.corpus_provenance_sha256
             != "119d83ca04a64beab77799daa79396474a34d5a2a2dbb19a188e1e818b1926da"
         || data.dependency_lock_sha256
-            != "3d1b406457666e63f140d663f033c7e56b23937c5689cab95b7cf395bec0b328"
+            != "9ad320579aa345c4cb646a73b209a51d8b75a428ea68782c644f3c030523ea15"
         || data.generator_spec_sha256
-            != "3caef5c5876178be9e5c0e96c4e3dca65f4d595a09f6b19f51b8d1afe9905ade"
+            != "9e791595251662b0e5d3daf3c1d7a8f236067b375e35fc1158df49a895cf5139"
         || data.identity_count != 20
         || data.calibration_queries != 28
         || data.query_count != 16
