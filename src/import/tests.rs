@@ -651,3 +651,115 @@ fn staged_copies_import_through_the_path_source() {
     );
     assert_eq!(report.copied_files, 1);
 }
+
+#[test]
+fn import_scan_index_and_copy_respect_broker_disk_io_and_cancel_cleanly() {
+    use super::duplicates::BuildError;
+    use super::{run_import_with_broker, scan_source_with_broker};
+    use crate::scheduler::{ResourceBroker, ResourceKind, TaskPriority};
+    use std::time::Instant;
+
+    let source = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let photo = source.path().join("IMG_0001.JPG");
+    std::fs::write(&photo, b"jpeg-bytes").unwrap();
+
+    let broker = ResourceBroker::new(1, 1, 1);
+    let held_disk = broker
+        .acquire(
+            ResourceKind::DiskIo,
+            TaskPriority::Interactive,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+    // 1. LibraryIndex::build_with_broker waits on DiskIo and cancels cleanly.
+    let cancel_index = Arc::new(AtomicBool::new(false));
+    let index_thread = {
+        let root = source.path().to_path_buf();
+        let broker = broker.clone();
+        let cancel = Arc::clone(&cancel_index);
+        std::thread::spawn(move || {
+            LibraryIndex::build_with_broker(&root, Some(&broker), &cancel, &mut |_| {})
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "index build did not wait on DiskIo"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cancel_index.store(true, Ordering::Release);
+    assert!(matches!(
+        index_thread.join().unwrap(),
+        Err(BuildError::Cancelled)
+    ));
+
+    // 2. scan_source_with_broker waits on DiskIo and cancels cleanly.
+    let cancel_scan = Arc::new(AtomicBool::new(false));
+    let scan_thread = {
+        let root = SourceBacking::Path(source.path().to_path_buf());
+        let broker = broker.clone();
+        let cancel = Arc::clone(&cancel_scan);
+        std::thread::spawn(move || {
+            scan_source_with_broker(
+                &PathSource,
+                &root,
+                RawJpegPreference::Raw,
+                Some(&broker),
+                &cancel,
+                &mut |_| {},
+            )
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "source scan did not wait on DiskIo"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cancel_scan.store(true, Ordering::Release);
+    assert!(matches!(
+        scan_thread.join().unwrap(),
+        Err(ScanError::Cancelled)
+    ));
+
+    // 3. run_import_with_broker waits on DiskIo and finishes once released.
+    let plan = ImportPlan {
+        library_root: library.path().to_path_buf(),
+        destination_base: library.path().to_path_buf(),
+        photos: vec![file_photo("", photo, "IMG_0001.JPG", 10)],
+        preset: DestinationPreset::KeepFileNames,
+    };
+    let progress = Arc::new(std::sync::Mutex::new(ImportProgress::default()));
+    let import_thread = {
+        let broker = broker.clone();
+        let progress = Arc::clone(&progress);
+        std::thread::spawn(move || {
+            run_import_with_broker(
+                &plan,
+                &PathSource,
+                Some(&broker),
+                progress,
+                &AtomicBool::new(false),
+            )
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "import copy did not wait on DiskIo"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(held_disk);
+    let ImportStatus::Completed(report) = import_thread.join().unwrap() else {
+        panic!("import must complete once DiskIo permit is released");
+    };
+    assert_eq!(report.copied_files, 1);
+}

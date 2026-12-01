@@ -122,7 +122,9 @@ impl PictureBrowser {
         let snapshot = self.selections.get(&directory).cloned().unwrap_or_default();
         let root = self.model.node(self.model.root()).path.to_path_buf();
         let directory_for_save = directory.clone();
+        let admission = self.maintenance_admission.clone();
         let saving = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
             catalog::selections::save_album_selections(&root, &directory_for_save, &snapshot)
         });
         cx.spawn(async move |this, cx| {

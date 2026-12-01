@@ -91,6 +91,17 @@ pub fn scan_source(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<ScanOutcome, ScanError> {
+    scan_source_with_broker(access, root, preference, None, cancel, progress)
+}
+
+pub fn scan_source_with_broker(
+    access: &dyn SourceAccess,
+    root: &SourceBacking,
+    preference: RawJpegPreference,
+    broker: Option<&crate::scheduler::ResourceBroker>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(ScanProgress),
+) -> Result<ScanOutcome, ScanError> {
     let mut photos = Vec::new();
     let mut skipped_directories = 0_usize;
     let mut truncated = false;
@@ -107,11 +118,27 @@ pub fn scan_source(
             truncated = true;
             continue;
         }
-        let entries = match access.list_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => {
-                skipped_directories += 1;
-                continue;
+        let entries = {
+            let _disk_permit = if matches!(directory, SourceBacking::Path(_))
+                && let Some(broker) = broker
+            {
+                let Some(permit) = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::Visible,
+                    cancel,
+                ) else {
+                    return Err(ScanError::Cancelled);
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            match access.list_dir(&directory) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    skipped_directories += 1;
+                    continue;
+                }
             }
         };
         let mut files = Vec::new();
@@ -305,6 +332,16 @@ pub fn run_import(
     progress: Arc<std::sync::Mutex<ImportProgress>>,
     cancel: &AtomicBool,
 ) -> ImportStatus {
+    run_import_with_broker(plan, access, None, progress, cancel)
+}
+
+pub fn run_import_with_broker(
+    plan: &ImportPlan,
+    access: &dyn SourceAccess,
+    broker: Option<&crate::scheduler::ResourceBroker>,
+    progress: Arc<std::sync::Mutex<ImportProgress>>,
+    cancel: &AtomicBool,
+) -> ImportStatus {
     let total_files = plan
         .photos
         .iter()
@@ -357,9 +394,40 @@ pub fn run_import(
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let date = destination::capture_date(&photo.primary);
+        let date = {
+            let _disk_permit = if matches!(photo.primary.backing, SourceBacking::Path(_))
+                && let Some(broker) = broker
+            {
+                let Some(permit) = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::UserBatch,
+                    cancel,
+                ) else {
+                    break;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            destination::capture_date(&photo.primary)
+        };
         let directory = destination_base.join(plan.preset.directory_for(date));
-        if let Err(error) = std::fs::create_dir_all(&directory) {
+        let create_result = {
+            let _disk_permit = if let Some(broker) = broker {
+                let Some(permit) = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::UserBatch,
+                    cancel,
+                ) else {
+                    break;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            std::fs::create_dir_all(&directory)
+        };
+        if let Err(error) = create_result {
             let message = format!("cannot create {}: {error}", directory.display());
             record_failure(&mut report, &photo.primary, &progress, &message);
             if let Some(companion) = &photo.companion {
@@ -397,6 +465,22 @@ pub fn run_import(
             if cancel.load(Ordering::Acquire) {
                 break;
             }
+            // Only hold local DiskIo across path-backed copies; slow USB
+            // MTP/PTP reads should not pin local DiskIo permits.
+            let _disk_permit = if matches!(file.backing, SourceBacking::Path(_))
+                && let Some(broker) = broker
+            {
+                let Some(permit) = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::UserBatch,
+                    cancel,
+                ) else {
+                    break;
+                };
+                Some(permit)
+            } else {
+                None
+            };
             copy_one(
                 file,
                 &directory,

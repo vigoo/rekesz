@@ -513,6 +513,33 @@ pub fn render_map(
     online_access: Option<super::OnlineMapAccess>,
     cancelled: impl Fn() -> bool + Sync,
 ) -> Result<RenderedMap, String> {
+    render_map_with_broker(
+        width,
+        height,
+        camera,
+        cache_path,
+        cache_capacity,
+        online_access,
+        None,
+        None,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_map_with_broker(
+    width: u32,
+    height: u32,
+    camera: Camera,
+    cache_path: PathBuf,
+    cache_capacity: u64,
+    online_access: Option<super::OnlineMapAccess>,
+    broker: Option<&crate::scheduler::ResourceBroker>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<RenderedMap, String> {
+    let fallback_cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel_flag = cancel_flag.unwrap_or(&fallback_cancel);
     let mut network = NetworkStatsSnapshot::default();
     let mut detail_tiles = 0;
     let mut detail_error = None;
@@ -540,40 +567,59 @@ pub fn render_map(
     let style = bundled_style()?;
     let mut pixmap =
         Pixmap::new(width, height).ok_or_else(|| "invalid map dimensions".to_owned())?;
-    let background = style_color(&style.background)?;
-    pixmap.fill(tiny_skia::Color::from_rgba8(
-        background[0],
-        background[1],
-        background[2],
-        background[3],
-    ));
     let projection = Projection::new(camera, width, height);
-    draw_polygons(
-        &mut pixmap,
-        cached_collection(&COUNTRIES_DATA, COUNTRIES, "countries")?,
-        &projection,
-        style_color(&style.land)?,
-    );
-    draw_polygons(
-        &mut pixmap,
-        cached_collection(&LAKES_DATA, LAKES, "lakes")?,
-        &projection,
-        style_color(&style.water)?,
-    );
-    draw_lines(
-        &mut pixmap,
-        cached_collection(&COASTLINES_DATA, COASTLINES, "coastlines")?,
-        &projection,
-        style_color(&style.coastline.color)?,
-        style.coastline.width,
-    );
-    draw_lines(
-        &mut pixmap,
-        cached_collection(&BORDERS_DATA, BORDERS, "borders")?,
-        &projection,
-        style_color(&style.boundary.color)?,
-        style.boundary.width,
-    );
+    {
+        // Hold a Cpu permit only around base-map rasterization, never across
+        // network tilejson/tile downloads.
+        let _cpu_permit = if let Some(broker) = broker {
+            let Some(permit) = broker.acquire(
+                crate::scheduler::ResourceKind::Cpu,
+                crate::scheduler::TaskPriority::Visible,
+                cancel_flag,
+            ) else {
+                return Err("map render cancelled".to_owned());
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        if cancelled() {
+            return Err("map render cancelled".to_owned());
+        }
+        let background = style_color(&style.background)?;
+        pixmap.fill(tiny_skia::Color::from_rgba8(
+            background[0],
+            background[1],
+            background[2],
+            background[3],
+        ));
+        draw_polygons(
+            &mut pixmap,
+            cached_collection(&COUNTRIES_DATA, COUNTRIES, "countries")?,
+            &projection,
+            style_color(&style.land)?,
+        );
+        draw_polygons(
+            &mut pixmap,
+            cached_collection(&LAKES_DATA, LAKES, "lakes")?,
+            &projection,
+            style_color(&style.water)?,
+        );
+        draw_lines(
+            &mut pixmap,
+            cached_collection(&COASTLINES_DATA, COASTLINES, "coastlines")?,
+            &projection,
+            style_color(&style.coastline.color)?,
+            style.coastline.width,
+        );
+        draw_lines(
+            &mut pixmap,
+            cached_collection(&BORDERS_DATA, BORDERS, "borders")?,
+            &projection,
+            style_color(&style.boundary.color)?,
+            style.boundary.width,
+        );
+    }
     if let Some(tilejson) = tile_source {
         let tiles = visible_tiles(camera, (width, height), tilejson.maxzoom);
         let resources = download_tiles(&tiles, &cancelled, |tile| {
@@ -583,6 +629,18 @@ pub fn render_map(
                     super::network::load_resource(&cache_path, cache_capacity, &url, online_access)
                 })
         })?;
+        let _cpu_permit = if let Some(broker) = broker {
+            let Some(permit) = broker.acquire(
+                crate::scheduler::ResourceKind::Cpu,
+                crate::scheduler::TaskPriority::Visible,
+                cancel_flag,
+            ) else {
+                return Err("map render cancelled".to_owned());
+            };
+            Some(permit)
+        } else {
+            None
+        };
         for (tile, resource) in resources {
             if cancelled() {
                 return Err("map render cancelled".to_owned());

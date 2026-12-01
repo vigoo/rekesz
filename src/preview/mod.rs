@@ -11,7 +11,8 @@ use image::{DynamicImage, Frame};
 use crate::rendering::pipeline::RenderPipeline as CoreRenderPipeline;
 use crate::rendering::{RenderIdentity, RenderVariant};
 
-use crate::rendering::pipeline::{RenderInvocation, RenderPriority};
+use crate::rendering::pipeline::RenderInvocation;
+use crate::scheduler::{ResourceBroker, TaskPriority};
 pub use cache::{DecodedPreview, PreviewCache, PreviewCacheStats, PreviewState};
 
 /// UI adapter around the renderer. Core execution returns a renderer-owned
@@ -22,6 +23,16 @@ pub struct PreviewRenderer {
 }
 
 impl PreviewRenderer {
+    pub fn with_broker(
+        cache_root: PathBuf,
+        broker: ResourceBroker,
+        source_cache_capacity: usize,
+    ) -> Self {
+        Self {
+            pipeline: CoreRenderPipeline::with_broker(cache_root, broker, source_cache_capacity),
+        }
+    }
+
     pub fn with_source_cache_capacity(
         cache_root: PathBuf,
         parallelism: usize,
@@ -38,8 +49,25 @@ impl PreviewRenderer {
         }
     }
 
+    pub fn broker(&self) -> &ResourceBroker {
+        self.pipeline.broker()
+    }
+
     pub fn stats(&self) -> crate::rendering::pipeline::PipelineStats {
         self.pipeline.stats()
+    }
+
+    pub fn cache_writer_snapshot(&self) -> crate::rendering::pipeline::CacheWriterSnapshot {
+        self.pipeline.cache_writer_snapshot()
+    }
+
+    pub fn has_disk_cache(
+        &self,
+        path: &std::path::Path,
+        variant: RenderVariant,
+        render_identity: RenderIdentity,
+    ) -> bool {
+        self.pipeline.has_disk_cache(path, variant, render_identity)
     }
 
     pub fn disk_cache_usage(&self) -> Result<crate::rendering::pipeline::DiskCacheUsage, String> {
@@ -68,7 +96,7 @@ impl PreviewRenderer {
                 variant,
                 render_identity: RenderIdentity::default(),
                 recipe: None,
-                priority: RenderPriority::from_interactive(interactive),
+                priority: TaskPriority::from_interactive(interactive),
                 durable_cache_write,
             },
             cancelled,
@@ -80,7 +108,19 @@ impl PreviewRenderer {
         invocation: RenderInvocation<'_>,
         cancelled: &Arc<AtomicBool>,
     ) -> PreviewState {
-        match self.pipeline.render_with_recipe(invocation, cancelled) {
+        self.render_with_recipe_promotable(invocation, None, cancelled)
+    }
+
+    pub fn render_with_recipe_promotable(
+        &self,
+        invocation: RenderInvocation<'_>,
+        promotion: Option<&crate::scheduler::PromotionCell>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> PreviewState {
+        match self
+            .pipeline
+            .render_with_recipe_promotable(invocation, promotion, cancelled)
+        {
             Ok(rendered) => match Arc::try_unwrap(rendered) {
                 Ok(owned) => {
                     let image = Arc::new(render_image_owned(owned.image));

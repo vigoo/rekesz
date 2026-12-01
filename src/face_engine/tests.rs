@@ -1309,8 +1309,12 @@ fn paused_service_leaves_durable_pending_work_and_resume_completes_it() {
     let admission = MaintenanceAdmission::new();
     admission.set_foreground_blocked(true);
     let pipeline = RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1);
-    let service =
-        FaceAnalysisService::new_with_pipeline(1, JobLimiter::new(2), admission.clone(), pipeline);
+    let service = FaceAnalysisService::new_with_pipeline(
+        1,
+        ResourceBroker::new(2, 1, 2),
+        admission.clone(),
+        pipeline,
+    );
     assert!(service.enqueue(job.clone(), 0));
     assert_eq!(service.snapshot()[0].stage, FaceAnalysisStage::Queued);
     service.set_paused(true);
@@ -1372,7 +1376,7 @@ fn production_service_bounds_and_reuses_inference_sessions_under_concurrency() {
     admission.set_foreground_blocked(true);
     let service = FaceAnalysisService::new_with_pipeline(
         2,
-        JobLimiter::new(2),
+        ResourceBroker::new(2, 1, 2),
         admission.clone(),
         RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 2, 1, 1),
     );
@@ -1454,7 +1458,7 @@ fn two_face_workers_run_inference_concurrently_within_the_widened_admission() {
     admission.set_max_active(2);
     let service = FaceAnalysisService::new_with_pipeline_and_stages(
         2,
-        JobLimiter::new(2),
+        ResourceBroker::new(2, 1, 2),
         admission,
         RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 2, 1, 1),
         FaceGpuPolicy::Off,
@@ -1520,7 +1524,7 @@ fn concurrent_service_initialization_is_controlled_and_independently_bounded() {
         let job = pending_analysis_jobs(root.path(), 1).unwrap().remove(0);
         let service = FaceAnalysisService::new_with_pipeline(
             1,
-            JobLimiter::new(2),
+            ResourceBroker::new(2, 1, 2),
             admission.clone(),
             RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1),
         );
@@ -1599,7 +1603,7 @@ fn duplicate_enqueue_never_regresses_an_active_stage_to_queued() {
     admission.set_foreground_blocked(true);
     let service = FaceAnalysisService::new_with_pipeline(
         1,
-        JobLimiter::new(2),
+        ResourceBroker::new(2, 1, 2),
         admission,
         RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1),
     );
@@ -1701,7 +1705,7 @@ fn cancellation_at_every_analysis_stage_restores_durable_pending_state() {
         let observed = Arc::new(AtomicUsize::new(0));
         let service = FaceAnalysisService::new_with_pipeline_and_stages(
             1,
-            JobLimiter::new(2),
+            ResourceBroker::new(2, 1, 2),
             MaintenanceAdmission::new(),
             RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1),
             FaceGpuPolicy::Off,
@@ -1768,7 +1772,7 @@ fn abandoned_running_job_is_reclaimed_by_a_recreated_service() {
     let job = pending_analysis_jobs(root.path(), 1).unwrap().remove(0);
     let service = FaceAnalysisService::new_with_pipeline(
         1,
-        JobLimiter::new(2),
+        ResourceBroker::new(2, 1, 2),
         MaintenanceAdmission::new(),
         RenderPipeline::with_source_cache_capacity(root.path().join("restart-cache"), 1, 1, 1),
     );
@@ -2023,7 +2027,7 @@ fn analysis_completes_while_the_shared_pipeline_is_under_render_pressure() {
     let pipeline = RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1);
     let service = FaceAnalysisService::new_with_pipeline_and_recognition(
         1,
-        JobLimiter::new(4),
+        ResourceBroker::new(4, 1, 4),
         admission.clone(),
         pipeline.clone(),
         crate::face_engine::RecognitionRefreshService::new(1, admission.clone()),
@@ -2054,9 +2058,7 @@ fn analysis_completes_while_the_shared_pipeline_is_under_render_pressure() {
                         },
                         render_identity: RenderIdentity::default(),
                         recipe: None,
-                        priority: crate::rendering::pipeline::RenderPriority::from_interactive(
-                            interactive,
-                        ),
+                        priority: crate::scheduler::TaskPriority::from_interactive(interactive),
                         durable_cache_write: false,
                     },
                     &cancelled,
@@ -2104,7 +2106,7 @@ fn analysis_completes_under_slow_background_decode_saturation() {
     let pipeline = RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1);
     let service = FaceAnalysisService::new_with_pipeline_and_recognition(
         1,
-        JobLimiter::new(4),
+        ResourceBroker::new(4, 1, 4),
         admission.clone(),
         pipeline.clone(),
         crate::face_engine::RecognitionRefreshService::new(1, admission.clone()),
@@ -2131,7 +2133,7 @@ fn analysis_completes_under_slow_background_decode_saturation() {
                             },
                             render_identity: RenderIdentity::default(),
                             recipe: None,
-                            priority: crate::rendering::pipeline::RenderPriority::Background,
+                            priority: crate::scheduler::TaskPriority::Maintenance,
                             durable_cache_write: false,
                         },
                         &cancelled,
@@ -2176,8 +2178,12 @@ fn analysis_of_the_field_reported_stuck_file_completes() {
 
     let admission = MaintenanceAdmission::new();
     let pipeline = RenderPipeline::with_source_cache_capacity(root.path().join("cache"), 1, 1, 1);
-    let service =
-        FaceAnalysisService::new_with_pipeline(1, JobLimiter::new(4), admission, pipeline);
+    let service = FaceAnalysisService::new_with_pipeline(
+        1,
+        ResourceBroker::new(4, 1, 4),
+        admission,
+        pipeline,
+    );
     assert!(service.enqueue(job, 0));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
@@ -2287,4 +2293,35 @@ fn loose_lightroom_box_reconciles_with_tight_yunet_detection_when_landmarks_are_
         conservative_reconciliation(&[&tight_yunet], &existing),
         [ReconciliationMatch::Reuse(42)]
     );
+}
+
+#[test]
+fn face_analysis_shares_single_cpu_broker_with_render_pipeline_without_deadlock() {
+    let _ort = lock_ort();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("single-slot.png");
+    RgbImage::new(64, 64).save(&source).unwrap();
+    catalog::initialize_test_catalog(root.path()).unwrap();
+    sync_analysis_inventory(root.path(), std::slice::from_ref(&source)).unwrap();
+    let job = pending_analysis_jobs(root.path(), 1).unwrap().remove(0);
+
+    // Share one 1-slot broker across both RenderPipeline and FaceAnalysisService
+    // (mirroring production wiring under `job_parallelism = 1`).
+    let broker = ResourceBroker::new(1, 1, 1);
+    let pipeline = RenderPipeline::with_broker(root.path().join("cache"), broker.clone(), 1);
+    let admission = MaintenanceAdmission::new();
+    let service = FaceAnalysisService::new_with_pipeline(1, broker.clone(), admission, pipeline);
+    assert!(service.enqueue(job, 0));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while service.stats().completed == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        service.stats().completed,
+        1,
+        "shared 1-slot Cpu broker must not self-deadlock between render_analysis and inference"
+    );
+    assert_eq!(broker.snapshot().cpu.active, 0);
+    assert_eq!(broker.snapshot().disk_io.active, 0);
 }

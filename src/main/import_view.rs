@@ -906,10 +906,24 @@ impl PictureBrowser {
         self.import_view.index_generation = self.import_view.index_generation.wrapping_add(1);
         let generation = self.import_view.index_generation;
         let root = self.settings.root.clone();
+        let broker = self.render_pipeline.broker().clone();
+        let tracked = broker.track_task(
+            crate::scheduler::TrackedTaskKind::Import,
+            "Indexing library for duplicates",
+            crate::scheduler::TaskPriority::UserBatch,
+            crate::scheduler::TrackedTaskStatus::Running,
+            Some(Arc::clone(&cancel)),
+        );
         let task = cx.background_spawn(async move {
-            import::duplicates::LibraryIndex::build(&root, &cancel, &mut |_| {})
-                .map(Arc::new)
-                .map_err(|_| ())
+            let _tracked = tracked;
+            import::duplicates::LibraryIndex::build_with_broker(
+                &root,
+                Some(&broker),
+                &cancel,
+                &mut |_| {},
+            )
+            .map(Arc::new)
+            .map_err(|_| ())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -961,12 +975,31 @@ impl PictureBrowser {
         let scan_progress = Arc::new(Mutex::new(import::ScanProgress::default()));
         self.import_view.scan_progress = Arc::clone(&scan_progress);
         let progress_target = Arc::clone(&scan_progress);
-        let scan = cx.background_spawn(async move {
+        let broker = self.render_pipeline.broker().clone();
+        let initial_status = if !recursive && matches!(backing, SourceBacking::Path(_)) {
+            crate::scheduler::TrackedTaskStatus::Queued
+        } else {
+            crate::scheduler::TrackedTaskStatus::Running
+        };
+        let tracked = broker.track_task(
+            crate::scheduler::TrackedTaskKind::Import,
             if recursive {
-                import::scan_source(
+                "Scanning import source (recursive)"
+            } else {
+                "Scanning import source"
+            },
+            crate::scheduler::TaskPriority::Visible,
+            initial_status,
+            Some(Arc::clone(&cancel)),
+        );
+        let scan = cx.background_spawn(async move {
+            let tracked = tracked;
+            if recursive {
+                import::scan_source_with_broker(
                     access.as_ref(),
                     &backing,
                     preference,
+                    Some(&broker),
                     &cancel,
                     &mut |progress| {
                         *progress_target.lock().expect("import scan progress lock") = progress;
@@ -995,7 +1028,31 @@ impl PictureBrowser {
                     }
                 })
             } else {
-                let entries = access.list_dir(&backing)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(import::ScanError::Cancelled);
+                }
+                let entries = {
+                    let _disk_permit = if matches!(backing, SourceBacking::Path(_)) {
+                        let Some(permit) = broker.acquire(
+                            crate::scheduler::ResourceKind::DiskIo,
+                            crate::scheduler::TaskPriority::Visible,
+                            &cancel,
+                        ) else {
+                            return Err(import::ScanError::Cancelled);
+                        };
+                        tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
+                        Some(permit)
+                    } else {
+                        None
+                    };
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(import::ScanError::Cancelled);
+                    }
+                    access.list_dir(&backing)?
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err(import::ScanError::Cancelled);
+                }
                 let mut subdirectories = Vec::new();
                 let mut files = Vec::new();
                 for entry in entries {
@@ -1377,7 +1434,13 @@ impl PictureBrowser {
         self.import_view.picker_generation = self.import_view.picker_generation.wrapping_add(1);
         let generation = self.import_view.picker_generation;
         let dir = self.import_view.picker_dir.clone();
+        let broker = self.render_pipeline.broker().clone();
         let task = cx.background_spawn(async move {
+            let _disk_permit = broker.acquire(
+                crate::scheduler::ResourceKind::DiskIo,
+                crate::scheduler::TaskPriority::Interactive,
+                &AtomicBool::new(false),
+            );
             let mut entries = Vec::new();
             if let Ok(reader) = std::fs::read_dir(&dir) {
                 for entry in reader.filter_map(|entry| entry.ok()) {
@@ -1538,8 +1601,17 @@ impl PictureBrowser {
             work_id,
         });
         self.poll_import_progress(cx);
+        let broker = self.render_pipeline.broker().clone();
+        let tracked = broker.track_task(
+            crate::scheduler::TrackedTaskKind::Import,
+            format!("Importing {} photos", plan.photos.len()),
+            crate::scheduler::TaskPriority::UserBatch,
+            crate::scheduler::TrackedTaskStatus::Running,
+            Some(Arc::clone(&cancel)),
+        );
         let run = cx.background_spawn(async move {
-            import::run_import(&plan, access.as_ref(), progress, &cancel)
+            let _tracked = tracked;
+            import::run_import_with_broker(&plan, access.as_ref(), Some(&broker), progress, &cancel)
         });
         cx.spawn(async move |this, cx| {
             let status = run.await;
@@ -4032,7 +4104,20 @@ impl PictureBrowser {
         self.import_view.scan_panel.busy_since = None;
         self.import_view.scan_panel.last_result = None;
         let timings = self.import_view.scan_panel.timings;
+        let broker = self.render_pipeline.broker().clone();
+        let tracked_label = match &kind {
+            ScanJobKind::Preview => "Scanning preview from device",
+            ScanJobKind::Scan(_) => "Scanning image from device",
+        };
+        let tracked = broker.track_task(
+            crate::scheduler::TrackedTaskKind::Import,
+            tracked_label,
+            crate::scheduler::TaskPriority::Visible,
+            crate::scheduler::TrackedTaskStatus::Running,
+            Some(Arc::clone(&cancel)),
+        );
         let task = cx.background_spawn(async move {
+            let tracked = tracked;
             let client = match sources::scanner::escl::EsclClient::new(&endpoint) {
                 Ok(client) => client,
                 Err(error) => {
@@ -4059,19 +4144,34 @@ impl PictureBrowser {
             let result = match outcome {
                 Ok(bytes) => match kind {
                     ScanJobKind::Scan(_) => Ok(ScanJobOutcome::Saved(bytes)),
-                    ScanJobKind::Preview => match image::open(&destination) {
-                        Ok(decoded) => {
-                            let (width, height) = (decoded.width(), decoded.height());
-                            Ok(ScanJobOutcome::Preview(
-                                Arc::new(crate::preview::render_image(&decoded)),
-                                width,
-                                height,
-                            ))
+                    ScanJobKind::Preview => {
+                        tracked.set_status(crate::scheduler::TrackedTaskStatus::Queued);
+                        match broker.acquire(
+                            crate::scheduler::ResourceKind::Cpu,
+                            crate::scheduler::TaskPriority::Visible,
+                            &cancel,
+                        ) {
+                            None => Err(sources::scanner::escl::ScanJobError::Canceled),
+                            Some(_cpu_permit) => {
+                                tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
+                                match image::open(&destination) {
+                                    Ok(decoded) => {
+                                        let (width, height) = (decoded.width(), decoded.height());
+                                        Ok(ScanJobOutcome::Preview(
+                                            Arc::new(crate::preview::render_image(&decoded)),
+                                            width,
+                                            height,
+                                        ))
+                                    }
+                                    Err(error) => {
+                                        Err(sources::scanner::escl::ScanJobError::Failed(format!(
+                                            "cannot decode the preview: {error}"
+                                        )))
+                                    }
+                                }
+                            }
                         }
-                        Err(error) => Err(sources::scanner::escl::ScanJobError::Failed(format!(
-                            "cannot decode the preview: {error}"
-                        ))),
-                    },
+                    }
                 },
                 Err(error) => Err(error),
             };

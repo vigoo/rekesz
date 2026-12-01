@@ -332,7 +332,24 @@ impl PictureBrowser {
         let work = self
             .work
             .start(format!("Checking {}…", path_display_name(&album)));
+        let admission = self.maintenance_admission.clone();
+        let broker = self.render_pipeline.broker().clone();
+        let tracked = broker.track_task(
+            crate::scheduler::TrackedTaskKind::AlbumMove,
+            format!("Checking {}", path_display_name(&album)),
+            crate::scheduler::TaskPriority::Interactive,
+            crate::scheduler::TrackedTaskStatus::Queued,
+            None,
+        );
         let checking = cx.background_executor().spawn(async move {
+            let _tracked = tracked;
+            let _foreground = admission.begin_foreground_activity();
+            let _disk_permit = broker.acquire(
+                crate::scheduler::ResourceKind::DiskIo,
+                crate::scheduler::TaskPriority::Interactive,
+                &AtomicBool::new(false),
+            );
+            _tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
             // The engine finishes interrupted moves of other albums on the
             // way. They are committed by the time it answers, whatever the
             // answer is: the browser has to follow them.
@@ -458,6 +475,8 @@ impl PictureBrowser {
         let moving_parent = new_parent.clone();
         let report_root = root.clone();
         let progress = self.album_move.progress.clone();
+        let admission = self.maintenance_admission.clone();
+        let broker = self.render_pipeline.broker().clone();
         cx.spawn(async move |this, cx| {
             let mut waited = Duration::ZERO;
             while this
@@ -495,7 +514,22 @@ impl PictureBrowser {
                 cx.notify();
             })
             .ok();
+            let moving_label = format!("Moving {}", path_display_name(&moving_album));
             let moving = cx.background_executor().spawn(async move {
+                let tracked = broker.track_task(
+                    crate::scheduler::TrackedTaskKind::AlbumMove,
+                    moving_label,
+                    crate::scheduler::TaskPriority::Interactive,
+                    crate::scheduler::TrackedTaskStatus::Queued,
+                    None,
+                );
+                let _foreground = admission.begin_foreground_activity();
+                let _disk_permit = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::Interactive,
+                    &AtomicBool::new(false),
+                );
+                tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
                 let mut recovered = Vec::new();
                 let moved = album_move::perform_reporting(
                     &root,
@@ -1105,6 +1139,8 @@ impl PictureBrowser {
         let renaming_album = album.clone();
         let renaming_name = name.clone();
         let progress = self.album_move.progress.clone();
+        let admission = self.maintenance_admission.clone();
+        let broker = self.render_pipeline.broker().clone();
         cx.spawn(async move |this, cx| {
             let mut waited = Duration::ZERO;
             while this
@@ -1139,7 +1175,22 @@ impl PictureBrowser {
                 cx.notify();
             })
             .ok();
+            let renaming_label = format!("Renaming {}", path_display_name(&renaming_album));
             let renaming = cx.background_executor().spawn(async move {
+                let tracked = broker.track_task(
+                    crate::scheduler::TrackedTaskKind::AlbumMove,
+                    renaming_label,
+                    crate::scheduler::TaskPriority::Interactive,
+                    crate::scheduler::TrackedTaskStatus::Queued,
+                    None,
+                );
+                let _foreground = admission.begin_foreground_activity();
+                let _disk_permit = broker.acquire(
+                    crate::scheduler::ResourceKind::DiskIo,
+                    crate::scheduler::TaskPriority::Interactive,
+                    &AtomicBool::new(false),
+                );
+                tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
                 let mut recovered = Vec::new();
                 let renamed = album_move::rename_reporting(
                     &root,

@@ -1,39 +1,31 @@
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use crate::{
-    jobs::JobLimiter,
     metadata::{GeoCoordinate, ImageOrderingMetadata},
     rendering::{RenderMetadata, RenderVariant},
+    scheduler::{PromotionCell, ResourceBroker, ResourceKind, TaskPriority},
 };
 
 pub type RequestId = u64;
 
-/// A small, independent permit pool for directory and metadata filesystem I/O.
-/// It prevents rapid tree expansion from consuming render-worker capacity or
-/// issuing an unbounded number of concurrent filesystem walks.
+type PendingScans = HashMap<PathBuf, Vec<(u64, PromotionCell)>>;
+
+/// Coordinates directory filesystem scans on the shared [`ResourceBroker`]
+/// `DiskIo` pool while supporting in-queue promotion when a queued background
+/// directory is selected by the user.
 #[derive(Clone)]
 pub struct DirectoryScanner {
-    permits: Arc<(Mutex<ScannerState>, Condvar)>,
-    capacity: usize,
-    limiter: JobLimiter,
-}
-
-struct ScannerState {
-    available: usize,
-    next_sequence: u64,
-    waiters: HashMap<u64, ScanWaiter>,
-}
-
-struct ScanWaiter {
-    path: PathBuf,
-    priority: DirectoryScanPriority,
-    sequence: u64,
+    broker: ResourceBroker,
+    pending: Arc<Mutex<PendingScans>>,
+    next_id: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -42,47 +34,139 @@ pub enum DirectoryScanPriority {
     Interactive,
 }
 
-struct DirectoryPermit<'a> {
-    scanner: &'a DirectoryScanner,
+impl DirectoryScanPriority {
+    pub const fn as_task_priority(self) -> TaskPriority {
+        match self {
+            Self::Interactive => TaskPriority::Interactive,
+            Self::Background => TaskPriority::Speculative,
+        }
+    }
 }
 
-impl Drop for DirectoryPermit<'_> {
+/// A directory scan registered for in-flight priority promotion before being
+/// dispatched onto a background worker thread.
+pub struct PreparedScan {
+    broker: ResourceBroker,
+    pending: Arc<Mutex<PendingScans>>,
+    path: PathBuf,
+    id: u64,
+    cell: PromotionCell,
+}
+
+impl Drop for PreparedScan {
     fn drop(&mut self) {
-        let (lock, wake) = &*self.scanner.permits;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.available = (state.available + 1).min(self.scanner.capacity);
-        wake.notify_all();
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entries) = pending.get_mut(&self.path) {
+            entries.retain(|(entry_id, _)| *entry_id != self.id);
+            if entries.is_empty() {
+                pending.remove(&self.path);
+            }
+        }
+    }
+}
+
+impl PreparedScan {
+    /// Executes the prepared scan on the shared `DiskIo` pool and returns both
+    /// the listing and the highest effective priority observed before or during
+    /// the scan (so promotions that arrive while `scan_directory` is running
+    /// propagate to subsequent metadata loading and foreground gating).
+    pub fn run(
+        self,
+        pair_preference: RawJpegPreference,
+    ) -> Result<(DirectoryScan, DirectoryScanPriority), io::Error> {
+        let cancellation = AtomicBool::new(false);
+        self.run_cancellable(pair_preference, &cancellation, |_| {})
+    }
+
+    /// Executes the prepared scan on the shared `DiskIo` pool, aborting with
+    /// [`io::ErrorKind::Interrupted`] if `cancelled` becomes true while waiting
+    /// for a permit, and invoking `on_admitted` once the permit is granted.
+    pub fn run_cancellable(
+        self,
+        pair_preference: RawJpegPreference,
+        cancelled: &AtomicBool,
+        on_admitted: impl FnOnce(DirectoryScanPriority),
+    ) -> Result<(DirectoryScan, DirectoryScanPriority), io::Error> {
+        let Some((_permit, acquired_priority)) =
+            self.broker
+                .acquire_promotable(ResourceKind::DiskIo, self.cell.clone(), cancelled)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "directory scan cancelled",
+            ));
+        };
+        let admitted_priority = if acquired_priority.max(self.cell.get()).is_foreground() {
+            DirectoryScanPriority::Interactive
+        } else {
+            DirectoryScanPriority::Background
+        };
+        on_admitted(admitted_priority);
+        let scan = scan_directory(&self.path, pair_preference)?;
+        let effective_task_priority = acquired_priority.max(self.cell.get());
+        let effective = if effective_task_priority.is_foreground() {
+            DirectoryScanPriority::Interactive
+        } else {
+            DirectoryScanPriority::Background
+        };
+        Ok((scan, effective))
     }
 }
 
 impl DirectoryScanner {
-    pub fn new(capacity: usize, limiter: JobLimiter) -> Self {
+    pub fn new(broker: ResourceBroker) -> Self {
         Self {
-            permits: Arc::new((
-                Mutex::new(ScannerState {
-                    available: capacity.max(1),
-                    next_sequence: 0,
-                    waiters: HashMap::new(),
-                }),
-                Condvar::new(),
-            )),
-            capacity: capacity.max(1),
-            limiter,
+            broker,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Synchronously registers a scan so [`Self::promote`] calls arriving
+    /// before the background worker starts (or while the filesystem read is in
+    /// progress) are never lost.
+    pub fn prepare_scan(&self, path: PathBuf, priority: DirectoryScanPriority) -> PreparedScan {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cell = PromotionCell::new(priority.as_task_priority());
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending
+                .entry(path.clone())
+                .or_default()
+                .push((id, cell.clone()));
+        }
+        PreparedScan {
+            broker: self.broker.clone(),
+            pending: Arc::clone(&self.pending),
+            path,
+            id,
+            cell,
         }
     }
 
     pub fn promote(&self, path: &Path, priority: DirectoryScanPriority) {
-        let (lock, wake) = &*self.permits;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut promoted = false;
-        for waiter in state.waiters.values_mut() {
-            if waiter.path == path {
-                waiter.priority = waiter.priority.max(priority);
-                promoted = true;
-            }
-        }
+        let target = priority.as_task_priority();
+        let promoted = {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.get(path).is_some_and(|entries| {
+                let mut changed = false;
+                for (_, cell) in entries {
+                    changed |= cell.promote(target);
+                }
+                changed
+            })
+        };
         if promoted {
-            wake.notify_all();
+            self.broker.notify_pool(ResourceKind::DiskIo);
         }
     }
 
@@ -96,70 +180,29 @@ impl DirectoryScanner {
             .map(|(scan, _)| scan)
     }
 
+    pub fn scan_cancellable(
+        &self,
+        path: &Path,
+        pair_preference: RawJpegPreference,
+        priority: DirectoryScanPriority,
+        cancelled: &AtomicBool,
+    ) -> Result<DirectoryScan, io::Error> {
+        self.prepare_scan(path.to_path_buf(), priority)
+            .run_cancellable(pair_preference, cancelled, |_| {})
+            .map(|(scan, _)| scan)
+    }
+
     /// Scans `path` and returns the effective priority at which the scan was
-    /// admitted (reflecting any [`Self::promote`] that occurred while queued).
+    /// admitted or promoted (reflecting any [`Self::promote`] that occurred
+    /// before or during execution).
     pub fn scan_with_priority(
         &self,
         path: &Path,
         pair_preference: RawJpegPreference,
         priority: DirectoryScanPriority,
     ) -> Result<(DirectoryScan, DirectoryScanPriority), io::Error> {
-        let (lock, wake) = &*self.permits;
-        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sequence = state.next_sequence;
-        state.next_sequence += 1;
-        state.waiters.insert(
-            sequence,
-            ScanWaiter {
-                path: path.to_path_buf(),
-                priority,
-                sequence,
-            },
-        );
-        let effective_priority = loop {
-            let next = state
-                .waiters
-                .iter()
-                .max_by_key(|(_, waiter)| (waiter.priority, Reverse(waiter.sequence)))
-                .map(|(seq, _)| *seq);
-            let effective_priority = state
-                .waiters
-                .get(&sequence)
-                .map(|waiter| waiter.priority)
-                .unwrap_or(priority);
-            // Keep one slot available for a newly selected directory whenever
-            // the configured capacity allows it. Already-running filesystem
-            // calls remain non-preemptible, but background expansion cannot
-            // occupy every scanner slot.
-            let has_capacity = match effective_priority {
-                DirectoryScanPriority::Interactive => state.available > 0,
-                DirectoryScanPriority::Background => {
-                    state.available > usize::from(self.capacity > 1)
-                }
-            };
-            if has_capacity && next == Some(sequence) {
-                state.waiters.remove(&sequence);
-                state.available -= 1;
-                if state.available > 0 && !state.waiters.is_empty() {
-                    wake.notify_all();
-                }
-                break effective_priority;
-            }
-            state = wake
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        };
-        drop(state);
-        let _permit = DirectoryPermit { scanner: self };
-        let cancellation = AtomicBool::new(false);
-        let _job_permit = self
-            .limiter
-            .acquire(
-                effective_priority == DirectoryScanPriority::Interactive,
-                &cancellation,
-            )
-            .expect("directory scans use a live cancellation token");
-        scan_directory(path, pair_preference).map(|scan| (scan, effective_priority))
+        self.prepare_scan(path.to_path_buf(), priority)
+            .run(pair_preference)
     }
 }
 

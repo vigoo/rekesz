@@ -75,8 +75,8 @@ use dialogs::render_lightroom_import_dialog;
 use dialogs::{cache_capacity_fraction, compute_map_cache_usage};
 use map_view::photo_count_label;
 use rekesz::{
-    album_move, catalog, config, discovery, export, face_engine, formats, import, jobs, map,
-    metadata, preview, rendering, scheduler, sources, trace, ui,
+    album_move, catalog, config, discovery, export, face_engine, formats, import, map, metadata,
+    preview, rendering, scheduler, sources, trace, ui,
 };
 
 const MAP_RENDER_OVERSCAN: u32 = 128;
@@ -103,11 +103,14 @@ use discovery::{
     DirectoryContents, DirectoryMetadataStatus, DirectoryModel, DirectoryScanPriority,
     DirectoryScanner, NodeId, RawJpegPreference,
 };
-use jobs::JobLimiter;
 use metadata::MetadataLoader;
 use preview::{PreviewCache, PreviewRenderer, PreviewState};
-use rendering::pipeline::{RenderInvocation, RenderPriority};
+use rendering::pipeline::RenderInvocation;
 use rendering::{RenderIdentity, RenderMode, RenderVariant};
+use scheduler::{
+    BrokerSnapshot, ResourceBroker, TaskPriority, TrackedTaskKind, TrackedTaskSnapshot,
+    TrackedTaskStatus,
+};
 use scheduler::{
     DemandScopeId, JobCompletion, JobDemand, JobKey, JobPriority, JobSnapshotStatus, PriorityClass,
     RenderScheduler, SchedulerSnapshot,
@@ -187,6 +190,9 @@ static PEOPLE_QUERY_TEST_DELAY: std::sync::Mutex<Option<(PathBuf, Duration)>> =
     std::sync::Mutex::new(None);
 const MAP_GALLERY_PAGE_SIZE: usize = 6;
 const IDLE_PREFETCH_DELAY: Duration = Duration::from_millis(400);
+const NEAR_OVERSCAN_SETTLE_DELAY: Duration = Duration::from_millis(160);
+const FAST_SCROLL_FLING_ROWS_PER_SEC: f32 = 25.0;
+const STEADY_SCROLL_ROWS_PER_SEC: f32 = 4.0;
 const IDLE_PREFETCH_BATCH: usize = 64;
 const IMAGE_PREFETCH_COUNT: usize = 4;
 const DEVELOP_PANEL_WIDTH: f32 = 320.0;
@@ -1205,6 +1211,8 @@ struct PictureBrowser {
     grid_demand_epoch: u64,
     grid_prediction: Option<GridPredictionState>,
     scroll_direction: i8,
+    last_grid_scroll_at: Option<std::time::Instant>,
+    grid_scroll_velocity: f32,
     idle_prefetch_batch: usize,
     prefetch_preview_variant: RenderVariant,
     focused_prefetch_epoch: u64,
@@ -1232,6 +1240,9 @@ struct PictureBrowser {
     import_view: import_view::ImportViewState,
     settings_status: Option<String>,
     job_queue_snapshot: SchedulerSnapshot,
+    broker_snapshot: BrokerSnapshot,
+    cache_writer_snapshot: rendering::pipeline::CacheWriterSnapshot,
+    tracked_tasks_snapshot: Vec<TrackedTaskSnapshot>,
     face_job_queue_snapshot: Vec<face_engine::FaceAnalysisJobSnapshot>,
     recognition_job_queue_snapshot: Vec<face_engine::RecognitionRefreshJobSnapshot>,
     summary_job_queue_snapshot: Vec<face_engine::PeopleSummaryRebuildJobSnapshot>,
@@ -1243,6 +1254,8 @@ struct PictureBrowser {
     export_dialog_focus: FocusHandle,
     export_dialog_scroll: ScrollHandle,
     export_jobs: Vec<export_view::ExportJobHandle>,
+    queued_export_jobs: VecDeque<export_view::QueuedExportJob>,
+    export_running: bool,
     next_export_job_id: u64,
     system_clipboard: Option<arboard::Clipboard>,
     metadata_loader: MetadataLoader,
@@ -1312,6 +1325,7 @@ struct PictureBrowser {
     map_render: MapRenderState,
     map_render_epoch: u64,
     map_render_generation: Arc<std::sync::atomic::AtomicU64>,
+    map_render_cancelled: Arc<AtomicBool>,
     map_render_busy: Arc<AtomicBool>,
     map_cluster_busy: Arc<AtomicBool>,
     map_render_size: (u32, u32),
@@ -1320,7 +1334,9 @@ struct PictureBrowser {
     map_drag_moved: bool,
     map_clusters: RefCell<Option<(u64, Option<map::PhotoClusters>)>>,
     map_cluster_pending_key: Cell<Option<u64>>,
+    map_cluster_epoch: Cell<u64>,
     map_cluster_generation: Arc<std::sync::atomic::AtomicU64>,
+    map_cluster_cancelled: RefCell<Arc<AtomicBool>>,
     map_network_stats: map::network::NetworkStatsSnapshot,
     map_card: Option<MapCard>,
     map_job: Option<MapJob>,
@@ -1788,6 +1804,66 @@ fn map_job_progress_label(job: &MapJob) -> String {
     }
 }
 
+fn format_slow_interactive_render(
+    path: &std::path::Path,
+    variant: RenderVariant,
+    elapsed: Duration,
+    broker: scheduler::BrokerSnapshot,
+    cache_writer: rendering::pipeline::CacheWriterSnapshot,
+    tracked_tasks: &[TrackedTaskSnapshot],
+) -> String {
+    let tasks = if tracked_tasks.is_empty() {
+        "none".to_owned()
+    } else {
+        tracked_tasks
+            .iter()
+            .take(4)
+            .map(|task| format!("{} [{}]", task.label, task.priority.label()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "slow interactive render: {} ({variant:?}) took {} · pools cpu {}/{}({}q) raw {}/{}({}q) disk {}/{}({}q) cache {}/{} · tasks: {tasks}",
+        path_display_name(path),
+        trace::secs(elapsed),
+        broker.cpu.active,
+        broker.cpu.capacity,
+        broker.cpu.waiters,
+        broker.raw_decode.active,
+        broker.raw_decode.capacity,
+        broker.raw_decode.waiters,
+        broker.disk_io.active,
+        broker.disk_io.capacity,
+        broker.disk_io.waiters,
+        cache_writer.queued,
+        cache_writer.capacity,
+    )
+}
+
+fn tracked_task_progress_label(tasks: &[TrackedTaskSnapshot]) -> Option<String> {
+    let current = tasks
+        .iter()
+        .find(|task| task.status == TrackedTaskStatus::Running && task.priority.is_foreground())
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|task| task.status == TrackedTaskStatus::Running)
+        })
+        .or_else(|| tasks.first())?;
+    let mut label = match current.status {
+        TrackedTaskStatus::Running => current.label.to_string(),
+        TrackedTaskStatus::Queued => format!("Queued: {}", current.label),
+    };
+    if tasks.len() > 1 {
+        label.push_str(&format!(" ({} more)", tasks.len() - 1));
+    }
+    Some(label)
+}
+
+const ACTIVITY_DOCK_HEIGHT: f32 = 27.0;
+const ACTIVITY_DRAWER_BOTTOM_OFFSET: f32 = 30.0;
+const ACTIVITY_DRAWER_HEIGHT: f32 = 368.0;
+
 /// The inspector section an edit name belongs to (Stage 2, mockup
 /// develop-a). Unknown names fall through to "Other" so new recipe fields
 /// always render.
@@ -2127,55 +2203,68 @@ impl PictureBrowser {
         let model = DirectoryModel::new(settings.root.clone());
         let root = model.root();
         let root_path = model.node(root).path.to_path_buf();
-        let job_limiter = JobLimiter::new(settings.job_parallelism);
-        let render_pipeline = PreviewRenderer::with_source_cache_capacity(
+        let resource_broker =
+            ResourceBroker::for_parallelism(settings.job_parallelism, settings.raw_parallelism);
+        let render_pipeline = PreviewRenderer::with_broker(
             settings.cache_root.clone(),
-            settings.job_parallelism,
-            settings.raw_parallelism,
+            resource_broker.clone(),
             settings.image_cache_size,
         );
         let metadata_loader = MetadataLoader::new(
             settings.cache_root.clone(),
             settings.job_parallelism,
-            job_limiter.clone(),
+            resource_broker.clone(),
         );
-        let render_job_limiter = job_limiter.clone();
         let scheduler_pipeline = render_pipeline.clone();
         let face_crop_disk_cache_enabled = Arc::new(AtomicBool::new(
             settings.face_crop_disk_cache == config::FaceCropDiskCachePolicy::Disk,
         ));
         let scheduler_face_crop_disk_cache = face_crop_disk_cache_enabled.clone();
-        let scheduler = RenderScheduler::new(
+        let scheduler_probe_pipeline = render_pipeline.clone();
+        let scheduler_watchdog_broker = resource_broker.clone();
+        let scheduler = RenderScheduler::new_with_promotion_and_probe(
             settings.job_parallelism,
-            Arc::new(move |key, priority, cancelled| {
-                let Some(_permit) = render_job_limiter.acquire(
-                    priority.class >= scheduler::PriorityClass::Visible,
-                    cancelled,
-                ) else {
-                    return PreviewState::Error("render cancelled".into());
-                };
-                scheduler_pipeline.render_with_recipe(
+            resource_broker.clone(),
+            Arc::new(move |key, priority, promotion, cancelled| {
+                let started = std::time::Instant::now();
+                let result = scheduler_pipeline.render_with_recipe_promotable(
                     RenderInvocation {
                         path: key.path.clone(),
                         variant: key.variant,
                         render_identity: key.render_identity,
                         recipe: key.recipe.as_deref(),
-                        priority: match priority.class {
-                            scheduler::PriorityClass::Interactive => RenderPriority::Interactive,
-                            scheduler::PriorityClass::Visible => RenderPriority::Visible,
-                            _ => RenderPriority::Background,
-                        },
+                        priority: TaskPriority::from(priority.class),
                         durable_cache_write: durable_render_cache_write(
                             scheduler_face_crop_disk_cache.as_ref(),
                             key.variant,
                             priority.class < scheduler::PriorityClass::Visible,
                         ),
                     },
+                    Some(promotion),
                     cancelled,
-                )
+                );
+                let elapsed = started.elapsed();
+                if priority.class == scheduler::PriorityClass::Interactive
+                    && elapsed >= Duration::from_millis(500)
+                    && !cancelled.load(Ordering::Acquire)
+                {
+                    trace::slow_event(&format_slow_interactive_render(
+                        &key.path,
+                        key.variant,
+                        elapsed,
+                        scheduler_watchdog_broker.snapshot(),
+                        scheduler_pipeline.cache_writer_snapshot(),
+                        &scheduler_watchdog_broker.tracked_tasks(),
+                    ));
+                }
+                result
+            }),
+            Arc::new(move |key| {
+                scheduler_probe_pipeline.has_disk_cache(&key.path, key.variant, key.render_identity)
             }),
         );
         let maintenance_admission = scheduler.maintenance_admission();
+        resource_broker.bind_maintenance_admission(&maintenance_admission);
         let face_workers = admitted_face_workers(
             sysinfo::System::new_with_specifics(
                 sysinfo::RefreshKind::nothing()
@@ -2195,7 +2284,7 @@ impl PictureBrowser {
         recognition_refresh.set_sensitivity(settings.face_recognition_sensitivity);
         let face_analysis = face_engine::FaceAnalysisService::new_with_pipeline_and_recognition(
             face_workers,
-            job_limiter.clone(),
+            resource_broker.clone(),
             maintenance_admission.clone(),
             render_pipeline.pipeline.clone(),
             recognition_refresh.clone(),
@@ -2298,10 +2387,12 @@ impl PictureBrowser {
             maintenance_throughput_expiry_scheduled: false,
             maintenance_diagnostics_throttle: RefreshThrottle::default(),
             recent_face_assets: VecDeque::new(),
-            directory_scanner: DirectoryScanner::new(settings.job_parallelism, job_limiter.clone()),
+            directory_scanner: DirectoryScanner::new(resource_broker),
             grid_demand_epoch: 0,
             grid_prediction: None,
             scroll_direction: 1,
+            last_grid_scroll_at: None,
+            grid_scroll_velocity: 0.0,
             idle_prefetch_batch: 0,
             prefetch_preview_variant: Self::raw_preview_variant(window, cx),
             focused_prefetch_epoch: 0,
@@ -2327,6 +2418,9 @@ impl PictureBrowser {
                 "Automatic face analysis is paused: insufficient memory after OS and foreground reserves."
                     .to_owned()),
             job_queue_snapshot: SchedulerSnapshot::default(),
+            broker_snapshot: BrokerSnapshot::default(),
+            cache_writer_snapshot: rendering::pipeline::CacheWriterSnapshot::default(),
+            tracked_tasks_snapshot: Vec::new(),
             face_job_queue_snapshot: Vec::new(),
             recognition_job_queue_snapshot: Vec::new(),
             summary_job_queue_snapshot: Vec::new(),
@@ -2338,6 +2432,8 @@ impl PictureBrowser {
             export_dialog_focus: cx.focus_handle(),
             export_dialog_scroll: ScrollHandle::new(),
             export_jobs: Vec::new(),
+            queued_export_jobs: VecDeque::new(),
+            export_running: false,
             next_export_job_id: 0,
             system_clipboard: None,
             metadata_loader,
@@ -2399,6 +2495,7 @@ impl PictureBrowser {
             map_render: MapRenderState::Empty,
             map_render_epoch: 0,
             map_render_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            map_render_cancelled: Arc::new(AtomicBool::new(false)),
             map_render_busy: Arc::new(AtomicBool::new(false)),
             map_cluster_busy: Arc::new(AtomicBool::new(false)),
             map_render_size: (1280, 800),
@@ -2407,7 +2504,9 @@ impl PictureBrowser {
             map_drag_moved: false,
             map_clusters: RefCell::new(None),
             map_cluster_pending_key: Cell::new(None),
+            map_cluster_epoch: Cell::new(0),
             map_cluster_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            map_cluster_cancelled: RefCell::new(Arc::new(AtomicBool::new(false))),
             map_network_stats: Default::default(),
             map_card: None,
             map_job: None,
@@ -2566,23 +2665,40 @@ impl PictureBrowser {
             .start(format!("Scanning {}…", path_display_name(&path)));
         cx.notify();
         let pair_preference = self.pair_preference;
-        let scanner = self.directory_scanner.clone();
+        let prepared_scan = self
+            .directory_scanner
+            .prepare_scan(path.to_path_buf(), priority);
         let metadata_loader = self.metadata_loader.clone();
         let admission = self.maintenance_admission.clone();
-        let mut foreground = (priority == DirectoryScanPriority::Interactive)
-            .then(|| admission.begin_foreground_activity());
+        let tracked = self.render_pipeline.broker().track_task(
+            TrackedTaskKind::DirectoryScan,
+            format!("Scanning {}", path_display_name(&path)),
+            priority.as_task_priority(),
+            TrackedTaskStatus::Queued,
+            None,
+        );
         let scan = cx.background_spawn(async move {
-            let (scan, effective_priority) =
-                scanner.scan_with_priority(&path, pair_preference, priority)?;
+            let mut foreground = (priority == DirectoryScanPriority::Interactive)
+                .then(|| admission.begin_foreground_activity());
+            let (scan, effective_priority) = prepared_scan.run_cancellable(
+                pair_preference,
+                &AtomicBool::new(false),
+                |admitted| {
+                    tracked.set_priority(admitted.as_task_priority());
+                    tracked.set_status(TrackedTaskStatus::Running);
+                },
+            )?;
+            tracked.set_priority(effective_priority.as_task_priority());
             if effective_priority == DirectoryScanPriority::Interactive && foreground.is_none() {
                 foreground = Some(admission.begin_foreground_activity());
             }
             let _foreground = foreground;
+            let _tracked = tracked;
             let (cached_metadata, missing_metadata) = metadata_loader
                 .load_cached_directory_with_priority(
                     scan.images.clone(),
                     Arc::new(AtomicBool::new(false)),
-                    effective_priority == DirectoryScanPriority::Interactive,
+                    effective_priority.as_task_priority(),
                 );
             Ok::<_, std::io::Error>((scan, cached_metadata, missing_metadata))
         });
@@ -2685,7 +2801,17 @@ impl PictureBrowser {
         cx.notify();
         let loader = self.metadata_loader.clone();
         let task_cancelled = cancelled.clone();
-        let load = cx.background_spawn(async move { loader.load_directory(paths, task_cancelled) });
+        let tracked = self.render_pipeline.broker().track_task(
+            TrackedTaskKind::Metadata,
+            format!("Reading metadata · {} photos", paths.len()),
+            TaskPriority::NearViewport,
+            TrackedTaskStatus::Running,
+            Some(cancelled.clone()),
+        );
+        let load = cx.background_spawn(async move {
+            let _tracked = tracked;
+            loader.load_directory(paths, task_cancelled)
+        });
         cx.spawn(async move |this, cx| {
             let metadata = load.await;
             this.update(cx, |this, cx| {
@@ -2874,13 +3000,27 @@ impl PictureBrowser {
         track_progress: bool,
         cx: &mut Context<Self>,
     ) {
+        let with_caching = requested
+            .into_iter()
+            .map(|(path, variant, priority)| (path, variant, priority, true))
+            .collect();
+        self.replace_render_scope_with_caching(scope, with_caching, track_progress, cx);
+    }
+
+    fn replace_render_scope_with_caching(
+        &mut self,
+        scope: DemandScopeId,
+        requested: Vec<(PathBuf, RenderVariant, JobPriority, bool)>,
+        track_progress: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut requests = HashMap::new();
         let mut demands = Vec::new();
         let mut pinned_previews = Vec::new();
         let mut pinned_raw_previews = Vec::new();
         let mut pinned_thumbnails = Vec::new();
         let recipes = self.recipes.clone().unwrap_or_default();
-        for (path, variant, priority) in requested {
+        for (path, variant, priority, cache_in_memory) in requested {
             let render_identity = self.render_identity_for(&path);
             if priority.class >= PriorityClass::Visible {
                 let cache_key = (path.clone(), render_identity, variant);
@@ -2905,9 +3045,12 @@ impl PictureBrowser {
                 }
                 continue;
             }
-            let request =
+            let request = if cache_in_memory {
                 self.cache_for_variant_mut(variant)
-                    .begin_for(&path, variant, render_identity);
+                    .begin_for(&path, variant, render_identity)
+            } else {
+                None
+            };
             let recipe = self
                 .developed
                 .then(|| recipes.get(&path))
@@ -3022,6 +3165,8 @@ impl PictureBrowser {
         self.focused_prefetch_epoch = self.focused_prefetch_epoch.wrapping_add(1);
         self.image_prefetch_epoch = self.image_prefetch_epoch.wrapping_add(1);
         self.grid_prediction = None;
+        self.last_grid_scroll_at = None;
+        self.grid_scroll_velocity = 0.0;
         self.idle_prefetch_batch = 0;
         self.scheduler.clear_scope(NEAR_GRID_SCOPE);
         self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
@@ -3086,33 +3231,17 @@ impl PictureBrowser {
         );
     }
 
-    fn update_grid_prediction(
-        &mut self,
-        visible_rows: Range<usize>,
+    fn build_near_grid_demands(
+        &self,
+        visible_rows: &Range<usize>,
         columns: usize,
         thumbnail_width: u32,
-        preview_variant: RenderVariant,
-        cx: &mut Context<Self>,
-    ) {
-        let prediction = GridPredictionState {
-            visible_rows: visible_rows.clone(),
-            columns,
-            thumbnail_width,
-            preview_variant,
-            developed: self.developed,
-        };
-        if self.grid_prediction.as_ref() == Some(&prediction) {
-            return;
+        before: usize,
+        after: usize,
+    ) -> Vec<(PathBuf, RenderVariant, JobPriority)> {
+        if before == 0 && after == 0 {
+            return Vec::new();
         }
-        if let Some(previous) = &self.grid_prediction {
-            self.scroll_direction = if visible_rows.start >= previous.visible_rows.start {
-                1
-            } else {
-                -1
-            };
-        }
-        let before = if self.scroll_direction < 0 { 3 } else { 1 };
-        let after = if self.scroll_direction > 0 { 3 } else { 1 };
         let near_start = visible_rows.start.saturating_sub(before);
         let near_end = visible_rows.end.saturating_add(after);
         let mut near = Vec::new();
@@ -3147,14 +3276,108 @@ impl PictureBrowser {
                 }),
             );
         }
+        near
+    }
+
+    fn update_grid_prediction(
+        &mut self,
+        visible_rows: Range<usize>,
+        columns: usize,
+        thumbnail_width: u32,
+        preview_variant: RenderVariant,
+        cx: &mut Context<Self>,
+    ) {
+        let prediction = GridPredictionState {
+            visible_rows: visible_rows.clone(),
+            columns,
+            thumbnail_width,
+            preview_variant,
+            developed: self.developed,
+        };
+        if self.grid_prediction.as_ref() == Some(&prediction) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(previous) = &self.grid_prediction {
+            let layout_changed = previous.columns != columns
+                || previous.thumbnail_width != thumbnail_width
+                || previous.developed != self.developed;
+            if layout_changed {
+                // Reflowing the grid changes `visible_rows.start` without the
+                // user scrolling; do not misclassify it as a fast scroll fling.
+                self.grid_scroll_velocity = 0.0;
+                self.last_grid_scroll_at = None;
+            } else {
+                let row_delta = visible_rows.start.abs_diff(previous.visible_rows.start);
+                if row_delta > 0 {
+                    self.scroll_direction = if visible_rows.start >= previous.visible_rows.start {
+                        1
+                    } else {
+                        -1
+                    };
+                    if let Some(prev_at) = self.last_grid_scroll_at {
+                        let dt = now.saturating_duration_since(prev_at);
+                        self.grid_scroll_velocity =
+                            update_scroll_velocity(self.grid_scroll_velocity, row_delta, dt);
+                    }
+                    self.last_grid_scroll_at = Some(now);
+                } else if self.last_grid_scroll_at.is_some_and(|prev_at| {
+                    now.saturating_duration_since(prev_at) >= Duration::from_millis(500)
+                }) {
+                    self.grid_scroll_velocity = 0.0;
+                    self.last_grid_scroll_at = None;
+                }
+            }
+        } else {
+            self.grid_scroll_velocity = 0.0;
+            self.last_grid_scroll_at = Some(now);
+        }
+        let (before, after) =
+            overscan_rows_for_velocity(self.grid_scroll_velocity, self.scroll_direction);
+        let near =
+            self.build_near_grid_demands(&visible_rows, columns, thumbnail_width, before, after);
         self.grid_prediction = Some(prediction);
         self.prefetch_preview_variant = preview_variant;
         self.grid_demand_epoch = self.grid_demand_epoch.wrapping_add(1);
+        let epoch = self.grid_demand_epoch;
         self.idle_prefetch_batch = 0;
         self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
         self.replace_background_scope(NEAR_GRID_SCOPE, near, cx);
-        self.schedule_idle_prefetch(self.grid_demand_epoch, cx);
+        if before == 0 && after == 0 {
+            self.schedule_near_overscan_settle(epoch, cx);
+        }
+        self.schedule_idle_prefetch(epoch, cx);
         self.schedule_focused_prefetch(cx);
+    }
+
+    fn schedule_near_overscan_settle(&self, epoch: u64, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(NEAR_OVERSCAN_SETTLE_DELAY);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| {
+                if epoch != this.grid_demand_epoch
+                    || !matches!(this.main_view, MainView::Dir(_, _))
+                    || this.directory_view_mode != DirectoryViewMode::Grid
+                {
+                    return;
+                }
+                let Some(prediction) = this.grid_prediction.clone() else {
+                    return;
+                };
+                this.grid_scroll_velocity = 0.0;
+                let (before, after) = overscan_rows_for_velocity(0.0, this.scroll_direction);
+                let near = this.build_near_grid_demands(
+                    &prediction.visible_rows,
+                    prediction.columns,
+                    prediction.thumbnail_width,
+                    before,
+                    after,
+                );
+                this.replace_background_scope(NEAR_GRID_SCOPE, near, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn schedule_idle_prefetch(&self, epoch: u64, cx: &mut Context<Self>) {
@@ -3207,18 +3430,22 @@ impl PictureBrowser {
         let thumbnail_variant = RenderVariant::Thumbnail {
             width: prediction.thumbnail_width,
         };
+        let memory_horizon = idle_prefetch_memory_horizon(self.thumbnails.stats().capacity);
+        let batch_offset = self.idle_prefetch_batch.saturating_mul(IDLE_PREFETCH_BATCH);
         let demands: Vec<_> = indices
             .into_iter()
             .enumerate()
             .map(|(rank, index)| {
+                let cache_in_memory = batch_offset.saturating_add(rank) < memory_horizon;
                 (
                     self.thumbnail_display_path(&self.selected_images()[index]),
                     thumbnail_variant,
                     JobPriority::speculative(-(rank.min(i32::MAX as usize) as i32)),
+                    cache_in_memory,
                 )
             })
             .collect();
-        self.replace_background_scope(IDLE_PREFETCH_SCOPE, demands, cx);
+        self.replace_render_scope_with_caching(IDLE_PREFETCH_SCOPE, demands, false, cx);
         self.idle_prefetch_batch += 1;
         self.schedule_idle_prefetch(epoch, cx);
     }
@@ -3596,6 +3823,8 @@ impl PictureBrowser {
         self.grid_demand_epoch = self.grid_demand_epoch.wrapping_add(1);
         self.focused_prefetch_epoch = self.focused_prefetch_epoch.wrapping_add(1);
         self.grid_prediction = None;
+        self.last_grid_scroll_at = None;
+        self.grid_scroll_velocity = 0.0;
         self.pending_grid_demand = None;
         self.clear_render_scope(GRID_SCOPE);
         self.clear_render_scope(NEAR_GRID_SCOPE);
@@ -4100,6 +4329,9 @@ impl PictureBrowser {
         self.map_render_epoch = self.map_render_epoch.wrapping_add(1);
         let epoch = self.map_render_epoch;
         self.map_render_generation.store(epoch, Ordering::Release);
+        self.map_render_cancelled.store(true, Ordering::Release);
+        let render_cancelled = Arc::new(AtomicBool::new(false));
+        self.map_render_cancelled = Arc::clone(&render_cancelled);
         if !matches!(self.map_render, MapRenderState::Loaded { .. }) {
             self.map_render = MapRenderState::Loading;
         }
@@ -4130,6 +4362,7 @@ impl PictureBrowser {
         let debounce = cx.background_executor().timer(Duration::from_millis(90));
         let retry_executor = cx.background_executor().clone();
         let render_busy = Arc::clone(&self.map_render_busy);
+        let broker = self.render_pipeline.broker().clone();
         let (running_sender, running_receiver) = futures::channel::oneshot::channel();
         let rendering = cx.background_executor().spawn(async move {
             debounce.await;
@@ -4152,13 +4385,15 @@ impl PictureBrowser {
                 return Ok(None);
             }
             let _ = running_sender.send(());
-            let rendered = map::renderer::render_map(
+            let rendered = map::renderer::render_map_with_broker(
                 render_width,
                 render_height,
                 camera,
                 cache_path,
                 cache_capacity,
                 online_access,
+                Some(&broker),
+                Some(&render_cancelled),
                 || generation.load(Ordering::Acquire) != epoch,
             )?;
             if generation.load(Ordering::Acquire) != epoch {
@@ -4240,6 +4475,15 @@ impl PictureBrowser {
             self.map_render_epoch = self.map_render_epoch.wrapping_add(1);
             self.map_render_generation
                 .store(self.map_render_epoch, Ordering::Release);
+            self.map_render_cancelled.store(true, Ordering::Release);
+            let cluster_epoch = self.map_cluster_epoch.get().wrapping_add(1);
+            self.map_cluster_epoch.set(cluster_epoch);
+            self.map_cluster_generation
+                .store(cluster_epoch, Ordering::Release);
+            self.map_cluster_pending_key.set(None);
+            self.map_cluster_cancelled
+                .borrow()
+                .store(true, Ordering::Release);
             self.map_job = None;
             self.clear_render_scope(MAP_CARD_SCOPE);
         }
@@ -4367,27 +4611,39 @@ impl PictureBrowser {
         progress.stage.store(5, Ordering::Release);
         self.face_inventory_progress = progress.clone();
         let worker_progress = progress.clone();
-        let work = cx.background_executor().spawn(async move {
-            let result =
-                admission.run_maintenance(FACE_INVENTORY_ADMISSION_RANK, &cancelled, || {
-                    maintenance_driver.inventory(
-                        &root,
-                        &hidden,
-                        pair_preference,
-                        &preferred_subtree,
-                        &recent_assets,
-                        InventoryCoordination {
-                            progress: &worker_progress,
-                            admission: &admission,
-                            cancelled: &cancelled,
-                            identity_mode,
-                        },
-                    )
-                });
-            result.unwrap_or_else(|| Err(anyhow::anyhow!("face inventory cancelled")))
-        });
+        // Run blocking `admission.run_maintenance(...)` on a dedicated OS
+        // thread instead of GPUI's background executor so it can never tie up
+        // executor threads or deadlock single-threaded tests while foreground
+        // activities are active.
+        let (inventory_tx, inventory_rx) = futures::channel::oneshot::channel();
+        std::thread::Builder::new()
+            .name("rekesz-face-inventory".into())
+            .spawn(move || {
+                let result =
+                    admission.run_maintenance(FACE_INVENTORY_ADMISSION_RANK, &cancelled, || {
+                        maintenance_driver.inventory(
+                            &root,
+                            &hidden,
+                            pair_preference,
+                            &preferred_subtree,
+                            &recent_assets,
+                            InventoryCoordination {
+                                progress: &worker_progress,
+                                admission: &admission,
+                                cancelled: &cancelled,
+                                identity_mode,
+                            },
+                        )
+                    });
+                let outcome =
+                    result.unwrap_or_else(|| Err(anyhow::anyhow!("face inventory cancelled")));
+                let _ = inventory_tx.send(outcome);
+            })
+            .expect("failed to start face inventory worker");
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let result = inventory_rx
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("face inventory worker exited")));
             this.update(cx, |this, cx| {
                 this.work.finish(work_id);
                 if !owns_inventory_progress(this.face_inventory_generation, generation) {
@@ -4738,7 +4994,9 @@ impl PictureBrowser {
             } else {
                 let cluster_root = root.clone();
                 let cluster_subtree = subtree.clone();
+                let cluster_admission = self.maintenance_admission.clone();
                 let clusters_task = cx.background_executor().spawn(async move {
+                    let _foreground = cluster_admission.begin_foreground_activity();
                     catalog::people::list_unnamed_face_clusters(
                         &cluster_root,
                         cluster_subtree.as_deref(),
@@ -4766,7 +5024,9 @@ impl PictureBrowser {
             self.people_diagnostics = None;
             self.people_unnamed_clusters.clear();
             let diagnostics_root = root.clone();
+            let diagnostics_admission = self.maintenance_admission.clone();
             let diagnostics = cx.background_executor().spawn(async move {
+                let _foreground = diagnostics_admission.begin_foreground_activity();
                 let diag = catalog::people::diagnostics(&diagnostics_root);
                 let missing = catalog::people::count_missing_assets(&diagnostics_root).unwrap_or(0);
                 (diag, missing)
@@ -4789,9 +5049,9 @@ impl PictureBrowser {
             .detach();
         }
         self.clear_render_scope(PEOPLE_SCOPE);
-        let foreground = self.maintenance_admission.begin_foreground_activity();
+        let query_admission = self.maintenance_admission.clone();
         let query = cx.background_executor().spawn(async move {
-            let _foreground = foreground;
+            let _foreground = query_admission.begin_foreground_activity();
             #[cfg(test)]
             if let Some(delay) = PEOPLE_QUERY_TEST_DELAY
                 .lock()
@@ -4916,9 +5176,11 @@ impl PictureBrowser {
 
     fn retry_failed_people_analysis(&mut self, cx: &mut Context<Self>) {
         let root = self.settings.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::retry_failed_analysis(&root) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::retry_failed_analysis(&root)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -5998,7 +6260,9 @@ impl PictureBrowser {
         let scope =
             (!self.people_whole_library).then(|| self.model.node(self.selected).path.to_path_buf());
         const TARGET_PAGE_SIZE: usize = 100;
+        let admission = self.maintenance_admission.clone();
         let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
             if !search.is_empty() {
                 let items = catalog::people::search_people_by_name(&root, &search, 100)?;
                 let total = items.len() as u64;
@@ -6093,9 +6357,11 @@ impl PictureBrowser {
         };
         self.people_merge_preview = Some(PeopleMergePreviewLoad::Loading(target));
         let root = self.settings.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::preview_people_merge(&root, source, target) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::preview_people_merge(&root, source, target)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -6215,9 +6481,9 @@ impl PictureBrowser {
             None
         };
         let root = self.settings.root.clone();
-        let foreground = self.maintenance_admission.begin_foreground_activity();
+        let admission = self.maintenance_admission.clone();
         let work = cx.background_executor().spawn(async move {
-            let _foreground = foreground;
+            let _foreground = admission.begin_foreground_activity();
             let result: anyhow::Result<(String, Option<(i64, String)>)> = match dialog {
                 PeopleOperationDialog::Name {
                     operation, input, ..
@@ -6356,7 +6622,9 @@ impl PictureBrowser {
         let root = self.settings.root.clone();
         let face_id = face_ids[0];
         self.people_operation_pending = true;
+        let admission = self.maintenance_admission.clone();
         let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
             catalog::people::choose_person_representative(&root, person_id, face_id)
         });
         cx.spawn(async move |this, cx| {
@@ -6524,9 +6792,9 @@ impl PictureBrowser {
             self.people_query_generation
         );
         let chunks = coordinate_people_decision_chunks(&decisions);
-        let foreground = self.maintenance_admission.begin_foreground_activity();
+        let admission = self.maintenance_admission.clone();
         let work = cx.background_executor().spawn(async move {
-            let _foreground = foreground;
+            let _foreground = admission.begin_foreground_activity();
             chunks
                 .into_iter()
                 .enumerate()
@@ -6684,9 +6952,11 @@ impl PictureBrowser {
         self.people_undo_pending = true;
         self.people_decision_error = None;
         let root = self.settings.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::undo_most_recent_decision_batch(&root) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::undo_most_recent_decision_batch(&root)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -7567,8 +7837,16 @@ impl PictureBrowser {
         // whole-library maintenance (Face Inventory / Face Analysis) yields
         // immediately instead of starving this user-initiated grid load.
         let foreground = self.maintenance_admission.begin_foreground_activity();
+        let tracked = self.render_pipeline.broker().track_task(
+            TrackedTaskKind::RecursiveGrid,
+            format!("Scanning subfolders of {}", path_display_name(&root)),
+            TaskPriority::Interactive,
+            TrackedTaskStatus::Running,
+            Some(cancelled.clone()),
+        );
         let loading = cx.background_executor().spawn(async move {
             let _foreground = foreground;
+            let _tracked = tracked;
             collect_recursive_images_cached(
                 &scanner,
                 &metadata_loader,
@@ -7586,8 +7864,12 @@ impl PictureBrowser {
                     let is_active = this.recursive_grid.as_ref().is_some_and(|active| {
                         active.root == node && Arc::ptr_eq(&active.cancelled, &cancelled)
                     });
-                    if !is_active || cancelled.load(Ordering::Acquire) {
+                    if !is_active {
                         cx.notify();
+                        return None;
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        this.stop_recursive_grid(cx);
                         return None;
                     }
                     let mut missing_metadata = Vec::new();
@@ -7619,19 +7901,36 @@ impl PictureBrowser {
                             "Reading metadata for {} images…",
                             missing_metadata.len()
                         ));
-                        Some((enrich_work, this.metadata_loader.clone(), missing_metadata))
+                        let enrich_tracked = this.render_pipeline.broker().track_task(
+                            TrackedTaskKind::Metadata,
+                            format!("Reading metadata for {} images", missing_metadata.len()),
+                            TaskPriority::Visible,
+                            TrackedTaskStatus::Running,
+                            Some(cancelled.clone()),
+                        );
+                        Some((
+                            enrich_work,
+                            enrich_tracked,
+                            this.metadata_loader.clone(),
+                            missing_metadata,
+                        ))
                     }
                 })
                 .ok()
                 .flatten();
 
-            let Some((enrich_work, loader, missing_metadata)) = missing_for_enrichment else {
+            let Some((enrich_work, enrich_tracked, loader, missing_metadata)) =
+                missing_for_enrichment
+            else {
                 return;
             };
             let enrich_cancelled = cancelled.clone();
             let enriched = cx
                 .background_executor()
-                .spawn(async move { loader.load_directory(missing_metadata, enrich_cancelled) })
+                .spawn(async move {
+                    let _tracked = enrich_tracked;
+                    loader.load_directory(missing_metadata, enrich_cancelled)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.work.finish(enrich_work);
@@ -8240,9 +8539,11 @@ impl PictureBrowser {
             if !self.hidden_save_in_flight {
                 self.hidden_save_in_flight = true;
                 let root = self.model.node(self.model.root()).path.to_path_buf();
-                let loading = cx
-                    .background_executor()
-                    .spawn(async move { catalog::load_hidden_subtrees(&root) });
+                let admission = self.maintenance_admission.clone();
+                let loading = cx.background_executor().spawn(async move {
+                    let _foreground = admission.begin_foreground_activity();
+                    catalog::load_hidden_subtrees(&root)
+                });
                 cx.spawn(async move |this, cx| {
                     let result = loading.await;
                     this.update(cx, |this, cx| {
@@ -8289,9 +8590,11 @@ impl PictureBrowser {
         }
         let root = self.model.node(self.model.root()).path.to_path_buf();
         self.hidden_save_in_flight = true;
-        let saving = cx
-            .background_executor()
-            .spawn(async move { catalog::save_hidden_subtrees(&root, &desired).map(|()| desired) });
+        let admission = self.maintenance_admission.clone();
+        let saving = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::save_hidden_subtrees(&root, &desired).map(|()| desired)
+        });
         cx.spawn(async move |this, cx| {
             let result = saving.await;
             this.update(cx, |this, cx| {
@@ -8751,10 +9054,12 @@ impl PictureBrowser {
             .scroll_to_item_strict(0, ScrollStrategy::Top);
         let root = self.settings.root.clone();
         let metadata_loader = self.metadata_loader.clone();
+        let admission = self.maintenance_admission.clone();
         cx.spawn(async move |this, cx| {
             let query = cx.background_executor().spawn({
                 let cancelled = cancelled.clone();
                 async move {
+                    let _foreground = admission.begin_foreground_activity();
                     catalog::people::person_confirmed_photos_cancellable(
                         &root, person_id, cancelled,
                     )
@@ -8766,14 +9071,22 @@ impl PictureBrowser {
                     return None;
                 }
                 let work = this.work.start("Loading person photos…");
-                Some((work, metadata_loader.clone(), result))
+                let tracked = this.render_pipeline.broker().track_task(
+                    TrackedTaskKind::Metadata,
+                    "Loading person photos",
+                    TaskPriority::Visible,
+                    TrackedTaskStatus::Running,
+                    None,
+                );
+                Some((work, tracked, metadata_loader.clone(), result))
             });
-            let Some((load_work, loader, result)) = load.ok().flatten() else {
+            let Some((load_work, load_tracked, loader, result)) = load.ok().flatten() else {
                 return;
             };
             let images = match result {
                 Ok(paths) => {
                     let images = cx.background_executor().spawn(async move {
+                        let _tracked = load_tracked;
                         let mut metadata = loader.load_directory(paths, cancelled);
                         discovery::sort_metadata(&mut metadata);
                         let coordinates = metadata
@@ -8868,9 +9181,11 @@ impl PictureBrowser {
 
     fn restore_ignored_face(&mut self, face_id: i64, cx: &mut Context<Self>) {
         let root = self.settings.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::restore_ignored_faces(&root, &[face_id]) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::restore_ignored_faces(&root, &[face_id])
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -8897,9 +9212,11 @@ impl PictureBrowser {
 
     fn purge_missing_people_assets(&mut self, cx: &mut Context<Self>) {
         let root = self.settings.root.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::purge_missing_assets(&root) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::purge_missing_assets(&root)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -8958,9 +9275,11 @@ impl PictureBrowser {
         self.viewer_faces_generation = self.viewer_faces_generation.wrapping_add(1);
         let generation = self.viewer_faces_generation;
         self.viewer_faces_path = Some(path.clone());
-        let work = cx
-            .background_executor()
-            .spawn(async move { catalog::people::list_asset_faces(&root, &path) });
+        let admission = self.maintenance_admission.clone();
+        let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            catalog::people::list_asset_faces(&root, &path)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -9056,7 +9375,9 @@ impl PictureBrowser {
         };
         self.viewer_draw_face_mode = false;
         let root = self.settings.root.clone();
+        let admission = self.maintenance_admission.clone();
         let work = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
             catalog::people::add_manual_face(&root, &path, canonical_bounds, None, None)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -9096,6 +9417,9 @@ impl PictureBrowser {
             this.update(cx, |this, cx| {
                 this.scheduler_refresh_scheduled = false;
                 this.job_queue_snapshot = this.scheduler.snapshot();
+                this.broker_snapshot = this.render_pipeline.broker().snapshot();
+                this.cache_writer_snapshot = this.render_pipeline.cache_writer_snapshot();
+                this.tracked_tasks_snapshot = this.render_pipeline.broker().tracked_tasks();
                 cx.notify();
             })
             .ok();
@@ -9118,6 +9442,15 @@ impl PictureBrowser {
                     let dest_name = path_display_name(&snapshot.destination);
                     let title = format!("Export to {dest_name} · {}", snapshot.format_summary);
                     let status_line = match snapshot.status {
+                        export::ExportStatus::Queued => format!(
+                            "QUEUE · 0/{} {} · waiting for active export",
+                            snapshot.total,
+                            if snapshot.total == 1 {
+                                "photo"
+                            } else {
+                                "photos"
+                            },
+                        ),
                         export::ExportStatus::Running => {
                             let current = snapshot
                                 .current_file
@@ -9159,7 +9492,10 @@ impl PictureBrowser {
                             snapshot.exported, snapshot.total
                         ),
                     };
-                    let running = snapshot.status == export::ExportStatus::Running;
+                    let running = matches!(
+                        snapshot.status,
+                        export::ExportStatus::Queued | export::ExportStatus::Running
+                    );
                     let fraction = snapshot.fraction();
                     return Some(
                         div()
@@ -9195,6 +9531,7 @@ impl PictureBrowser {
                                             .debug_selector(move || {
                                                 format!("#export-job-cancel-{job_id}")
                                             })
+                                            .tab_index(0)
                                             .flex_none()
                                             .px_2()
                                             .py_0p5()
@@ -9216,6 +9553,7 @@ impl PictureBrowser {
                                             .debug_selector(move || {
                                                 format!("#export-job-dismiss-{job_id}")
                                             })
+                                            .tab_index(0)
                                             .flex_none()
                                             .px_2()
                                             .py_0p5()
@@ -9279,29 +9617,159 @@ impl PictureBrowser {
                         div()
                             .id("map-job-queue-row")
                             .debug_selector(|| "#map-job-queue-row".to_owned())
-                            .h(px(58.0))
+                            .h(px(76.0))
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_color(rgb(0x30343d))
+                            .border_color(rgb(ui::ROW_DIVIDER))
                             .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(0xe1e5ec))
+                                    .truncate()
+                                    .text_color(rgb(ui::ROW_TITLE))
                                     .child("Visible map tiles"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .truncate()
-                                    .text_color(rgb(0x9da7b6))
-                                    .child(format!("{status} · {}", map_job.label)),
+                                    .text_color(rgb(ui::STATUS_TEXT))
+                                    .child(format!("{status} · Visible · {}", map_job.label)),
                             )
                             .into_any_element(),
                     );
                 }
-                let scheduler_index = index.saturating_sub(usize::from(self.map_job.is_some()));
+                let tracked_index = index.saturating_sub(usize::from(self.map_job.is_some()));
+                if let Some(task) = self.tracked_tasks_snapshot.get(tracked_index) {
+                    let task_id = task.id;
+                    let status = match task.status {
+                        TrackedTaskStatus::Running => "RUN",
+                        TrackedTaskStatus::Queued => "QUEUE",
+                    };
+                    let status_line = format!(
+                        "{status} · {} · {}{}",
+                        task.kind.label(),
+                        task.priority.label(),
+                        if task.cancelled { " · cancelling" } else { "" },
+                    );
+                    let foreground = task.priority.is_foreground();
+                    return Some(
+                        div()
+                            .id(("tracked-task-queue-row", task_id as usize))
+                            .debug_selector(move || format!("#tracked-task-row-{tracked_index}"))
+                            .h(px(76.0))
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(ui::ROW_DIVIDER))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(rgb(ui::ROW_TITLE))
+                                            .child(task.label.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_none()
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(if foreground {
+                                                        ui::ACCENT_SURFACE
+                                                    } else {
+                                                        ui::DEFAULT_SURFACE
+                                                    }))
+                                                    .border_1()
+                                                    .border_color(rgb(if foreground {
+                                                        ui::ACCENT_BORDER
+                                                    } else {
+                                                        ui::BORDER_STRONG
+                                                    }))
+                                                    .text_xs()
+                                                    .text_color(rgb(if foreground {
+                                                        ui::ACCENT_TEXT
+                                                    } else {
+                                                        ui::CHIP_TEXT
+                                                    }))
+                                                    .child(task.priority.label()),
+                                            )
+                                            .when(task.cancellable, |controls| {
+                                                controls.child(
+                                                    div()
+                                                        .id((
+                                                            "tracked-task-cancel",
+                                                            task_id as usize,
+                                                        ))
+                                                        .debug_selector(move || {
+                                                            format!(
+                                                                "#tracked-task-cancel-{tracked_index}"
+                                                            )
+                                                        })
+                                                        .tab_index(0)
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgb(ui::DANGER_SURFACE))
+                                                        .border_1()
+                                                        .border_color(rgb(ui::DANGER_BORDER))
+                                                        .hover(|s| s.bg(rgb(ui::DANGER_HOVER)))
+                                                        .text_xs()
+                                                        .text_color(rgb(ui::DANGER_TEXT))
+                                                        .cursor_pointer()
+                                                        .child(if task.cancelled {
+                                                            "Cancelling…"
+                                                        } else {
+                                                            "Cancel"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.render_pipeline
+                                                                    .broker()
+                                                                    .cancel_tracked_task(task_id);
+                                                                this.tracked_tasks_snapshot = this
+                                                                    .render_pipeline
+                                                                    .broker()
+                                                                    .tracked_tasks();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(rgb(ui::STATUS_TEXT))
+                                    .child(status_line),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let scheduler_index = tracked_index.saturating_sub(self.tracked_tasks_snapshot.len());
                 if scheduler_index >= self.job_queue_snapshot.jobs.len() {
                     let mut maintenance_index = scheduler_index - self.job_queue_snapshot.jobs.len();
                     if self.face_inventory_progress.stage.load(Ordering::Acquire) != 0 {
@@ -9341,6 +9809,8 @@ impl PictureBrowser {
                                                 "{} · maintenance rank {}{} · {label} · click to cancel",
                                                 if self.face_inventory_progress.stage.load(Ordering::Acquire) == 5 {
                                                     "WAITING"
+                                                } else if self.maintenance_admission.snapshot().foreground_blocked {
+                                                    "PAUSED"
                                                 } else {
                                                     "RUN"
                                                 },
@@ -9518,7 +9988,7 @@ impl PictureBrowser {
                     .into_owned();
                 let variant = format!("{:?}", job.key.variant);
                 let priority = format!(
-                    "#{index} {status} · {:?} ({:+}) · {} scope{} · seq {}{}",
+                    "#{scheduler_index} {status} · {:?} ({:+}) · {} scope{} · seq {}{}",
                     job.priority.class,
                     job.priority.rank,
                     job.scope_count,
@@ -10756,17 +11226,21 @@ fn collect_recursive_images_cached(
         {
             continue;
         }
-        let scan = scanner.scan(
+        let scan = scanner.scan_cancellable(
             &directory,
             pair_preference,
             DirectoryScanPriority::Interactive,
+            &cancelled,
         )?;
         images.extend(scan.images);
         companions.extend(scan.companions);
         pending.extend(scan.directories);
     }
-    let (mut metadata, missing) =
-        metadata_loader.load_cached_directory_with_priority(images, cancelled, true);
+    let (mut metadata, missing) = metadata_loader.load_cached_directory_with_priority(
+        images,
+        cancelled,
+        TaskPriority::Interactive,
+    );
     discovery::sort_metadata(&mut metadata);
     let coordinates = metadata
         .iter()
@@ -10816,6 +11290,51 @@ fn collect_recursive_images(
         cancelled,
     )?;
     Ok(images)
+}
+
+/// Updates smoothed grid scroll velocity (in rows/second) from the latest
+/// viewport row step. Long pauses decay velocity back to zero; sudden large
+/// jumps register immediately as a fast fling.
+fn update_scroll_velocity(previous_velocity: f32, row_delta: usize, dt: Duration) -> f32 {
+    if row_delta == 0 {
+        return previous_velocity;
+    }
+    if dt >= Duration::from_millis(500) {
+        return 0.0;
+    }
+    let instant = row_delta as f32 / dt.as_secs_f32().max(0.016);
+    if row_delta >= 8 && dt < Duration::from_millis(200) {
+        return instant.max(FAST_SCROLL_FLING_ROWS_PER_SEC);
+    }
+    0.6 * instant + 0.4 * previous_velocity
+}
+
+/// Returns `(rows_before, rows_after)` for `NEAR_GRID_SCOPE` overscan given
+/// the smoothed scroll velocity and direction:
+/// - rapid fling (`>= 25 rows/s`): `(0, 0)` so all workers serve visible tiles,
+/// - steady scroll (`>= 4 rows/s`): `5` rows ahead, `1` row behind,
+/// - slow / resting: `3` rows ahead, `1` row behind.
+fn overscan_rows_for_velocity(rows_per_sec: f32, scroll_direction: i8) -> (usize, usize) {
+    if rows_per_sec >= FAST_SCROLL_FLING_ROWS_PER_SEC {
+        return (0, 0);
+    }
+    let ahead = if rows_per_sec >= STEADY_SCROLL_ROWS_PER_SEC {
+        5
+    } else {
+        3
+    };
+    if scroll_direction < 0 {
+        (ahead, 1)
+    } else {
+        (1, ahead)
+    }
+}
+
+/// Maximum number of idle-prefetched thumbnails near the viewport that may be
+/// inserted into the in-memory GPU texture LRU; items beyond this horizon warm
+/// the persistent disk cache only so recently viewed thumbnails stay in RAM.
+fn idle_prefetch_memory_horizon(thumbnail_cache_capacity: usize) -> usize {
+    (thumbnail_cache_capacity / 2).max(16)
 }
 
 fn speculative_indices(
@@ -11068,6 +11587,9 @@ impl Render for PictureBrowser {
         }
         self.album_move_refocus(window, cx);
         self.job_queue_snapshot = self.scheduler.snapshot();
+        self.broker_snapshot = self.render_pipeline.broker().snapshot();
+        self.cache_writer_snapshot = self.render_pipeline.cache_writer_snapshot();
+        self.tracked_tasks_snapshot = self.render_pipeline.broker().tracked_tasks();
         let face_jobs = self.face_analysis.stats();
         let recognition_jobs = self.recognition_refresh.stats();
         let summary_jobs = self.people_summary_rebuild.stats();
@@ -11093,22 +11615,35 @@ impl Render for PictureBrowser {
             self.refresh_maintenance_diagnostics(cx);
             self.schedule_maintenance_throughput_expiry(cx);
         }
-        let scheduler_jobs = self
+        let active_render_jobs = self
             .job_queue_snapshot
             .jobs
             .iter()
             .filter(|job| !job.cancelled)
-            .count()
-            + face_jobs.queued
+            .count();
+        let active_maintenance_jobs = face_jobs.queued
             + face_jobs.running
             + recognition_jobs.queued
             + recognition_jobs.running
             + summary_jobs.queued
             + summary_jobs.running;
+        let dock_tracked_tasks = self
+            .tracked_tasks_snapshot
+            .iter()
+            .filter(|task| task.kind != scheduler::TrackedTaskKind::MapClustering)
+            .count();
+        let scheduler_jobs =
+            active_render_jobs + active_maintenance_jobs + self.tracked_tasks_snapshot.len();
         let running_exports = self.running_export_count();
+        let queued_exports = self.queued_export_count();
         let active_export = self.active_export_status();
         let has_export_errors = self.export_jobs.iter().any(|job| job.snapshot().failed > 0);
-        if self.show_job_queue || scheduler_jobs > 0 || self.work.active > 0 || running_exports > 0
+        if self.show_job_queue
+            || (self.show_cache_statistics && self.cache_writer_snapshot.queued > 0)
+            || scheduler_jobs > 0
+            || self.work.active > 0
+            || running_exports > 0
+            || queued_exports > 0
         {
             self.schedule_scheduler_refresh(cx);
         }
@@ -11158,10 +11693,14 @@ impl Render for PictureBrowser {
             "background permit: {}{} · waiters {} · advertised {}",
             held,
             if admission.foreground_blocked {
-                format!(
-                    " · foreground gating ({} active)",
-                    admission.foreground_activities
-                )
+                if admission.foreground_activities > 0 {
+                    format!(
+                        " · foreground gating ({} active)",
+                        admission.foreground_activities
+                    )
+                } else {
+                    " · foreground gating".to_owned()
+                }
             } else {
                 String::new()
             },
@@ -11198,23 +11737,29 @@ impl Render for PictureBrowser {
             - 29.0)
             .max(self.thumbnail_width as f32);
         // Import mode renders its own footer; the global strip's per-file
-        // render labels would only cover it up. Map renders are excluded so
-        // the dock doesn't tick in and out on every pan/zoom cycle (each map
-        // render would otherwise flash the bar and resize the canvas
-        // mid-pan).
+        // render labels would only cover it up. Map-local work (map renders,
+        // marker clustering, and map-card thumbnails) is excluded so the dock
+        // doesn't tick in and out on every pan/zoom/pin click and resize the
+        // canvas or shift the open photo card mid-interaction.
+        let dock_scheduler_jobs = if self.directory_view_mode == DirectoryViewMode::Map {
+            active_maintenance_jobs + dock_tracked_tasks
+        } else {
+            active_render_jobs + active_maintenance_jobs + dock_tracked_tasks
+        };
         let progress_active = self.directory_view_mode != DirectoryViewMode::Import
             && (self.work.active > 0
-                || scheduler_jobs > 0
+                || dock_scheduler_jobs > 0
                 || running_exports > 0
+                || queued_exports > 0
                 || has_export_errors);
         let menu_height = if USE_IN_WINDOW_MENU { 29.0 } else { 0.0 };
         // The dock bar (26px + 1px border) and the open drawer overlay the
         // workspace bottom; reserving their height keeps the map canvas
         // stable instead of re-fitting under the dock on every toggle.
         let dock_reserve = if self.show_job_queue {
-            27.0 + 296.0
+            ACTIVITY_DRAWER_BOTTOM_OFFSET + ACTIVITY_DRAWER_HEIGHT
         } else if progress_active {
-            27.0
+            ACTIVITY_DOCK_HEIGHT
         } else {
             0.0
         };
@@ -12674,15 +13219,17 @@ impl Render for PictureBrowser {
             0.35
         };
         let inventory_label = self.face_inventory_progress.label();
-        // A merely-waiting inventory (stage 5) must not mask what renders are
-        // doing; once it actually runs (stages 1-4) it wins the strip.
-        let inventory_running = self.face_inventory_progress.stage.load(Ordering::Acquire) != 5;
+        // A waiting (stage 5) or foreground-paused inventory must not mask
+        // active foreground renders in the bottom status bar.
+        let inventory_running = self.face_inventory_progress.stage.load(Ordering::Acquire) != 5
+            && !admission.foreground_blocked;
         let progress_label = active_export
             .as_ref()
             .map(|(_, _, label)| label.clone())
             .or_else(|| self.map_job.as_ref().map(map_job_progress_label))
             .or_else(|| inventory_running.then(|| inventory_label.clone()).flatten())
             .or_else(|| scheduler_progress_label(&self.job_queue_snapshot))
+            .or_else(|| tracked_task_progress_label(&self.tracked_tasks_snapshot))
             .or_else(|| (!inventory_running).then_some(inventory_label).flatten())
             .or_else(|| {
                 let diagnostics = self.people_diagnostics.as_ref().and_then(|result| {
@@ -12701,9 +13248,13 @@ impl Render for PictureBrowser {
                     .map(|s| s.completion_banner())
             })
             .unwrap_or_else(|| {
-                // Render work is in flight but no lane named it; state the
-                // actual work instead of an optimistic generic.
-                format!("Rendering images · {} in flight", self.work.active)
+                if !progress_active {
+                    "No active background jobs".to_owned()
+                } else {
+                    // Render work is in flight but no lane named it; state the
+                    // actual work instead of an optimistic generic.
+                    format!("Rendering images · {} in flight", self.work.active)
+                }
             });
         let window_title = match &self.main_view {
             MainView::Image(view) => format!("Rekesz — {}", path_display_name(&view.path)),
@@ -12776,14 +13327,65 @@ impl Render for PictureBrowser {
             .map(|dialog| people_operation_dialog(self, dialog, cx));
         // Status dock (Stage 6, mockup queue-a): one bottom line always,
         // with the expandable drawer floating above it.
+        let tracked_running = self
+            .tracked_tasks_snapshot
+            .iter()
+            .filter(|task| task.status == TrackedTaskStatus::Running)
+            .count();
+        let tracked_queued = self.tracked_tasks_snapshot.len() - tracked_running;
+        let pool_chip = |id: &'static str, selector: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || selector.to_owned())
+                .flex_none()
+                .whitespace_nowrap()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(if active {
+                    ui::ACCENT_SURFACE
+                } else {
+                    ui::DEFAULT_SURFACE
+                }))
+                .border_1()
+                .border_color(rgb(if active {
+                    ui::ACCENT_BORDER
+                } else {
+                    ui::BORDER
+                }))
+                .text_xs()
+                .text_color(rgb(if active {
+                    ui::ACCENT_TEXT
+                } else {
+                    ui::TEXT_DIM
+                }))
+                .child(label)
+        };
+        let format_pool = |name: &str, pool: scheduler::PoolSnapshot| {
+            if pool.waiters > 0 {
+                format!(
+                    "{name} {}/{} · {}q",
+                    pool.active, pool.capacity, pool.waiters
+                )
+            } else {
+                format!("{name} {}/{}", pool.active, pool.capacity)
+            }
+        };
+        let maint_pool_label = if admission.foreground_blocked {
+            "Maint gated".to_owned()
+        } else if admission.waiters > 0 {
+            format!("Maint {} · {}q", admission.active_jobs, admission.waiters)
+        } else {
+            format!("Maint {}", admission.active_jobs)
+        };
         let dock = div()
             .debug_selector(|| "#activity-dock".to_owned())
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(0x181a20))
+            .bg(rgb(ui::PANEL_SUNK))
             .border_t_1()
-            .border_color(rgb(0x30343d))
+            .border_color(rgb(ui::ROW_DIVIDER))
             .when(self.show_job_queue, |dock| {
                 dock.child(
                     div()
@@ -12791,19 +13393,19 @@ impl Render for PictureBrowser {
                         .debug_selector(|| "#activity-drawer".to_owned())
                         .absolute()
                         .right_4()
-                        .bottom(px(30.0))
+                        .bottom(px(ACTIVITY_DRAWER_BOTTOM_OFFSET))
                         .w(px(460.0))
-                        .h(px(340.0))
+                        .h(px(ACTIVITY_DRAWER_HEIGHT))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
                         .rounded_lg()
-                        .bg(rgb(0x181a20))
+                        .bg(rgb(ui::PANEL))
                         .border_1()
-                        .border_color(rgb(0x30343d))
+                        .border_color(rgb(ui::ROW_DIVIDER))
                         .occlude()
                         .shadow(vec![gpui::BoxShadow {
-                            color: gpui::rgba(0x000000aa).into(),
+                            color: gpui::rgba(ui::SCRIM).into(),
                             offset: gpui::point(px(0.0), px(6.0)),
                             blur_radius: px(18.0),
                             spread_radius: px(0.0),
@@ -12818,7 +13420,7 @@ impl Render for PictureBrowser {
                                 .gap_2()
                                 .px_3()
                                 .border_b_1()
-                                .border_color(rgb(0x30343d))
+                                .border_color(rgb(ui::ROW_DIVIDER))
                                 .child(
                                     div()
                                         .text_sm()
@@ -12836,6 +13438,7 @@ impl Render for PictureBrowser {
                                         .child(format!(
                                             "{} running · {} queued",
                                             running_exports
+                                                + tracked_running
                                                 + self.job_queue_snapshot.running
                                                 + face_jobs.running
                                                 + recognition_jobs.running
@@ -12843,7 +13446,9 @@ impl Render for PictureBrowser {
                                                 + usize::from(self.map_job.as_ref().is_some_and(
                                                     |job| job.status == MapJobStatus::Running,
                                                 )),
-                                            self.job_queue_snapshot.queued
+                                            queued_exports
+                                                + tracked_queued
+                                                + self.job_queue_snapshot.queued
                                                 + face_jobs.queued
                                                 + recognition_jobs.queued
                                                 + summary_jobs.queued
@@ -12863,7 +13468,10 @@ impl Render for PictureBrowser {
                                         .px_2()
                                         .py_1()
                                         .rounded_sm()
-                                        .bg(rgb(0x30343d))
+                                        .bg(rgb(ui::CONTROL_SURFACE))
+                                        .hover(|s| s.bg(rgb(ui::CONTROL_HOVER)))
+                                        .text_xs()
+                                        .text_color(rgb(ui::TEXT))
                                         .cursor_pointer()
                                         .child(if self.face_analysis_paused {
                                             "Resume faces"
@@ -12888,10 +13496,69 @@ impl Render for PictureBrowser {
                                         })),
                                 ),
                         )
+                        .child(
+                            div()
+                                .id("job-queue-resource-pools")
+                                .debug_selector(|| "#job-queue-resource-pools".to_owned())
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .px_3()
+                                .py_1p5()
+                                .bg(rgb(ui::PANEL_SUNK))
+                                .border_b_1()
+                                .border_color(rgb(ui::ROW_DIVIDER))
+                                .child(pool_chip(
+                                    "job-queue-pool-cpu",
+                                    "#job-queue-pool-cpu",
+                                    format_pool("CPU", self.broker_snapshot.cpu),
+                                    self.broker_snapshot.cpu.active > 0,
+                                ))
+                                .child(pool_chip(
+                                    "job-queue-pool-raw",
+                                    "#job-queue-pool-raw",
+                                    format_pool("RAW", self.broker_snapshot.raw_decode),
+                                    self.broker_snapshot.raw_decode.active > 0,
+                                ))
+                                .child(pool_chip(
+                                    "job-queue-pool-disk",
+                                    "#job-queue-pool-disk",
+                                    format_pool("Disk", self.broker_snapshot.disk_io),
+                                    self.broker_snapshot.disk_io.active > 0,
+                                ))
+                                .child(pool_chip(
+                                    "job-queue-pool-maintenance",
+                                    "#job-queue-pool-maintenance",
+                                    maint_pool_label,
+                                    admission.active_jobs > 0 || admission.foreground_blocked,
+                                ))
+                                .child(pool_chip(
+                                    "job-queue-pool-cache",
+                                    "#job-queue-pool-cache",
+                                    if self.cache_writer_snapshot.dropped > 0 {
+                                        format!(
+                                            "Cache {}/{} · {}d",
+                                            self.cache_writer_snapshot.queued,
+                                            self.cache_writer_snapshot.capacity,
+                                            self.cache_writer_snapshot.dropped,
+                                        )
+                                    } else {
+                                        format!(
+                                            "Cache {}/{}",
+                                            self.cache_writer_snapshot.queued,
+                                            self.cache_writer_snapshot.capacity,
+                                        )
+                                    },
+                                    self.cache_writer_snapshot.queued > 0,
+                                )),
+                        )
                         .child({
                             let job_count = self.export_jobs.len()
-                                + self.job_queue_snapshot.jobs.len()
                                 + usize::from(self.map_job.is_some())
+                                + self.tracked_tasks_snapshot.len()
+                                + self.job_queue_snapshot.jobs.len()
                                 + usize::from(
                                     self.face_inventory_progress.stage.load(Ordering::Acquire) != 0,
                                 )

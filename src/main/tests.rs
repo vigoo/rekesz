@@ -650,16 +650,17 @@ fn production_maintenance_driver_dispatches_durable_retry_and_reconciles_invento
         .unwrap();
     let (mut jobs, _) = driver.refill(root.path(), root.path(), &[]).unwrap();
     let job = jobs.remove(0).0;
+    let pipeline = rendering::pipeline::RenderPipeline::with_source_cache_capacity(
+        root.path().join("driver-cache"),
+        1,
+        1,
+        1,
+    );
     let service = face_engine::FaceAnalysisService::new_with_pipeline(
         1,
-        JobLimiter::new(2),
+        pipeline.broker().clone(),
         scheduler::MaintenanceAdmission::new(),
-        rendering::pipeline::RenderPipeline::with_source_cache_capacity(
-            root.path().join("driver-cache"),
-            1,
-            1,
-            1,
-        ),
+        pipeline,
     );
     assert!(service.enqueue(job, 0));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -4491,14 +4492,27 @@ fn gpui_real_large_cluster_fetches_and_paints_the_second_gallery_page(
     let (view, cx) = open_test_browser(cx, &config);
     cx.run_until_parked();
     cx.update_entity(&view, |view, cx| {
-        view.directory_view_mode = DirectoryViewMode::Map;
+        view.set_directory_view_mode(DirectoryViewMode::Map, cx);
         view.map_camera.zoom = 2.0;
         view.map_pending_fit = None;
         view.map_fit_node = None;
         cx.notify();
     });
-    cx.run_until_parked();
-    let marker = cx.debug_bounds("#map-marker-0").unwrap();
+    // Wait for initial grid thumbnail burst and map clustering to settle so
+    // the bottom activity dock does not close mid-click and shift the card.
+    let settle_deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    let marker = loop {
+        cx.run_until_parked();
+        let settled = view.read_with(&*cx, |view, _| view.work.active == 0);
+        if settled && let Some(marker) = cx.debug_bounds("#map-marker-0") {
+            break marker;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "map view did not settle with #map-marker-0"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
     cx.simulate_click(marker.center(), gpui::Modifiers::none());
     let first_page = view.read_with(&*cx, |view, _| {
         view.map_card
@@ -4863,7 +4877,7 @@ fn export_fixed_reference_renders() {
                     renderer_model: catalog::RENDERER_MODEL_VERSION,
                 },
                 recipe: Some(&entry.recipe),
-                priority: RenderPriority::Interactive,
+                priority: TaskPriority::Interactive,
                 durable_cache_write: false,
             },
             &cancelled,
@@ -5037,9 +5051,9 @@ fn recursive_grid_collects_globally_sorted_images_and_excludes_hidden_subtrees()
             .unwrap();
     }
     let cache = tempfile::tempdir().unwrap();
-    let limiter = JobLimiter::new(2);
-    let scanner = DirectoryScanner::new(2, limiter.clone());
-    let metadata_loader = MetadataLoader::new(cache.path().to_path_buf(), 2, limiter);
+    let broker = ResourceBroker::new(2, 1, 2);
+    let scanner = DirectoryScanner::new(broker.clone());
+    let metadata_loader = MetadataLoader::new(cache.path().to_path_buf(), 2, broker);
 
     let images = collect_recursive_images(
         &scanner,
@@ -5208,8 +5222,8 @@ fn benchmark_all_scheduled_jobs() {
     let directory_scan = started.elapsed();
 
     let cache = tempfile::tempdir().unwrap();
-    let limiter = JobLimiter::new(2);
-    let metadata_loader = MetadataLoader::new(cache.path().join("metadata"), 2, limiter.clone());
+    let broker = ResourceBroker::new(2, 2, 3);
+    let metadata_loader = MetadataLoader::new(cache.path().join("metadata"), 2, broker.clone());
     let started = Instant::now();
     let metadata =
         metadata_loader.load_directory(scan.images.clone(), Arc::new(AtomicBool::new(false)));
@@ -5220,24 +5234,20 @@ fn benchmark_all_scheduled_jobs() {
     let metadata_cached = started.elapsed();
     assert_eq!(metadata.len(), cached_metadata.len());
 
-    let pipeline =
-        PreviewRenderer::with_source_cache_capacity(cache.path().join("renders"), 2, 2, 8);
-    let render_limiter = limiter.clone();
+    let pipeline = PreviewRenderer::with_broker(cache.path().join("renders"), broker, 8);
     let pipeline_for_scheduler = pipeline.clone();
     let scheduler = RenderScheduler::new(
         2,
         Arc::new(move |key, priority, cancelled| {
-            let Some(_permit) = render_limiter.acquire(
-                priority.class >= scheduler::PriorityClass::Visible,
-                cancelled,
-            ) else {
-                return PreviewState::Error("cancelled".into());
-            };
-            pipeline_for_scheduler.render(
-                key.path.clone(),
-                key.variant,
-                priority.class == scheduler::PriorityClass::Interactive,
-                true,
+            pipeline_for_scheduler.render_with_recipe(
+                RenderInvocation {
+                    path: key.path.clone(),
+                    variant: key.variant,
+                    render_identity: key.render_identity,
+                    recipe: key.recipe.as_deref(),
+                    priority: TaskPriority::from(priority.class),
+                    durable_cache_write: true,
+                },
                 cancelled,
             )
         }),
@@ -10629,9 +10639,15 @@ fn triage_prioritizes_main_face_above_upcoming_filmstrip(cx: &mut gpui::TestAppC
             switcher: Vec::new(),
             switcher_filter: String::new(),
         });
+        v.clear_render_scope(GRID_SCOPE);
         v.refresh_triage_scope(cx);
         let snapshot = v.scheduler.snapshot();
-        for job in &snapshot.jobs {
+        let face_jobs: Vec<_> = snapshot
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.key.variant, RenderVariant::FaceCrop { .. }))
+            .collect();
+        for job in face_jobs {
             if job.key.path == faces[0].path {
                 assert_eq!(job.priority, JobPriority::INTERACTIVE);
             } else {
@@ -10690,14 +10706,20 @@ fn recursive_grid_scan_uses_interactive_priority_and_defers_uncached_metadata() 
         .save(&photo)
         .unwrap();
 
-    // JobLimiter capacity = 2 with 1 permit held leaves only the foreground
+    // DiskIo capacity = 2 with 1 permit held leaves only the foreground
     // reserve slot: Background scans would stall for 2s (BACKGROUND_GRACE),
     // while Interactive succeeds immediately.
     let cache = tempfile::tempdir().unwrap();
-    let limiter = JobLimiter::new(2);
-    let _held = limiter.acquire(true, &AtomicBool::new(false)).unwrap();
-    let scanner = DirectoryScanner::new(2, limiter.clone());
-    let metadata_loader = MetadataLoader::new(cache.path().to_path_buf(), 2, limiter);
+    let broker = ResourceBroker::new(2, 1, 2);
+    let _held = broker
+        .acquire(
+            scheduler::ResourceKind::DiskIo,
+            TaskPriority::Interactive,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let scanner = DirectoryScanner::new(broker.clone());
+    let metadata_loader = MetadataLoader::new(cache.path().to_path_buf(), 2, broker);
 
     let started = Instant::now();
     let (images, missing) = collect_recursive_images_cached(
@@ -10921,4 +10943,767 @@ fn leaving_people_mode_clears_triage_scope_and_thumbnail_pins(cx: &mut gpui::Tes
             "leaving People mode must clear TRIAGE_SCOPE"
         );
     });
+}
+
+#[gpui::test]
+fn map_cluster_rebuilds_after_cancelled_view_switch_and_return(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        let p = root.path().join(format!("geo_{i}.jpg"));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([30, 60, 90]))
+            .save(&p)
+            .unwrap();
+        std::fs::write(
+            root.path().join(format!("geo_{i}.jpg.xmp")),
+            r#"<rdf:Description exif:GPSLatitude="47,30,0N" exif:GPSLongitude="19,3,0E"/>"#,
+        )
+        .unwrap();
+    }
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    // Enter Map view, leave immediately (cancelling any pending clustering
+    // and clearing `map_cluster_pending_key`), then re-enter Map view on the
+    // exact same folder: photo clusters must rebuild cleanly.
+    cx.update_entity(&view, |view, cx| {
+        view.set_directory_view_mode(DirectoryViewMode::Map, cx);
+        view.map_camera.zoom = 2.0;
+        view.map_pending_fit = None;
+        view.map_fit_node = None;
+        cx.notify();
+    });
+    cx.update_entity(&view, |view, cx| {
+        view.set_directory_view_mode(DirectoryViewMode::Grid, cx);
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |view, _| {
+        view.map_cluster_pending_key.get().is_none()
+    }));
+
+    cx.update_entity(&view, |view, cx| {
+        view.set_directory_view_mode(DirectoryViewMode::Map, cx);
+        view.map_camera.zoom = 2.0;
+        view.map_pending_fit = None;
+        view.map_fit_node = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("#map-marker-0").is_some(),
+        "re-entering Map view for the same folder after cancelling clustering must rebuild markers"
+    );
+}
+
+#[gpui::test]
+fn refresh_face_inventory_does_not_deadlock_while_foreground_activity_is_held(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    let fg = view.read_with(&*cx, |view, _| {
+        view.maintenance_admission.begin_foreground_activity()
+    });
+    cx.update_entity(&view, |view, cx| {
+        view.refresh_face_inventory(cx);
+    });
+    // Must not deadlock GPUI's single-threaded TestBackgroundExecutor while
+    // `fg` gates `refresh_face_inventory`.
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |view, _| view.face_inventory_active));
+
+    drop(fg);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && view.read_with(&*cx, |view, _| view.face_inventory_active) {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !view.read_with(&*cx, |view, _| view.face_inventory_active),
+        "face inventory must complete promptly once foreground activity drops"
+    );
+}
+
+#[test]
+fn tracked_task_progress_label_prefers_running_foreground_and_handles_multiple() {
+    assert_eq!(tracked_task_progress_label(&[]), None);
+
+    let queued = TrackedTaskSnapshot {
+        id: 1,
+        kind: TrackedTaskKind::DirectoryScan,
+        label: Arc::from("Scanning album"),
+        priority: TaskPriority::Speculative,
+        status: TrackedTaskStatus::Queued,
+        cancellable: false,
+        cancelled: false,
+    };
+    assert_eq!(
+        tracked_task_progress_label(std::slice::from_ref(&queued)),
+        Some("Queued: Scanning album".to_owned())
+    );
+
+    let running_fg = TrackedTaskSnapshot {
+        id: 2,
+        kind: TrackedTaskKind::RecursiveGrid,
+        label: Arc::from("Scanning subfolders of 2025"),
+        priority: TaskPriority::Interactive,
+        status: TrackedTaskStatus::Running,
+        cancellable: true,
+        cancelled: false,
+    };
+    assert_eq!(
+        tracked_task_progress_label(&[queued, running_fg]),
+        Some("Scanning subfolders of 2025 (1 more)".to_owned())
+    );
+}
+
+#[test]
+fn slow_interactive_render_diagnostic_includes_pools_tasks_and_cache() {
+    let broker = scheduler::BrokerSnapshot {
+        cpu: scheduler::PoolSnapshot {
+            capacity: 8,
+            active: 2,
+            waiters: 1,
+            foreground_active: 1,
+            foreground_waiters: 0,
+        },
+        raw_decode: scheduler::PoolSnapshot {
+            capacity: 4,
+            active: 1,
+            waiters: 0,
+            foreground_active: 1,
+            foreground_waiters: 0,
+        },
+        disk_io: scheduler::PoolSnapshot {
+            capacity: 6,
+            active: 0,
+            waiters: 3,
+            foreground_active: 0,
+            foreground_waiters: 0,
+        },
+    };
+    let cache = rendering::pipeline::CacheWriterSnapshot {
+        queued: 2,
+        capacity: 32,
+        written: 10,
+        dropped: 0,
+        failed: 0,
+    };
+    let tasks = vec![TrackedTaskSnapshot {
+        id: 1,
+        kind: TrackedTaskKind::Metadata,
+        label: Arc::from("Reading metadata · 2731 photos"),
+        priority: TaskPriority::NearViewport,
+        status: TrackedTaskStatus::Running,
+        cancellable: true,
+        cancelled: false,
+    }];
+    let line = format_slow_interactive_render(
+        std::path::Path::new("/photos/DSC_0414.NEF"),
+        RenderVariant::Preview {
+            max_width: 3264,
+            max_height: 1836,
+        },
+        Duration::from_millis(850),
+        broker,
+        cache,
+        &tasks,
+    );
+    assert!(line.contains("DSC_0414.NEF"));
+    assert!(line.contains("cpu 2/8(1q)"));
+    assert!(line.contains("raw 1/4(0q)"));
+    assert!(line.contains("disk 0/6(3q)"));
+    assert!(line.contains("cache 2/32"));
+    assert!(line.contains("Reading metadata · 2731 photos [Near viewport]"));
+}
+
+#[gpui::test]
+fn gpui_job_queue_displays_live_resource_pools_and_tracked_tasks_with_cancel(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    let cpu_permit = view.read_with(&*cx, |view, _| {
+        view.render_pipeline
+            .broker()
+            .acquire(
+                scheduler::ResourceKind::Cpu,
+                TaskPriority::Visible,
+                &AtomicBool::new(false),
+            )
+            .expect("test broker must grant Cpu permit")
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = view.read_with(&*cx, |view, _| {
+        view.render_pipeline.broker().track_task(
+            TrackedTaskKind::Import,
+            "Importing 5 photos",
+            TaskPriority::UserBatch,
+            TrackedTaskStatus::Running,
+            Some(Arc::clone(&cancel)),
+        )
+    });
+
+    cx.update_entity(&view, |view, cx| {
+        view.map_job = Some(MapJob {
+            epoch: 1,
+            label: "Rendering map tiles…".to_owned(),
+            status: MapJobStatus::Running,
+        });
+        view.show_job_queue = true;
+        cx.notify();
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    assert!(
+        view.read_with(&*cx, |view, _| view.broker_snapshot.cpu.active >= 1),
+        "live broker snapshot must reflect held Cpu permit"
+    );
+    assert!(
+        view.read_with(&*cx, |view, _| view.cache_writer_snapshot.capacity > 0),
+        "cache writer snapshot must report positive queue capacity"
+    );
+
+    let drawer = cx.debug_bounds("#activity-drawer").unwrap();
+    for selector in [
+        "#job-queue-resource-pools",
+        "#job-queue-pool-cpu",
+        "#job-queue-pool-raw",
+        "#job-queue-pool-disk",
+        "#job-queue-pool-maintenance",
+        "#job-queue-pool-cache",
+    ] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("expected {selector} in Activity drawer"));
+        assert!(
+            drawer.contains(&bounds.center()),
+            "{selector} must render inside #activity-drawer"
+        );
+    }
+
+    let map_row_bounds = cx
+        .debug_bounds("#map-job-queue-row")
+        .expect("map job row must render above tracked task row");
+    let row_bounds = cx
+        .debug_bounds("#tracked-task-row-0")
+        .expect("tracked task row must render in Activity drawer");
+    assert!(
+        map_row_bounds.bottom() <= row_bounds.top() + px(0.5),
+        "uniform_list rows must not overlap (map bottom {:?}, tracked top {:?})",
+        map_row_bounds.bottom(),
+        row_bounds.top()
+    );
+    assert!(
+        (map_row_bounds.size.height - row_bounds.size.height).abs() < px(1.0),
+        "all uniform_list rows must share identical height (map {:?}, tracked {:?})",
+        map_row_bounds.size.height,
+        row_bounds.size.height
+    );
+
+    let cancel_bounds = cx
+        .debug_bounds("#tracked-task-cancel-0")
+        .expect("cancellable tracked task must expose cancel control");
+    assert!(drawer.contains(&row_bounds.center()));
+    assert!(row_bounds.contains(&cancel_bounds.center()));
+
+    cx.simulate_click(cancel_bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "clicking tracked task cancel button must set the task's cancel token"
+    );
+
+    drop(guard);
+    drop(cpu_permit);
+    cx.update_entity(&view, |view, cx| {
+        view.map_job = None;
+        cx.notify();
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("#tracked-task-row-0").is_none(),
+        "dropped TaskGuard must remove the tracked task row from the Activity drawer"
+    );
+}
+
+#[gpui::test]
+fn gpui_cancelling_recursive_grid_from_activity_drawer_recovers_cleanly(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let child = root.path().join("album");
+    std::fs::create_dir(&child).unwrap();
+    write_photo_stub(&child, "nested", 47.5, 19.05);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    let load_deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    while Instant::now() < load_deadline {
+        cx.run_until_parked();
+        let ready = view.read_with(&*cx, |view, _| {
+            view.model
+                .loaded(view.selected)
+                .is_some_and(|contents| !contents.children.is_empty())
+                && view.work.active == 0
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Trigger recursive grid and open the Activity drawer before parking the
+    // background executor so we can click Cancel while the scan is in flight.
+    cx.update_entity(&view, |view, cx| {
+        view.start_recursive_grid(cx);
+        view.show_job_queue = true;
+        cx.notify();
+    });
+    cx.update(|window, _| window.refresh());
+
+    assert!(
+        view.read_with(&*cx, |view, _| {
+            matches!(
+                view.recursive_grid.as_ref().map(|r| &r.status),
+                Some(RecursiveGridStatus::Loading)
+            )
+        }),
+        "recursive grid must be in Loading while scan is active"
+    );
+
+    let cancel_bounds = cx
+        .debug_bounds("#tracked-task-cancel-0")
+        .expect("RecursiveGrid tracked task must expose Cancel in Activity drawer");
+    // Dispatch MouseDown + MouseUp directly on the window so TestBackgroundExecutor
+    // does not run Phase 1 to completion between MouseDown and MouseUp.
+    let modifiers = gpui::Modifiers::none();
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(MouseDownEvent {
+                position: cancel_bounds.center(),
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(MouseUpEvent {
+                position: cancel_bounds.center(),
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(
+        view.read_with(&*cx, |view, _| view.recursive_grid.is_none()),
+        "cancelling RecursiveGrid from the Activity drawer must clear Loading state"
+    );
+}
+
+#[gpui::test]
+fn gpui_map_clustering_tracked_task_does_not_flash_activity_dock(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.update_entity(&view, |view, cx| {
+        view.set_directory_view_mode(DirectoryViewMode::Map, cx);
+        cx.notify();
+    });
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |view, _| {
+            view.work.active == 0 && view.tracked_tasks_snapshot.is_empty()
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let clustering_guard = view.read_with(&*cx, |view, _| {
+        view.render_pipeline.broker().track_task(
+            TrackedTaskKind::MapClustering,
+            "Clustering map pins",
+            TaskPriority::Visible,
+            TrackedTaskStatus::Running,
+            None,
+        )
+    });
+    cx.update_entity(&view, |_, cx| cx.notify());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("#activity-dock").is_none(),
+        "MapClustering alone must not pop open the bottom activity dock in Map mode"
+    );
+
+    let import_guard = view.read_with(&*cx, |view, _| {
+        view.render_pipeline.broker().track_task(
+            TrackedTaskKind::Import,
+            "Importing photos",
+            TaskPriority::UserBatch,
+            TrackedTaskStatus::Running,
+            None,
+        )
+    });
+    cx.update_entity(&view, |_, cx| cx.notify());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("#activity-dock").is_some(),
+        "non-map tracked tasks must still surface the bottom activity dock"
+    );
+
+    drop(import_guard);
+    drop(clustering_guard);
+}
+
+#[test]
+fn velocity_aware_overscan_widens_on_steady_scroll_and_skips_on_fling() {
+    // Resting / slow scroll: 3 ahead, 1 behind.
+    assert_eq!(overscan_rows_for_velocity(0.0, 1), (1, 3));
+    assert_eq!(overscan_rows_for_velocity(2.0, -1), (3, 1));
+    // Steady scroll: widens lookahead to 5 rows.
+    assert_eq!(overscan_rows_for_velocity(10.0, 1), (1, 5));
+    assert_eq!(overscan_rows_for_velocity(10.0, -1), (5, 1));
+    // Rapid fling: skip overscan completely so all workers serve visible tiles.
+    assert_eq!(overscan_rows_for_velocity(30.0, 1), (0, 0));
+    assert_eq!(overscan_rows_for_velocity(30.0, -1), (0, 0));
+
+    // Velocity tracking decays to 0 after a >= 500ms pause and jumps to fling on big leaps.
+    assert_eq!(
+        update_scroll_velocity(15.0, 2, Duration::from_millis(600)),
+        0.0
+    );
+    let fling = update_scroll_velocity(0.0, 10, Duration::from_millis(100));
+    assert!(fling >= FAST_SCROLL_FLING_ROWS_PER_SEC);
+
+    // Memory horizon caps in-RAM idle prefetch to half of thumbnail cache capacity (min 16).
+    assert_eq!(idle_prefetch_memory_horizon(128), 64);
+    assert_eq!(idle_prefetch_memory_horizon(16), 16);
+}
+
+#[gpui::test]
+fn gpui_disk_only_idle_prefetch_warms_disk_without_evicting_memory_lru(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let photo = write_photo_stub(root.path(), "distant", 47.5, 19.05);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    let variant = RenderVariant::Thumbnail { width: 120 };
+    let writes_before = view.read_with(&*cx, |view, _| view.render_pipeline.stats().cache_writes);
+
+    cx.update_entity(&view, |view, cx| {
+        view.thumbnails.clear();
+        view.replace_render_scope_with_caching(
+            IDLE_PREFETCH_SCOPE,
+            vec![(photo.clone(), variant, JobPriority::speculative(0), false)],
+            false,
+            cx,
+        );
+    });
+
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(5));
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let writes_now = view.read_with(&*cx, |view, _| view.render_pipeline.stats().cache_writes);
+        if writes_now > writes_before {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        view.read_with(&*cx, |view, _| view.render_pipeline.stats().cache_writes
+            > writes_before),
+        "disk-only idle prefetch must write the rendered thumbnail to the persistent disk cache"
+    );
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.thumbnails.stats().loaded),
+        0,
+        "disk-only idle prefetch must not insert thumbnails into the in-memory GPU LRU"
+    );
+
+    // Re-submitting the now-cached photo as disk-only prefetch must skip
+    // reading/decoding from disk (so `cache_hits` does not increase).
+    let hits_before = view.read_with(&*cx, |view, _| view.render_pipeline.stats().cache_hits);
+    let completed_before = view.read_with(&*cx, |view, _| view.scheduler.stats().completed);
+    cx.update_entity(&view, |view, cx| {
+        view.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+        view.replace_render_scope_with_caching(
+            IDLE_PREFETCH_SCOPE,
+            vec![(photo.clone(), variant, JobPriority::speculative(0), false)],
+            false,
+            cx,
+        );
+    });
+    let second_deadline = Instant::now() + scaled_budget(Duration::from_secs(5));
+    while Instant::now() < second_deadline {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |view, _| {
+            view.scheduler.stats().completed > completed_before
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.render_pipeline.stats().cache_hits),
+        hits_before,
+        "already-cached disk-only prefetch must be skipped via metadata probe without decoding"
+    );
+}
+
+#[gpui::test]
+fn gpui_fling_skips_near_overscan_and_reflow_does_not_trigger_fling(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    for idx in 0..80 {
+        write_photo_stub(root.path(), &format!("p{idx:02}"), 47.5, 19.05);
+    }
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    let load_deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    while Instant::now() < load_deadline {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |view, _| view.selected_images().len() == 80) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let preview_variant = RenderVariant::Preview {
+        max_width: 800,
+        max_height: 600,
+    };
+
+    // Establish baseline grid prediction at row 0, 4 columns.
+    cx.update_entity(&view, |view, cx| {
+        view.update_grid_prediction(0..2, 4, 160, preview_variant, cx);
+    });
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.grid_scroll_velocity),
+        0.0
+    );
+
+    // Layout reflow (column count changes from 4 -> 6 alongside a large row
+    // jump) must NOT be misclassified as a fast scroll fling.
+    cx.update_entity(&view, |view, cx| {
+        view.update_grid_prediction(12..14, 6, 160, preview_variant, cx);
+    });
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.grid_scroll_velocity),
+        0.0,
+        "column reflow must reset scroll velocity instead of triggering fling"
+    );
+
+    // Real fast fling: jump 12 rows immediately with identical column count.
+    cx.update_entity(&view, |view, cx| {
+        view.last_grid_scroll_at = Some(Instant::now() - Duration::from_millis(50));
+        view.update_grid_prediction(0..2, 6, 160, preview_variant, cx);
+    });
+    assert!(
+        view.read_with(&*cx, |view, _| view.grid_scroll_velocity
+            >= FAST_SCROLL_FLING_ROWS_PER_SEC),
+        "fast row leap must register as a scroll fling"
+    );
+
+    // After NEAR_OVERSCAN_SETTLE_DELAY, velocity resets back to 0 and overscan settles.
+    cx.background_executor
+        .advance_clock(NEAR_OVERSCAN_SETTLE_DELAY + Duration::from_millis(20));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(&*cx, |view, _| view.grid_scroll_velocity),
+        0.0,
+        "settle timer must reset scroll velocity after fling stops"
+    );
+}
+
+#[gpui::test]
+fn gpui_export_sessions_queue_sequentially_and_queued_export_can_be_cancelled(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dest_a = tempfile::tempdir().unwrap();
+    let dest_b = tempfile::tempdir().unwrap();
+    let dest_c = tempfile::tempdir().unwrap();
+    let photo = write_photo_stub(root.path(), "export_src", 47.5, 19.05);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    let settings_a = export::ExportSettings {
+        destination: Some(dest_a.path().to_path_buf()),
+        ..Default::default()
+    };
+    let settings_b = export::ExportSettings {
+        destination: Some(dest_b.path().to_path_buf()),
+        ..Default::default()
+    };
+    let settings_c = export::ExportSettings {
+        destination: Some(dest_c.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    // Queue three sessions back-to-back before parking: A runs, B and C queue.
+    let (id_a, id_b, id_c) = cx.update_entity(&view, |view, cx| {
+        view.start_export_job(vec![(photo.clone(), None)], "A".to_owned(), settings_a, cx);
+        let id_a = view.export_jobs[0].id;
+        view.start_export_job(vec![(photo.clone(), None)], "B".to_owned(), settings_b, cx);
+        let id_b = view.export_jobs[0].id;
+        view.start_export_job(vec![(photo.clone(), None)], "C".to_owned(), settings_c, cx);
+        let id_c = view.export_jobs[0].id;
+        (id_a, id_b, id_c)
+    });
+
+    let statuses_before = view.read_with(&*cx, |view, _| {
+        let status_of = |id| {
+            view.export_jobs
+                .iter()
+                .find(|j| j.id == id)
+                .unwrap()
+                .snapshot()
+                .status
+        };
+        (
+            status_of(id_a),
+            status_of(id_b),
+            status_of(id_c),
+            view.running_export_count(),
+            view.queued_export_count(),
+        )
+    });
+    assert_eq!(statuses_before.0, export::ExportStatus::Running);
+    assert_eq!(statuses_before.1, export::ExportStatus::Queued);
+    assert_eq!(statuses_before.2, export::ExportStatus::Queued);
+    assert_eq!(statuses_before.3, 1);
+    assert_eq!(statuses_before.4, 2);
+
+    let status_label = view
+        .read_with(&*cx, |view, _| view.active_export_status())
+        .expect("active export status must be present")
+        .2;
+    assert!(
+        status_label.contains("2 queued"),
+        "status bar must report queued export count; got {status_label:?}"
+    );
+
+    // Open the Activity drawer and click Cancel on queued export B via the UI.
+    cx.update_entity(&view, |view, cx| {
+        view.show_job_queue = true;
+        cx.notify();
+    });
+    cx.update(|window, _| window.refresh());
+    assert_eq!(id_b, 2);
+    let cancel_b = cx
+        .debug_bounds("#export-job-cancel-2")
+        .expect("queued export must render a Cancel button in Activity drawer");
+    let modifiers = gpui::Modifiers::none();
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(MouseDownEvent {
+                position: cancel_b.center(),
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(MouseUpEvent {
+                position: cancel_b.center(),
+                modifiers,
+                button: MouseButton::Left,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    assert_eq!(
+        view.read_with(&*cx, |view, _| {
+            view.export_jobs
+                .iter()
+                .find(|j| j.id == id_b)
+                .unwrap()
+                .snapshot()
+                .status
+        }),
+        export::ExportStatus::Cancelled
+    );
+
+    // Park and let A complete, which automatically advances to queued export C.
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(10));
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let done = view.read_with(&*cx, |view, _| {
+            view.running_export_count() == 0 && view.queued_export_count() == 0
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let statuses_after = view.read_with(&*cx, |view, _| {
+        let status_of = |id| {
+            view.export_jobs
+                .iter()
+                .find(|j| j.id == id)
+                .unwrap()
+                .snapshot()
+                .status
+        };
+        (status_of(id_a), status_of(id_b), status_of(id_c))
+    });
+    assert_eq!(statuses_after.0, export::ExportStatus::Completed);
+    assert_eq!(statuses_after.1, export::ExportStatus::Cancelled);
+    assert_eq!(statuses_after.2, export::ExportStatus::Completed);
+
+    // Dismiss cancelled export B via the Activity drawer Dismiss button.
+    cx.update(|window, _| window.refresh());
+    let dismiss_b = cx
+        .debug_bounds("#export-job-dismiss-2")
+        .expect("cancelled export must expose Dismiss button");
+    cx.simulate_click(dismiss_b.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        view.read_with(&*cx, |view, _| {
+            !view.export_jobs.iter().any(|j| j.id == id_b)
+        }),
+        "clicking Dismiss must remove cancelled export row"
+    );
 }

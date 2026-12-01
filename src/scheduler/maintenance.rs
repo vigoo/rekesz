@@ -4,8 +4,8 @@ use std::{
     hash::Hash,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -38,6 +38,9 @@ struct AdmissionShared {
 struct AdmissionState {
     foreground_blocked: bool,
     foreground_activities: usize,
+    /// Shared counter owned by [`super::ResourceBroker`] tracking active or
+    /// waiting foreground (`Visible` / `Interactive`) resource permits.
+    broker_foreground: Option<Arc<AtomicUsize>>,
     /// One entry per admitted job, bounded by `max_active`. The default of one
     /// keeps the permit exclusive; face analysis widens it so its inference
     /// workers can run concurrently.
@@ -54,12 +57,34 @@ impl Default for AdmissionState {
         Self {
             foreground_blocked: false,
             foreground_activities: 0,
+            broker_foreground: None,
             active: HashMap::new(),
             max_active: 1,
             next_ticket: 0,
             waiters: HashMap::new(),
             next_scheduler_id: 0,
             advertised: HashMap::new(),
+        }
+    }
+}
+
+/// Weak wake handle handed to [`super::ResourceBroker`] so releasing the last
+/// foreground resource permit wakes waiting maintenance threads without
+/// creating an `Arc` cycle.
+pub(crate) struct AdmissionNotifier(Weak<AdmissionShared>);
+
+impl AdmissionNotifier {
+    pub(crate) fn notify(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            // Acquire and release the admission mutex before notifying so any
+            // maintenance thread observing the atomic counter cannot miss the
+            // wakeup while entering `Condvar::wait_timeout`.
+            let state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(state);
+            shared.wake.notify_all();
         }
     }
 }
@@ -140,8 +165,28 @@ impl MaintenanceAdmission {
         Some(run())
     }
 
+    pub(crate) fn set_broker_foreground_counter(&self, counter: Arc<AtomicUsize>) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.broker_foreground = Some(counter);
+        drop(state);
+        self.shared.wake.notify_all();
+    }
+
+    pub(crate) fn notifier(&self) -> AdmissionNotifier {
+        AdmissionNotifier(Arc::downgrade(&self.shared))
+    }
+
     fn foreground_blocked(state: &AdmissionState) -> bool {
-        state.foreground_blocked || state.foreground_activities > 0
+        state.foreground_blocked
+            || state.foreground_activities > 0
+            || state
+                .broker_foreground
+                .as_ref()
+                .is_some_and(|count| count.load(Ordering::Acquire) > 0)
     }
 
     pub(crate) fn is_foreground_blocked(&self) -> bool {
@@ -315,7 +360,7 @@ impl MaintenanceAdmission {
 
     /// Like [`Self::checkpoint`], invoking `on_yield` right before blocking
     /// when this thread actually yields admission. Callers that hold an outer
-    /// resource permit (such as `JobPermit`) drop it inside `on_yield` so
+    /// resource permit (such as `ResourcePermit`) drop it inside `on_yield` so
     /// foreground work cannot deadlock waiting for that permit while holding
     /// `foreground_blocked`.
     pub(crate) fn checkpoint_with_yield(
@@ -397,7 +442,7 @@ impl MaintenanceAdmission {
             },
         );
         // Drop the admission lock before running `on_yield` (which may release
-        // an outer `JobPermit`) so lock ordering stays acyclic.
+        // an outer `ResourcePermit`) so lock ordering stays acyclic.
         drop(state);
         on_yield();
         self.shared.wake.notify_all();

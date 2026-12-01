@@ -1414,17 +1414,24 @@ pub fn sync_asset_inventory_with_progress(
     }
     if !to_hash.is_empty() {
         use rayon::prelude::*;
-        let hash_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(
-                std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(2)
-                    .clamp(1, 4),
-            )
-            .thread_name(|i| format!("rekesz-inv-hash-{i}"))
-            .build()
-            .context("create inventory hash thread pool")?;
-        for batch in to_hash.chunks(64) {
+        static INV_HASH_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let hash_pool = INV_HASH_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(
+                    std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(2)
+                        .clamp(1, 2),
+                )
+                .thread_name(|i| format!("rekesz-inv-hash-{i}"))
+                .build()
+                .expect("create inventory hash thread pool")
+        });
+        // Small batches (8 files across <=2 dedicated I/O hashing threads) keep
+        // blocking full-file disk reads off `shared_compute_pool()` so
+        // Interactive RAW decodes are never starved, while hitting
+        // `checkpoint()` frequently to yield promptly to foreground work.
+        for batch in to_hash.chunks(8) {
             if !checkpoint() {
                 bail!("inventory synchronization cancelled");
             }

@@ -16,12 +16,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::config::FaceGpuPolicy;
 use crate::{
     catalog,
-    jobs::JobLimiter,
     rendering::{
         DECODER_MODEL_ID, RenderIdentity, RenderVariant,
-        pipeline::{RenderInvocation, RenderPipeline, RenderPriority},
+        pipeline::{RenderInvocation, RenderPipeline},
     },
-    scheduler::MaintenanceAdmission,
+    scheduler::{MaintenanceAdmission, ResourceBroker, ResourceKind, ResourcePermit, TaskPriority},
 };
 
 use super::{
@@ -201,12 +200,31 @@ impl Drop for AnalysisStageGuard {
 }
 
 pub(super) struct JobPermitScope<'a> {
-    pub(super) limiter: &'a JobLimiter,
-    pub(super) permit: Option<crate::jobs::JobPermit>,
+    pub(super) broker: &'a ResourceBroker,
+    pub(super) permit: Option<ResourcePermit>,
 }
 
 impl JobPermitScope<'_> {
+    pub(super) fn release(&mut self) {
+        self.permit.take();
+    }
+
+    pub(super) fn ensure_acquired(&mut self, cancelled: &AtomicBool) -> bool {
+        if self.permit.is_some() {
+            return true;
+        }
+        let Some(permit) =
+            self.broker
+                .acquire(ResourceKind::Cpu, TaskPriority::Maintenance, cancelled)
+        else {
+            return false;
+        };
+        self.permit = Some(permit);
+        true
+    }
+
     fn checkpoint(&mut self, admission: &MaintenanceAdmission, cancelled: &AtomicBool) -> bool {
+        let had_permit = self.permit.is_some();
         let mut yielded = false;
         let resumed = admission.checkpoint_with_yield(cancelled, || {
             self.permit.take();
@@ -215,11 +233,8 @@ impl JobPermitScope<'_> {
         if !resumed {
             return false;
         }
-        if yielded && self.permit.is_none() {
-            let Some(permit) = self.limiter.acquire(false, cancelled) else {
-                return false;
-            };
-            self.permit = Some(permit);
+        if yielded && had_permit && self.permit.is_none() {
+            return self.ensure_acquired(cancelled);
         }
         true
     }
@@ -736,7 +751,21 @@ pub(super) fn analyze_asset_with_candidate(
             true,
         )
     } else {
-        let identity = catalog::stable_content_identity(&path)?;
+        let identity = {
+            let _disk_permit = if let Some(scope) = permit_scope.as_ref() {
+                let Some(permit) = scope.broker.acquire(
+                    ResourceKind::DiskIo,
+                    TaskPriority::Maintenance,
+                    cancelled,
+                ) else {
+                    return Ok(());
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            catalog::stable_content_identity(&path)?
+        };
         let inventory_current: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM analysis_asset_inventory WHERE asset_id=?1
                AND source_size=?2 AND source_modified_ns=?3 AND decoder_model_id=?4
@@ -815,6 +844,11 @@ pub(super) fn analyze_asset_with_candidate(
     ) {
         return Ok(());
     }
+    // Release any outer CPU permit before `render_analysis`, which acquires
+    // its own `Cpu` (and `RawDecode` for RAW) permits from the same broker.
+    if let Some(scope) = permit_scope.as_mut() {
+        scope.release();
+    }
     let analysis = pipeline
         .render_analysis(
             RenderInvocation {
@@ -831,7 +865,7 @@ pub(super) fn analyze_asset_with_candidate(
                     ..RenderIdentity::default()
                 },
                 recipe: None,
-                priority: RenderPriority::Background,
+                priority: TaskPriority::Maintenance,
                 durable_cache_write: false,
             },
             cancelled,
@@ -860,6 +894,11 @@ pub(super) fn analyze_asset_with_candidate(
                 FaceAnalysisStage::Detecting,
                 cancelled,
             ) {
+                return Ok(None);
+            }
+            if let Some(scope) = permit_scope.as_mut()
+                && !scope.ensure_acquired(cancelled)
+            {
                 return Ok(None);
             }
             progress.hooks.inference_started();
@@ -909,6 +948,9 @@ pub(super) fn analyze_asset_with_candidate(
             }
             Ok(Some(results))
         });
+    if let Some(scope) = permit_scope.as_mut() {
+        scope.release();
+    }
     match analysis {
         Ok(Some(results)) => {
             if !cancelled.load(Ordering::Acquire) {
@@ -932,7 +974,7 @@ pub(super) fn analyze_asset_with_candidate(
                 // acquiring SQLite's `BEGIN IMMEDIATE` write lock; if the
                 // source changed on disk, reset the claim to pending rather
                 // than recording an error.
-                let stored = store_analysis(
+                let stored = store_analysis_with_broker(
                     &connection,
                     asset_id,
                     AnalyzedSourceIdentity {
@@ -944,6 +986,7 @@ pub(super) fn analyze_asset_with_candidate(
                     &worker_id,
                     &results,
                     cancelled,
+                    permit_scope.as_ref().map(|scope| scope.broker),
                 );
                 if !cancelled.load(Ordering::Acquire)
                     && let Err(error) = stored
@@ -1026,6 +1069,7 @@ pub(super) fn face_meets_min_analysis_size(
     face_w >= MIN_ANALYSIS_FACE_PIXELS && face_h >= MIN_ANALYSIS_FACE_PIXELS
 }
 
+#[cfg(test)]
 pub(super) fn store_analysis(
     connection: &Connection,
     asset_id: i64,
@@ -1033,6 +1077,20 @@ pub(super) fn store_analysis(
     worker_id: &str,
     results: &[(DetectedFace, Vec<f32>)],
     cancelled: &AtomicBool,
+) -> Result<()> {
+    store_analysis_with_broker(
+        connection, asset_id, source, worker_id, results, cancelled, None,
+    )
+}
+
+pub(super) fn store_analysis_with_broker(
+    connection: &Connection,
+    asset_id: i64,
+    source: AnalyzedSourceIdentity<'_>,
+    worker_id: &str,
+    results: &[(DetectedFace, Vec<f32>)],
+    cancelled: &AtomicBool,
+    broker: Option<&ResourceBroker>,
 ) -> Result<()> {
     let AnalyzedSourceIdentity {
         size: source_size,
@@ -1044,7 +1102,19 @@ pub(super) fn store_analysis(
     // SQLite's write lock so in-place edits that preserve size and mtime cannot
     // commit stale analysis, without holding the write lock during hashing.
     if let Some(source_path) = source_path {
-        let current = catalog::stable_content_identity(source_path)?;
+        let current = {
+            let _disk_permit = if let Some(broker) = broker {
+                let Some(permit) =
+                    broker.acquire(ResourceKind::DiskIo, TaskPriority::Maintenance, cancelled)
+                else {
+                    return Ok(());
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            catalog::stable_content_identity(source_path)?
+        };
         if current.size != source_size
             || current.modified_ns != source_modified_ns
             || current.fingerprint.as_slice() != source_fingerprint

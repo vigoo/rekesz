@@ -25,6 +25,15 @@ use crate::{
     rendering::{RenderIdentity, RenderVariant},
 };
 
+mod broker;
+pub use broker::{
+    BrokerSnapshot, PoolSnapshot, PromotionCell, ResourceBroker, ResourceKind, ResourcePermit,
+    TaskPriority, shared_compute_pool,
+};
+
+mod tracker;
+pub use tracker::{TaskGuard, TrackedTaskKind, TrackedTaskSnapshot, TrackedTaskStatus};
+
 mod maintenance;
 pub use maintenance::{
     MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler, MaintenanceStats,
@@ -64,11 +73,10 @@ pub struct DemandScopeId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PriorityClass {
-    Maintenance = 0,
-    Speculative = 1,
-    NearViewport = 2,
-    Visible = 3,
-    Interactive = 4,
+    Speculative = 0,
+    NearViewport = 1,
+    Visible = 2,
+    Interactive = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -160,6 +168,11 @@ pub struct SchedulerSnapshot {
 
 type Executor =
     dyn Fn(&JobKey, JobPriority, &Arc<AtomicBool>) -> PreviewState + Send + Sync + 'static;
+type PromotableExecutor = dyn Fn(&JobKey, JobPriority, &PromotionCell, &Arc<AtomicBool>) -> PreviewState
+    + Send
+    + Sync
+    + 'static;
+type DiskCacheProbe = dyn Fn(&JobKey) -> bool + Send + Sync + 'static;
 
 pub struct RenderScheduler {
     shared: Arc<Shared>,
@@ -170,7 +183,9 @@ pub struct RenderScheduler {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
-    executor: Arc<Executor>,
+    executor: Arc<PromotableExecutor>,
+    disk_cache_probe: Option<Arc<DiskCacheProbe>>,
+    broker: Option<ResourceBroker>,
     aging_interval: Duration,
     maintenance_admission: MaintenanceAdmission,
 }
@@ -196,6 +211,7 @@ struct Job {
     sequence: u64,
     queued_at: Instant,
     cancelled: Arc<AtomicBool>,
+    promotion: PromotionCell,
 }
 
 struct Subscriber {
@@ -211,22 +227,98 @@ enum JobStatus {
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct QueuePriority {
-    effective: JobPriority,
+    class: PriorityClass,
+    /// `true` when the job natively holds `class`; `false` when aged up from a
+    /// lower class. Keeps aged speculative jobs strictly below fresh
+    /// near-viewport overscan rows (whose negative distance ranks would
+    /// otherwise lose to `rank = 0` aged speculative jobs).
+    native_class: bool,
+    rank: i32,
     // Earlier submissions win ties in this max-priority queue.
     sequence: Reverse<u64>,
+}
+
+impl QueuePriority {
+    fn native(priority: JobPriority, sequence: u64) -> Self {
+        Self {
+            class: priority.class,
+            native_class: true,
+            rank: priority.rank,
+            sequence: Reverse(sequence),
+        }
+    }
+
+    fn effective(self) -> JobPriority {
+        JobPriority {
+            class: self.class,
+            rank: self.rank,
+        }
+    }
 }
 
 const DEFAULT_AGING_INTERVAL: Duration = Duration::from_secs(2);
 
 impl RenderScheduler {
     pub fn new(parallelism: usize, executor: Arc<Executor>) -> Self {
-        Self::new_with_aging(parallelism, DEFAULT_AGING_INTERVAL, executor)
+        Self::new_internal(
+            parallelism,
+            DEFAULT_AGING_INTERVAL,
+            Arc::new(move |key, priority, _, cancelled| executor(key, priority, cancelled)),
+            None,
+            None,
+        )
     }
 
+    pub fn new_with_disk_cache_probe(
+        parallelism: usize,
+        executor: Arc<Executor>,
+        disk_cache_probe: Arc<DiskCacheProbe>,
+    ) -> Self {
+        Self::new_internal(
+            parallelism,
+            DEFAULT_AGING_INTERVAL,
+            Arc::new(move |key, priority, _, cancelled| executor(key, priority, cancelled)),
+            Some(disk_cache_probe),
+            None,
+        )
+    }
+
+    pub fn new_with_promotion_and_probe(
+        parallelism: usize,
+        broker: ResourceBroker,
+        executor: Arc<PromotableExecutor>,
+        disk_cache_probe: Arc<DiskCacheProbe>,
+    ) -> Self {
+        Self::new_internal(
+            parallelism,
+            DEFAULT_AGING_INTERVAL,
+            executor,
+            Some(disk_cache_probe),
+            Some(broker),
+        )
+    }
+
+    #[cfg(test)]
     fn new_with_aging(
         parallelism: usize,
         aging_interval: Duration,
         executor: Arc<Executor>,
+    ) -> Self {
+        Self::new_internal(
+            parallelism,
+            aging_interval,
+            Arc::new(move |key, priority, _, cancelled| executor(key, priority, cancelled)),
+            None,
+            None,
+        )
+    }
+
+    fn new_internal(
+        parallelism: usize,
+        aging_interval: Duration,
+        executor: Arc<PromotableExecutor>,
+        disk_cache_probe: Option<Arc<DiskCacheProbe>>,
+        broker: Option<ResourceBroker>,
     ) -> Self {
         assert!(parallelism > 0, "render parallelism must be positive");
         let maintenance_admission = MaintenanceAdmission::new();
@@ -246,6 +338,8 @@ impl RenderScheduler {
             }),
             wake: Condvar::new(),
             executor,
+            disk_cache_probe,
+            broker,
             aging_interval,
             maintenance_admission: maintenance_admission.clone(),
         });
@@ -280,7 +374,6 @@ impl RenderScheduler {
         let desired: HashSet<JobKey> = demands.iter().map(|demand| demand.key.clone()).collect();
         let mut cancelled_senders = Vec::new();
         let mut subscriptions = Vec::new();
-        let mut foreground_promotion = None;
         let mut state = self.shared.state.lock().unwrap();
 
         let existing_keys: Vec<JobKey> = state
@@ -303,17 +396,8 @@ impl RenderScheduler {
             remove_scope_interest(&mut state, &key, scope, &mut cancelled_senders);
         }
 
+        let mut promoted_running = false;
         for demand in demands {
-            let previous_priority = state
-                .pending
-                .get(&demand.key)
-                .and_then(effective_priority)
-                .or_else(|| state.jobs.get(&demand.key).and_then(effective_priority));
-            if demand.priority.class >= PriorityClass::Visible
-                && previous_priority.is_none_or(|priority| priority < demand.priority)
-            {
-                foreground_promotion = foreground_promotion.max(Some(demand.priority));
-            }
             let needs_successor = state.jobs.get(&demand.key).is_some_and(|job| {
                 job.status == JobStatus::Running && job.cancelled.load(Ordering::Acquire)
             });
@@ -341,12 +425,13 @@ impl RenderScheduler {
                     .insert(demand.key.clone(), new_queued_job(sequence));
             }
             let job = state.jobs.get_mut(&demand.key).unwrap();
-            add_demand(job, scope, &demand, &mut subscriptions);
+            let promoted = add_demand(job, scope, &demand, &mut subscriptions);
+            if promoted && job.status == JobStatus::Running {
+                promoted_running = true;
+            }
             refresh_queue_priority(&mut state, &demand.key);
         }
-        if let Some(priority) = foreground_promotion {
-            preempt_one_lower_priority(&mut state, priority);
-        }
+        preempt_lower_priority(&mut state);
         // Update maintenance admission while still holding `state` (matching
         // `worker_loop`'s lock order) so a worker finishing the last
         // foreground job cannot lose its `false` update to a stale `true`.
@@ -354,6 +439,11 @@ impl RenderScheduler {
         self.maintenance_admission
             .set_foreground_blocked(foreground_blocked);
         drop(state);
+        if promoted_running && let Some(broker) = &self.shared.broker {
+            broker.notify_pool(ResourceKind::DiskIo);
+            broker.notify_pool(ResourceKind::Cpu);
+            broker.notify_pool(ResourceKind::RawDecode);
+        }
         for sender in cancelled_senders {
             let _ = sender.send(JobCompletion::Cancelled);
         }
@@ -404,16 +494,12 @@ impl RenderScheduler {
             if job.status == JobStatus::Running {
                 running.push(snapshot);
             } else {
-                let dispatch_priority =
-                    state
-                        .queue
-                        .get_priority(key)
-                        .copied()
-                        .unwrap_or(QueuePriority {
-                            effective: priority,
-                            sequence: Reverse(job.sequence),
-                        });
-                snapshot.priority = dispatch_priority.effective;
+                let dispatch_priority = state
+                    .queue
+                    .get_priority(key)
+                    .copied()
+                    .unwrap_or_else(|| QueuePriority::native(priority, job.sequence));
+                snapshot.priority = dispatch_priority.effective();
                 queued.push((dispatch_priority, snapshot));
             }
         }
@@ -455,14 +541,7 @@ impl RenderScheduler {
 
     pub fn has_foreground_work(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
-        state
-            .jobs
-            .values()
-            .chain(state.pending.values())
-            .any(|job| {
-                effective_priority(job)
-                    .is_some_and(|priority| priority.class >= PriorityClass::Visible)
-            })
+        has_foreground_demand(&state)
     }
 }
 
@@ -476,44 +555,78 @@ fn has_foreground_demand(state: &State) -> bool {
         })
 }
 
-fn preempt_one_lower_priority(state: &mut State, incoming: JobPriority) {
-    if state.running < state.parallelism {
-        return;
-    }
-    let candidate = state
-        .jobs
+fn preempt_lower_priority(state: &mut State) {
+    // Derive needed worker slots directly from all currently queued foreground
+    // jobs so in-place priority updates on already-running jobs never cause
+    // spurious preemption and back-to-back `replace_scope` calls never
+    // double-count idle/cancelling slots.
+    let mut queued_foreground: Vec<JobPriority> = state
+        .queue
         .iter()
-        .filter(|(_, job)| {
-            job.status == JobStatus::Running
-                && !job.cancelled.load(Ordering::Acquire)
-                && effective_priority(job).is_some_and(|priority| priority.class < incoming.class)
-        })
-        .min_by_key(|(_, job)| (effective_priority(job), Reverse(job.sequence)))
-        .map(|(key, _)| key.clone());
-    let Some(key) = candidate else {
+        .filter(|(_, priority)| priority.class >= PriorityClass::Visible)
+        .map(|(_, priority)| priority.effective())
+        .collect();
+    if queued_foreground.is_empty() {
         return;
-    };
-
-    let (demands, subscribers) = {
-        let job = state.jobs.get_mut(&key).unwrap();
-        job.cancelled.store(true, Ordering::Release);
-        (job.demands.clone(), std::mem::take(&mut job.subscribers))
-    };
-    if demands.is_empty() {
+    }
+    queued_foreground.sort_by(|left, right| right.cmp(left));
+    let idle_workers = state.parallelism.saturating_sub(state.running);
+    let already_cancelling = state
+        .jobs
+        .values()
+        .filter(|job| job.status == JobStatus::Running && job.cancelled.load(Ordering::Acquire))
+        .count();
+    let available_slots = idle_workers.saturating_add(already_cancelling);
+    if queued_foreground.len() <= available_slots {
         return;
     }
 
-    if let Some(successor) = state.pending.get_mut(&key) {
-        successor.demands.extend(demands);
-        successor.subscribers.extend(subscribers);
-        return;
+    for &incoming_priority in &queued_foreground[available_slots..] {
+        let candidate = state
+            .jobs
+            .iter()
+            .filter(|(_, job)| {
+                job.status == JobStatus::Running
+                    && !job.cancelled.load(Ordering::Acquire)
+                    && effective_priority(job)
+                        .is_some_and(|priority| priority.class < incoming_priority.class)
+            })
+            .min_by_key(|(_, job)| (effective_priority(job), Reverse(job.sequence)))
+            .map(|(key, _)| key.clone());
+        let Some(key) = candidate else {
+            break;
+        };
+
+        let (demands, subscribers) = {
+            let job = state.jobs.get_mut(&key).unwrap();
+            job.cancelled.store(true, Ordering::Release);
+            (
+                std::mem::take(&mut job.demands),
+                std::mem::take(&mut job.subscribers),
+            )
+        };
+        if demands.is_empty() {
+            continue;
+        }
+
+        if let Some(successor) = state.pending.get_mut(&key) {
+            for (scope, priority) in demands {
+                successor
+                    .demands
+                    .entry(scope)
+                    .and_modify(|existing| *existing = (*existing).max(priority))
+                    .or_insert(priority);
+            }
+            successor.subscribers.extend(subscribers);
+            continue;
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence += 1;
+        let mut successor = new_queued_job(sequence);
+        successor.demands = demands;
+        successor.subscribers = subscribers;
+        state.pending.insert(key, successor);
     }
-    let sequence = state.next_sequence;
-    state.next_sequence += 1;
-    let mut successor = new_queued_job(sequence);
-    successor.demands = demands;
-    successor.subscribers = subscribers;
-    state.pending.insert(key, successor);
 }
 
 impl Drop for RenderScheduler {
@@ -577,6 +690,7 @@ fn new_queued_job(sequence: u64) -> Job {
         sequence,
         queued_at: Instant::now(),
         cancelled: Arc::new(AtomicBool::new(false)),
+        promotion: PromotionCell::new(TaskPriority::Speculative),
     }
 }
 
@@ -585,8 +699,11 @@ fn add_demand(
     scope: DemandScopeId,
     demand: &JobDemand,
     subscriptions: &mut Vec<Subscription>,
-) {
+) -> bool {
     job.demands.insert(scope, demand.priority);
+    let promoted = job
+        .promotion
+        .promote(TaskPriority::from(demand.priority.class));
     if demand.subscribe {
         let (sender, receiver) = oneshot::channel();
         job.subscribers.push(Subscriber { scope, sender });
@@ -595,6 +712,7 @@ fn add_demand(
             receiver,
         });
     }
+    promoted
 }
 
 fn refresh_queue_priority(state: &mut State, key: &JobKey) {
@@ -605,13 +723,9 @@ fn refresh_queue_priority(state: &mut State, key: &JobKey) {
         return;
     }
     if let Some(effective) = effective_priority(job) {
-        state.queue.push(
-            key.clone(),
-            QueuePriority {
-                effective,
-                sequence: Reverse(job.sequence),
-            },
-        );
+        state
+            .queue
+            .push(key.clone(), QueuePriority::native(effective, job.sequence));
     }
 }
 
@@ -620,32 +734,33 @@ fn age_queued_jobs(state: &mut State, interval: Duration) {
         return;
     }
     let now = Instant::now();
-    let keys: Vec<_> = state.queue.iter().map(|(key, _)| key.clone()).collect();
-    for key in keys {
-        let Some(job) = state.jobs.get(&key) else {
-            continue;
-        };
-        let Some(mut priority) = effective_priority(job) else {
-            continue;
-        };
-        if priority.class < PriorityClass::NearViewport {
+    let updates: Vec<(JobKey, QueuePriority)> = state
+        .queue
+        .iter()
+        .filter_map(|(key, current)| {
+            let job = state.jobs.get(key)?;
+            let base = effective_priority(job)?;
+            if base.class >= PriorityClass::NearViewport {
+                return None;
+            }
             let steps = (now.duration_since(job.queued_at).as_nanos() / interval.as_nanos().max(1))
                 .min(3) as u8;
-            let class = (priority.class as u8 + steps).min(PriorityClass::NearViewport as u8);
-            priority.class = match class {
-                0 => PriorityClass::Maintenance,
-                1 => PriorityClass::Speculative,
-                2 => PriorityClass::NearViewport,
+            let aged = (base.class as u8 + steps).min(PriorityClass::NearViewport as u8);
+            let class = match aged {
+                0 => PriorityClass::Speculative,
                 _ => PriorityClass::NearViewport,
             };
-        }
-        state.queue.change_priority(
-            &key,
-            QueuePriority {
-                effective: priority,
+            let next = QueuePriority {
+                class,
+                native_class: class == base.class,
+                rank: base.rank,
                 sequence: Reverse(job.sequence),
-            },
-        );
+            };
+            (next != *current).then(|| (key.clone(), next))
+        })
+        .collect();
+    for (key, next) in updates {
+        state.queue.change_priority(&key, next);
     }
 }
 
@@ -720,45 +835,114 @@ fn pop_next_job(state: &mut State, foreground_only: bool) -> Option<(JobKey, Job
         return state
             .queue
             .pop()
-            .map(|(key, priority)| (key, priority.effective));
+            .map(|(key, priority)| (key, priority.effective()));
     }
     let key = state
         .queue
         .iter()
-        .filter(|(_, priority)| priority.effective.class >= PriorityClass::Visible)
+        .filter(|(_, priority)| priority.class >= PriorityClass::Visible)
         .max_by_key(|(_, priority)| **priority)
         .map(|(key, _)| key.clone())?;
-    let priority = state.queue.remove(&key)?.1.effective;
+    let priority = state.queue.remove(&key)?.1.effective();
     Some((key, priority))
 }
 
 fn worker_loop(shared: Arc<Shared>, foreground_only: bool) {
     loop {
-        let (key, priority, cancellation, started_at) = {
+        let (key, mut priority, promotion, cancellation, has_subscribers, started_at) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.shutdown {
                     return;
                 }
-                age_queued_jobs(&mut state, shared.aging_interval);
+                if !foreground_only {
+                    age_queued_jobs(&mut state, shared.aging_interval);
+                }
                 if let Some((key, priority)) = pop_next_job(&mut state, foreground_only) {
-                    let (cancellation, queue_latency) = {
+                    let (promotion, cancellation, has_subscribers, queue_latency) = {
                         let Some(job) = state.jobs.get_mut(&key) else {
                             continue;
                         };
                         job.status = JobStatus::Running;
-                        (job.cancelled.clone(), job.queued_at.elapsed())
+                        job.promotion.promote(TaskPriority::from(priority.class));
+                        (
+                            job.promotion.clone(),
+                            job.cancelled.clone(),
+                            !job.subscribers.is_empty(),
+                            job.queued_at.elapsed(),
+                        )
                     };
                     state.total_queue_latency += queue_latency;
                     state.running += 1;
-                    break (key, priority, cancellation, Instant::now());
+                    break (
+                        key,
+                        priority,
+                        promotion,
+                        cancellation,
+                        has_subscribers,
+                        Instant::now(),
+                    );
                 }
                 state = shared.wake.wait(state).unwrap();
             }
         };
 
+        // Disk-only speculative prefetch jobs have no in-memory subscriber: if
+        // the derivative is already on disk, skip decode/BGRA swizzle/write
+        // unless a subscriber attached while probing. Whether the probe hits,
+        // misses, or panics, refresh `priority` if a foreground demand attached
+        // while probing.
+        if !has_subscribers && let Some(probe) = &shared.disk_cache_probe {
+            let hit = catch_unwind(AssertUnwindSafe(|| probe(&key))).unwrap_or(false);
+            let skipped = {
+                let mut state = shared.state.lock().unwrap();
+                let still_unsubscribed = state
+                    .jobs
+                    .get(&key)
+                    .is_none_or(|job| job.subscribers.is_empty());
+                if hit && still_unsubscribed {
+                    state.running = state.running.saturating_sub(1);
+                    state.total_execution += started_at.elapsed();
+                    let removed = state.jobs.remove(&key);
+                    let cancelled = cancellation.load(Ordering::Acquire)
+                        || removed.is_none_or(|job| job.demands.is_empty());
+                    if cancelled {
+                        state.cancelled += 1;
+                    } else {
+                        state.completed += 1;
+                    }
+                    if !state.shutdown
+                        && let Some(successor) = state.pending.remove(&key)
+                        && !successor.demands.is_empty()
+                    {
+                        state.jobs.insert(key.clone(), successor);
+                        refresh_queue_priority(&mut state, &key);
+                        preempt_lower_priority(&mut state);
+                    }
+                    let foreground_blocked = !state.shutdown && has_foreground_demand(&state);
+                    shared
+                        .maintenance_admission
+                        .set_foreground_blocked(foreground_blocked);
+                    true
+                } else {
+                    // Refresh `priority` so a foreground subscriber that
+                    // attached mid-probe does not execute at the stale
+                    // speculative priority (whether the probe hit or missed).
+                    if let Some(promoted) = state.jobs.get(&key).and_then(effective_priority) {
+                        priority = promoted;
+                        promotion.promote(TaskPriority::from(promoted.class));
+                    }
+                    false
+                }
+            };
+            if skipped {
+                shared.wake.notify_all();
+                continue;
+            }
+        }
+
         let result = catch_unwind(AssertUnwindSafe(|| {
-            (shared.executor)(&key, priority, &cancellation)
+            (shared.executor)(&key, priority, &promotion, &cancellation)
         }))
         .unwrap_or_else(|_| PreviewState::Error("render worker panicked".into()));
 
@@ -766,33 +950,47 @@ fn worker_loop(shared: Arc<Shared>, foreground_only: bool) {
             let mut state = shared.state.lock().unwrap();
             state.running = state.running.saturating_sub(1);
             state.total_execution += started_at.elapsed();
-            let Some(job) = state.jobs.remove(&key) else {
+            let Some(mut job) = state.jobs.remove(&key) else {
                 continue;
             };
             let cancelled = cancellation.load(Ordering::Acquire) || job.demands.is_empty();
-            if cancelled {
-                state.cancelled += 1;
-            } else {
-                state.completed += 1;
-            }
-            if let Some(successor) = state.pending.remove(&key)
-                && !successor.demands.is_empty()
+            // If a preempted/cancelled render still finished with a valid
+            // `Loaded` preview AND a live successor for the exact same
+            // content-addressed `JobKey` is waiting in `pending`, deliver the
+            // completed image instead of discarding it and re-decoding.
+            let (subscribers, completion) = if !state.shutdown
+                && cancelled
+                && matches!(result, PreviewState::Loaded(_))
+                && state
+                    .pending
+                    .get(&key)
+                    .is_some_and(|successor| !successor.demands.is_empty())
             {
-                state.jobs.insert(key.clone(), successor);
-                refresh_queue_priority(&mut state, &key);
-            }
-            let foreground_blocked = state
-                .jobs
-                .values()
-                .chain(state.pending.values())
-                .any(|job| {
-                    effective_priority(job)
-                        .is_some_and(|priority| priority.class >= PriorityClass::Visible)
-                });
+                let successor = state.pending.remove(&key).unwrap();
+                state.completed += 1;
+                job.subscribers.extend(successor.subscribers);
+                (job.subscribers, Some(result))
+            } else {
+                if cancelled {
+                    state.cancelled += 1;
+                } else {
+                    state.completed += 1;
+                }
+                if !state.shutdown
+                    && let Some(successor) = state.pending.remove(&key)
+                    && !successor.demands.is_empty()
+                {
+                    state.jobs.insert(key.clone(), successor);
+                    refresh_queue_priority(&mut state, &key);
+                    preempt_lower_priority(&mut state);
+                }
+                (job.subscribers, if cancelled { None } else { Some(result) })
+            };
+            let foreground_blocked = !state.shutdown && has_foreground_demand(&state);
             shared
                 .maintenance_admission
                 .set_foreground_blocked(foreground_blocked);
-            (job.subscribers, if cancelled { None } else { Some(result) })
+            (subscribers, completion)
         };
         for subscriber in subscribers {
             let message = completion

@@ -102,7 +102,7 @@ fn xmp_gps_is_authoritative_over_embedded_exif_gps() {
         br#"<rdf:Description exif:GPSLatitude="33,15S" exif:GPSLongitude="151,12E"/>"#,
     )
     .unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let loaded = loader.load_directory(vec![image], Arc::new(AtomicBool::new(false)));
     assert_eq!(loaded[0].coordinate, GeoCoordinate::new(-33.25, 151.2));
 }
@@ -175,7 +175,7 @@ fn reads_xmp_coordinate_and_caches_it() {
         br#"<rdf:Description exif:GPSLatitude="47,30,0N" exif:GPSLongitude="19,3,0E"/>"#,
     )
     .unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let loaded = loader.load_directory(vec![image.clone()], Arc::new(AtomicBool::new(false)));
     let coordinate = loaded[0].coordinate.unwrap();
     assert_eq!(coordinate, GeoCoordinate::new(47.5, 19.05).unwrap());
@@ -192,7 +192,7 @@ fn caches_explicit_coordinate_absence() {
     let cache = tempfile::tempdir().unwrap();
     let image = root.path().join("no-location.jpg");
     fs::write(&image, b"not actually an image").unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let loaded = loader.load_directory(vec![image.clone()], Arc::new(AtomicBool::new(false)));
     assert_eq!(loaded[0].coordinate, None);
     let (cached, missing) =
@@ -209,7 +209,7 @@ fn coordinate_cache_version_does_not_reuse_pre_coordinate_rows() {
     fs::write(&legacy, b"legacy cache remains isolated").unwrap();
     let image = root.path().join("gps.jpg");
     fs::write(&image, gps_jpeg(b'N', b'E')).unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let loaded = loader.load_directory(vec![image], Arc::new(AtomicBool::new(false)));
     assert_eq!(loaded[0].coordinate, GeoCoordinate::new(47.5, 19.05));
     assert_eq!(fs::read(legacy).unwrap(), b"legacy cache remains isolated");
@@ -249,7 +249,7 @@ fn xmp_is_authoritative_and_persistently_cached() {
         br#"<rdf:Description exif:DateTimeOriginal="2018:08:06 11:28:37.000"/>"#,
     )
     .unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let result = loader.load_directory(vec![image.clone()], Arc::new(AtomicBool::new(false)));
     assert!(result[0].capture_time.is_some());
     assert!(
@@ -279,7 +279,7 @@ fn parses_iso8601_element_xmp_and_caches_pre_1970_timestamps() {
         br#"<rdf:Description><exif:DateTimeOriginal>1965-07-20T14:30:00Z</exif:DateTimeOriginal></rdf:Description>"#,
     )
     .unwrap();
-    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, JobLimiter::new(1));
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, ResourceBroker::new(1, 1, 1));
     let first = loader.load_directory(vec![image.clone()], Arc::new(AtomicBool::new(false)));
     let capture = first[0]
         .capture_time
@@ -289,4 +289,110 @@ fn parses_iso8601_element_xmp_and_caches_pre_1970_timestamps() {
         loader.load_cached_directory(vec![image], Arc::new(AtomicBool::new(false)));
     assert!(missing.is_empty());
     assert_eq!(cached[0].capture_time, Some(capture));
+}
+
+#[test]
+fn interactive_cached_metadata_is_not_starved_by_cpu_blocked_enrichment() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let uncached = root.path().join("uncached.jpg");
+    let interactive_img = root.path().join("selected.jpg");
+    fs::write(&uncached, b"uncached").unwrap();
+    fs::write(&interactive_img, b"selected").unwrap();
+
+    // Cpu = 1 (held by foreground render), DiskIo = 2 (available for Interactive).
+    let broker = ResourceBroker::new(1, 1, 2);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let held_cpu = broker
+        .acquire(ResourceKind::Cpu, TaskPriority::Interactive, &cancelled)
+        .unwrap();
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 1, broker.clone());
+
+    let bg_cancelled = Arc::new(AtomicBool::new(false));
+    let bg_handle = {
+        let loader = loader.clone();
+        let uncached = uncached.clone();
+        let bg_cancelled = Arc::clone(&bg_cancelled);
+        std::thread::spawn(move || loader.load_directory(vec![uncached], bg_cancelled))
+    };
+
+    // Wait until background enrichment is gated on DiskIo by the active Interactive Cpu permit.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background metadata enrichment did not wait on DiskIo permit"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let started = std::time::Instant::now();
+    let (entries, missing) = loader.load_cached_directory_with_priority(
+        vec![interactive_img],
+        Arc::new(AtomicBool::new(false)),
+        TaskPriority::Interactive,
+    );
+    assert_eq!(entries.len(), 1);
+    assert_eq!(missing.len(), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "Interactive cached metadata must not wait behind Cpu-blocked enrichment"
+    );
+
+    bg_cancelled.store(true, Ordering::Release);
+    drop(held_cpu);
+    let _ = bg_handle.join().unwrap();
+}
+
+#[test]
+fn interactive_raw_gates_metadata_storm_until_complete() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = (0..64)
+        .map(|i| {
+            let path = root.path().join(format!("photo_{i:03}.jpg"));
+            fs::write(&path, b"not-a-jpeg-header").unwrap();
+            path
+        })
+        .collect();
+
+    let broker = ResourceBroker::new(8, 2, 6);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let held_raw = broker
+        .acquire(
+            ResourceKind::RawDecode,
+            TaskPriority::Interactive,
+            &cancelled,
+        )
+        .unwrap();
+    let loader = MetadataLoader::new(cache.path().to_path_buf(), 4, broker.clone());
+
+    let bg_cancelled = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let loader = loader.clone();
+        let paths = paths.clone();
+        let bg_cancelled = Arc::clone(&bg_cancelled);
+        std::thread::spawn(move || loader.load_directory(paths, bg_cancelled))
+    };
+
+    // Wait until metadata workers park on DiskIo, then verify zero DiskIo
+    // permits are admitted while the Interactive RAW permit is held.
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "metadata storm did not queue on DiskIo"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        broker.snapshot().disk_io.active,
+        0,
+        "NearViewport metadata storm must not claim DiskIo while Interactive RAW is active"
+    );
+
+    drop(held_raw);
+    let loaded = worker.join().unwrap();
+    assert_eq!(loaded.len(), 64);
 }

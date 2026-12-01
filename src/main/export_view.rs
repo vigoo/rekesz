@@ -345,6 +345,16 @@ pub(crate) struct ExportJobHandle {
     pub(crate) cancelled: Arc<AtomicBool>,
 }
 
+/// Export session queued behind an already-running export so multiple sessions
+/// execute sequentially rather than contending on `UserBatch` permits.
+pub(crate) struct QueuedExportJob {
+    pub(crate) id: u64,
+    pub(crate) items: Vec<ExportJobItem>,
+    pub(crate) settings: ExportSettings,
+    pub(crate) progress: Arc<Mutex<ExportJobState>>,
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
 impl ExportJobHandle {
     pub(crate) fn snapshot(&self) -> ExportJobState {
         self.progress
@@ -354,7 +364,10 @@ impl ExportJobHandle {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.snapshot().status == ExportStatus::Running
+        matches!(
+            self.snapshot().status,
+            ExportStatus::Queued | ExportStatus::Running
+        )
     }
 }
 
@@ -615,7 +628,10 @@ impl PictureBrowser {
 
         self.next_export_job_id = self.next_export_job_id.wrapping_add(1).max(1);
         let id = self.next_export_job_id;
-        let state = ExportJobState::new(id, scope_label, destination, &settings, items.len());
+        let mut state = ExportJobState::new(id, scope_label, destination, &settings, items.len());
+        if self.export_running {
+            state.status = ExportStatus::Queued;
+        }
         let progress = Arc::new(Mutex::new(state));
         let cancelled = Arc::new(AtomicBool::new(false));
         self.export_jobs.insert(
@@ -627,7 +643,7 @@ impl PictureBrowser {
             },
         );
         // Keep the activity history bounded to recent sessions while never
-        // dropping running exports.
+        // dropping running or queued exports.
         if self.export_jobs.len() > 20 {
             while self.export_jobs.len() > 20 {
                 if let Some(pos) = self.export_jobs.iter().rposition(|job| !job.is_running()) {
@@ -638,39 +654,107 @@ impl PictureBrowser {
             }
         }
 
+        let job = QueuedExportJob {
+            id,
+            items,
+            settings,
+            progress,
+            cancelled,
+        };
+        if self.export_running {
+            self.queued_export_jobs.push_back(job);
+        } else {
+            self.spawn_export_session(job, cx);
+        }
+        self.schedule_scheduler_refresh(cx);
+        cx.notify();
+    }
+
+    fn spawn_export_session(&mut self, job: QueuedExportJob, cx: &mut Context<Self>) {
+        self.export_running = true;
+        if let Ok(mut state) = job.progress.lock() {
+            state.status = ExportStatus::Running;
+        }
+        let id = job.id;
+        let items = job.items;
+        let settings = job.settings;
+        let job_progress = job.progress;
+        let job_cancelled = job.cancelled;
         let pipeline = self.render_pipeline.pipeline.clone();
         let background = cx.background_executor().clone();
-        let job_progress = Arc::clone(&progress);
-        let job_cancelled = Arc::clone(&cancelled);
         let task = background.spawn(async move {
-            export::run_export_session(
-                &pipeline,
-                &items,
-                &settings,
-                &job_progress,
-                &job_cancelled,
-                || {},
-            );
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                export::run_export_session(
+                    &pipeline,
+                    &items,
+                    &settings,
+                    &job_progress,
+                    &job_cancelled,
+                    || {},
+                );
+            }));
+            if outcome.is_err() {
+                let mut state = job_progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.current_file = None;
+                state.failed = state.failed.max(1);
+                state.completed = state.total;
+                state.status = ExportStatus::Completed;
+                state.errors.push(export::ExportFileError {
+                    source: PathBuf::new(),
+                    message: "Export worker panicked unexpectedly.".to_owned(),
+                });
+            }
         });
         cx.spawn(async move |this, cx| {
             task.await;
             this.update(cx, |this, cx| {
+                this.export_running = false;
                 if let Some(job) = this.export_jobs.iter().find(|job| job.id == id) {
                     let snapshot = job.snapshot();
                     this.settings_status = Some(snapshot.completion_banner());
                 }
+                this.start_next_queued_export(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
-        self.schedule_scheduler_refresh(cx);
-        cx.notify();
+    }
+
+    fn start_next_queued_export(&mut self, cx: &mut Context<Self>) {
+        if self.export_running {
+            return;
+        }
+        while let Some(next) = self.queued_export_jobs.pop_front() {
+            if next.cancelled.load(Ordering::Acquire) {
+                if let Ok(mut state) = next.progress.lock() {
+                    state.status = ExportStatus::Cancelled;
+                }
+                continue;
+            }
+            self.spawn_export_session(next, cx);
+            break;
+        }
     }
 
     pub(crate) fn cancel_export_job(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(job) = self.export_jobs.iter().find(|job| job.id == id) {
             job.cancelled.store(true, Ordering::Release);
+            if let Some(pos) = self.queued_export_jobs.iter().position(|q| q.id == id) {
+                let queued = self.queued_export_jobs.remove(pos).unwrap();
+                if let Ok(mut state) = queued.progress.lock() {
+                    state.status = ExportStatus::Cancelled;
+                }
+            } else {
+                // Wake any ResourceBroker pool waiters so a running export
+                // blocked on permit acquisition observes cancellation immediately.
+                let broker = self.render_pipeline.broker();
+                broker.notify_pool(scheduler::ResourceKind::Cpu);
+                broker.notify_pool(scheduler::ResourceKind::RawDecode);
+                broker.notify_pool(scheduler::ResourceKind::DiskIo);
+            }
             cx.notify();
         }
     }
@@ -684,7 +768,14 @@ impl PictureBrowser {
     pub(crate) fn running_export_count(&self) -> usize {
         self.export_jobs
             .iter()
-            .filter(|job| job.is_running())
+            .filter(|job| job.snapshot().status == ExportStatus::Running)
+            .count()
+    }
+
+    pub(crate) fn queued_export_count(&self) -> usize {
+        self.export_jobs
+            .iter()
+            .filter(|job| job.snapshot().status == ExportStatus::Queued)
             .count()
     }
 
@@ -697,12 +788,18 @@ impl PictureBrowser {
             .map(ExportJobHandle::snapshot)
             .filter(|s| s.status == ExportStatus::Running)
             .collect();
+        let queued_count = self.queued_export_count();
         if running.is_empty() {
-            return None;
+            let queued = self
+                .export_jobs
+                .iter()
+                .map(ExportJobHandle::snapshot)
+                .find(|s| s.status == ExportStatus::Queued)?;
+            return Some((0, queued.total, queued.status_bar_label()));
         }
         let completed: usize = running.iter().map(|s| s.completed).sum();
         let total: usize = running.iter().map(|s| s.total).sum();
-        let label = if running.len() == 1 {
+        let mut label = if running.len() == 1 {
             running.remove(0).status_bar_label()
         } else {
             let current = running.iter().find_map(|s| s.current_file.as_deref());
@@ -717,6 +814,9 @@ impl PictureBrowser {
                 ),
             }
         };
+        if queued_count > 0 {
+            label.push_str(&format!(" · {queued_count} queued"));
+        }
         Some((completed, total, label))
     }
 

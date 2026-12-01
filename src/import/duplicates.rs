@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::scheduler::{ResourceBroker, ResourceKind, TaskPriority};
+
 /// Safety budget for the walk, mirroring the source scan; mount cycles and
 /// pathological trees stop here instead of hanging the build.
 const MAX_INDEX_DIRECTORIES: usize = 24 * 1024;
@@ -34,6 +36,15 @@ impl LibraryIndex {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
     ) -> Result<Self, BuildError> {
+        Self::build_with_broker(root, None, cancel, progress)
+    }
+
+    pub fn build_with_broker(
+        root: &Path,
+        broker: Option<&ResourceBroker>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<Self, BuildError> {
         let mut keys = HashSet::new();
         let mut files = 0_u64;
         let mut visited = HashSet::new();
@@ -45,6 +56,16 @@ impl LibraryIndex {
             if !visited.insert(directory.clone()) || visited.len() > MAX_INDEX_DIRECTORIES {
                 continue;
             }
+            let _disk_permit = if let Some(broker) = broker {
+                let Some(permit) =
+                    broker.acquire(ResourceKind::DiskIo, TaskPriority::UserBatch, cancel)
+                else {
+                    return Err(BuildError::Cancelled);
+                };
+                Some(permit)
+            } else {
+                None
+            };
             let entries = match std::fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(_) => continue,

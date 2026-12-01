@@ -5,14 +5,14 @@
 //! and stage metrics; pixel algorithms remain in lower rendering modules.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -22,42 +22,15 @@ use crate::{
         cache::{DecodedSourceCache, DecodedSourceKey},
         plan::{RenderPlan, RenderStage},
     },
+    scheduler::{PromotionCell, ResourceBroker, ResourceKind, TaskPriority},
 };
-
-/// Urgency of a render invocation for internal pipeline permit pools.
-///
-/// - [`Self::Interactive`] (active full-screen photo, triage focus, map card)
-///   wins every fresh permit immediately and can consume the reserved slot.
-/// - [`Self::Visible`] (on-screen grid/people/import thumbnails) can use all
-///   slots immediately whenever no interactive request is waiting, avoiding
-///   artificial reserve stalls while still yielding to interactive arrivals.
-/// - [`Self::Background`] (near-viewport, speculative prefetch, face analysis,
-///   export) leaves the reserved slot open and yields to foreground waiters
-///   until [`BACKGROUND_PERMIT_GRACE`] elapses.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub enum RenderPriority {
-    #[default]
-    Background,
-    Visible,
-    Interactive,
-}
-
-impl RenderPriority {
-    pub const fn from_interactive(interactive: bool) -> Self {
-        if interactive {
-            Self::Interactive
-        } else {
-            Self::Background
-        }
-    }
-}
 
 pub struct RenderInvocation<'a> {
     pub path: PathBuf,
     pub variant: RenderVariant,
     pub render_identity: RenderIdentity,
     pub recipe: Option<&'a DevelopRecipe>,
-    pub priority: RenderPriority,
+    pub priority: TaskPriority,
     pub durable_cache_write: bool,
 }
 
@@ -65,17 +38,14 @@ pub struct RenderInvocation<'a> {
 mod tests;
 
 /// Blocking render stages and their independent resource limits. The scheduler
-/// owns prioritization; this type owns cache I/O, weighted decode permits, and
-/// disposable low-priority persistence.
+/// owns prioritization; this type acquires cache I/O and decode permits from
+/// the shared [`ResourceBroker`] and owns disposable low-priority persistence.
 #[derive(Clone)]
 pub struct RenderPipeline {
     backend: Arc<RenderBackend>,
     decoded_sources: Arc<DecodedSourceCache>,
-    cache_reads: Arc<PermitPool>,
-    cpu: Arc<PermitPool>,
-    raw_cpu: Arc<PermitPool>,
+    broker: ResourceBroker,
     cache_writer: Arc<CacheWriter>,
-    raw_pool: Arc<rayon::ThreadPool>,
     metrics: Arc<PipelineMetrics>,
 }
 
@@ -172,57 +142,168 @@ impl PipelineMetrics {
     }
 }
 
+const CACHE_WRITER_QUEUE_CAPACITY: usize = 32;
+
+/// Live snapshot of the background persistent disk-cache writer queue.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheWriterSnapshot {
+    pub queued: usize,
+    pub capacity: usize,
+    pub written: u64,
+    pub dropped: u64,
+    pub failed: u64,
+}
+
 struct CacheWrite {
     request: RenderRequest,
     identity: SourceIdentity,
     rendered: Arc<RenderedImage>,
 }
 
+struct CacheWriterQueue {
+    items: VecDeque<CacheWrite>,
+    writing: bool,
+    closed: bool,
+}
+
 struct CacheWriter {
-    sender: Mutex<Option<mpsc::SyncSender<CacheWrite>>>,
+    shared: Arc<(Mutex<CacheWriterQueue>, Condvar)>,
+    capacity: usize,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     metrics: Arc<PipelineMetrics>,
 }
 
 impl CacheWriter {
-    fn write(&self, mut write: CacheWrite, durable: bool, cancelled: &AtomicBool) {
-        loop {
-            let guard = self
-                .sender
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(sender) = guard.as_ref() else {
-                return;
-            };
-            let result = sender.try_send(write);
-            drop(guard);
-            match result {
-                Ok(()) => return,
-                Err(mpsc::TrySendError::Full(returned)) if durable => {
-                    if cancelled.load(Ordering::Acquire) {
-                        return;
+    fn new(backend: Arc<RenderBackend>, metrics: Arc<PipelineMetrics>, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let shared = Arc::new((
+            Mutex::new(CacheWriterQueue {
+                items: VecDeque::with_capacity(capacity),
+                writing: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker_metrics = Arc::clone(&metrics);
+        let worker = thread::Builder::new()
+            .name("rekesz-cache-writer".into())
+            .spawn(move || {
+                loop {
+                    let write = {
+                        let (lock, wake) = &*worker_shared;
+                        let mut queue =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            if let Some(item) = queue.items.pop_front() {
+                                queue.writing = true;
+                                break Some(item);
+                            }
+                            if queue.closed {
+                                break None;
+                            }
+                            queue = wake
+                                .wait(queue)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                    };
+                    let Some(write) = write else {
+                        break;
+                    };
+                    worker_shared.1.notify_all();
+                    let started = Instant::now();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.store_cache(&write.request, &write.identity, &write.rendered)
+                    }));
+                    match outcome {
+                        Ok(Ok(true)) => {
+                            worker_metrics.cache_writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(Ok(false)) => {
+                            worker_metrics
+                                .rejected_cache_writes
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            worker_metrics
+                                .failed_cache_writes
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    write = returned;
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    worker_metrics.cache_encode_and_write.record(started);
+                    let mut queue = worker_shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.writing = false;
                 }
-                Err(mpsc::TrySendError::Full(_)) => {
-                    self.metrics
-                        .dropped_cache_writes
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            })
+            .expect("failed to start cache writer");
+        Self {
+            shared,
+            capacity,
+            worker: Mutex::new(Some(worker)),
+            metrics,
+        }
+    }
+
+    fn snapshot(&self) -> CacheWriterSnapshot {
+        let queue = self
+            .shared
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued = (queue.items.len() + usize::from(queue.writing)).min(self.capacity);
+        drop(queue);
+        CacheWriterSnapshot {
+            queued,
+            capacity: self.capacity,
+            written: self.metrics.cache_writes.load(Ordering::Relaxed),
+            dropped: self.metrics.dropped_cache_writes.load(Ordering::Relaxed),
+            failed: self.metrics.failed_cache_writes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn write(&self, write: CacheWrite, durable: bool, cancelled: &AtomicBool) {
+        let (lock, wake) = &*self.shared;
+        let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if queue.closed {
+                return;
             }
+            if queue.items.len() < self.capacity {
+                queue.items.push_back(write);
+                drop(queue);
+                wake.notify_all();
+                return;
+            }
+            if !durable {
+                drop(queue);
+                self.metrics
+                    .dropped_cache_writes
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let (next, _) = wake
+                .wait_timeout(queue, Duration::from_millis(20))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue = next;
         }
     }
 }
 
 impl Drop for CacheWriter {
     fn drop(&mut self) {
-        self.sender
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        {
+            let (lock, wake) = &*self.shared;
+            let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.closed = true;
+            drop(queue);
+            wake.notify_all();
+        }
         if let Some(worker) = self
             .worker
             .get_mut()
@@ -253,171 +334,28 @@ impl Drop for CacheWriter {
     }
 }
 
-/// How long a background (non-interactive) waiter waits before it is
-/// admitted on freed capacity even with interactive waiters present.
-/// Interactive demand still wins every fresh admission and keeps its
-/// reserve; the grace only guarantees that long-running background work —
-/// face analysis, preflight decodes — cannot starve indefinitely under
-/// sustained interactive traffic.
-const BACKGROUND_PERMIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
-struct PermitPool {
-    name: &'static str,
-    state: Mutex<PermitState>,
-    wake: Condvar,
-    capacity: usize,
-    interactive_reserve: usize,
-}
-
-struct PermitState {
-    available: usize,
-    waiting_interactive: usize,
-    waiting_visible: usize,
-}
-
-struct Permit<'a> {
-    pool: &'a PermitPool,
-    units: usize,
-}
-
-impl PermitPool {
-    fn new(name: &'static str, capacity: usize, interactive_reserve: usize) -> Self {
-        Self {
-            name,
-            state: Mutex::new(PermitState {
-                available: capacity,
-                waiting_interactive: 0,
-                waiting_visible: 0,
-            }),
-            wake: Condvar::new(),
-            capacity,
-            interactive_reserve: interactive_reserve.min(capacity),
-        }
-    }
-
-    fn acquire(
-        &self,
-        requested: usize,
-        priority: RenderPriority,
-        cancelled: &AtomicBool,
-    ) -> Option<Permit<'_>> {
-        let units = requested.min(self.capacity).max(1);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match priority {
-            RenderPriority::Interactive => state.waiting_interactive += 1,
-            RenderPriority::Visible => state.waiting_visible += 1,
-            RenderPriority::Background => {}
-        }
-        let enqueued = std::time::Instant::now();
-        loop {
-            let grace_elapsed = priority != RenderPriority::Interactive
-                && enqueued.elapsed() >= BACKGROUND_PERMIT_GRACE;
-            let admissible = match priority {
-                RenderPriority::Interactive => state.available >= units,
-                RenderPriority::Visible => {
-                    (state.waiting_interactive == 0 && state.available >= units)
-                        || (grace_elapsed && state.available >= units)
-                }
-                RenderPriority::Background => {
-                    (state.waiting_interactive == 0
-                        && state.waiting_visible == 0
-                        && state.available >= units.saturating_add(self.interactive_reserve))
-                        || (grace_elapsed && state.available >= units)
-                }
-            };
-            if admissible {
-                let notify_waiters = match priority {
-                    RenderPriority::Interactive => {
-                        state.waiting_interactive -= 1;
-                        state.waiting_interactive == 0
-                    }
-                    RenderPriority::Visible => {
-                        state.waiting_visible -= 1;
-                        state.waiting_visible == 0
-                    }
-                    RenderPriority::Background => false,
-                };
-                state.available -= units;
-                if notify_waiters && state.available > 0 {
-                    self.wake.notify_all();
-                }
-                let waited = enqueued.elapsed();
-                if priority == RenderPriority::Background
-                    && waited >= std::time::Duration::from_secs(5)
-                {
-                    crate::trace::slow_event(&format!(
-                        "permit pool {}: background admitted after {} (available {} · interactive waiters {} · visible waiters {})",
-                        self.name,
-                        crate::trace::secs(waited),
-                        state.available,
-                        state.waiting_interactive,
-                        state.waiting_visible,
-                    ));
-                }
-                return Some(Permit { pool: self, units });
-            }
-            if cancelled.load(Ordering::Acquire) {
-                match priority {
-                    RenderPriority::Interactive => {
-                        state.waiting_interactive -= 1;
-                        self.wake.notify_all();
-                    }
-                    RenderPriority::Visible => {
-                        state.waiting_visible -= 1;
-                        self.wake.notify_all();
-                    }
-                    RenderPriority::Background => {}
-                }
-                return None;
-            }
-            // An aged waiter must not lose freed capacity to fresher demand
-            // racing it on the condvar: once the grace is spent, poll fast
-            // enough to claim the next free unit.
-            let poll = if priority != RenderPriority::Interactive && grace_elapsed {
-                std::time::Duration::from_millis(1)
-            } else {
-                std::time::Duration::from_millis(20)
-            };
-            state = self
-                .wake
-                .wait_timeout(state, poll)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-            let waited = enqueued.elapsed();
-            if priority == RenderPriority::Background
-                && waited >= std::time::Duration::from_secs(10)
-                && waited - std::time::Duration::from_secs(waited.as_secs() / 10 * 10) < poll
-            {
-                crate::trace::slow_event(&format!(
-                    "permit pool {}: background STILL waiting after {} (available {} · interactive waiters {} · visible waiters {})",
-                    self.name,
-                    crate::trace::secs(waited),
-                    state.available,
-                    state.waiting_interactive,
-                    state.waiting_visible,
-                ));
-            }
-        }
-    }
-}
-
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        let mut state = self
-            .pool
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.available = (state.available + self.units).min(self.pool.capacity);
-        drop(state);
-        self.pool.wake.notify_all();
-    }
-}
-
 impl RenderPipeline {
+    pub fn with_broker(
+        cache_root: PathBuf,
+        broker: ResourceBroker,
+        source_cache_capacity: usize,
+    ) -> Self {
+        let backend = Arc::new(RenderBackend::new(cache_root));
+        let metrics = Arc::new(PipelineMetrics::default());
+        let cache_writer = Arc::new(CacheWriter::new(
+            backend.clone(),
+            metrics.clone(),
+            CACHE_WRITER_QUEUE_CAPACITY,
+        ));
+        Self {
+            backend,
+            decoded_sources: Arc::new(DecodedSourceCache::new(source_cache_capacity)),
+            broker,
+            cache_writer,
+            metrics,
+        }
+    }
+
     pub fn with_source_cache_capacity(
         cache_root: PathBuf,
         parallelism: usize,
@@ -425,79 +363,39 @@ impl RenderPipeline {
         source_cache_capacity: usize,
     ) -> Self {
         assert!(raw_parallelism > 0, "RAW parallelism must be positive");
-        let backend = Arc::new(RenderBackend::new(cache_root));
-        let metrics = Arc::new(PipelineMetrics::default());
-        let (cache_writes, receiver) = mpsc::sync_channel::<CacheWrite>(2);
-        let writer_backend = backend.clone();
-        let writer_metrics = metrics.clone();
-        let worker = thread::Builder::new()
-            .name("rekesz-cache-writer".into())
-            .spawn(move || {
-                while let Ok(write) = receiver.recv() {
-                    let started = Instant::now();
-                    match writer_backend.store_cache(
-                        &write.request,
-                        &write.identity,
-                        &write.rendered,
-                    ) {
-                        Ok(true) => {
-                            writer_metrics.cache_writes.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(false) => {
-                            writer_metrics
-                                .rejected_cache_writes
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            writer_metrics
-                                .failed_cache_writes
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    writer_metrics.cache_encode_and_write.record(started);
-                }
-            })
-            .expect("failed to start cache writer");
-        let cache_writer = Arc::new(CacheWriter {
-            sender: Mutex::new(Some(cache_writes)),
-            worker: Mutex::new(Some(worker)),
-            metrics: metrics.clone(),
-        });
-        Self {
-            backend,
-            decoded_sources: Arc::new(DecodedSourceCache::new(source_cache_capacity)),
-            cache_reads: Arc::new(PermitPool::new(
-                "cache-reads",
-                parallelism.clamp(1, 4) + usize::from(parallelism > 1),
-                usize::from(parallelism > 1),
-            )),
-            cpu: Arc::new(PermitPool::new(
-                "cpu",
-                parallelism.max(1),
-                usize::from(parallelism > 1),
-            )),
-            raw_cpu: Arc::new(PermitPool::new(
-                "raw-cpu",
-                raw_parallelism,
-                usize::from(raw_parallelism > 1),
-            )),
-            cache_writer,
-            // Rawler uses Rayon internally. Install RAW work in a dedicated,
-            // bounded pool so multiple scheduler workers do not each expand
-            // into the unrestricted global pool.
-            raw_pool: Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(
-                        std::thread::available_parallelism()
-                            .map(usize::from)
-                            .unwrap_or(1),
-                    )
-                    .thread_name(|index| format!("rekesz-raw-{index}"))
-                    .build()
-                    .expect("failed to start RAW processing pool"),
-            ),
-            metrics,
+        let broker = ResourceBroker::for_parallelism(parallelism, raw_parallelism);
+        Self::with_broker(cache_root, broker, source_cache_capacity)
+    }
+
+    pub fn broker(&self) -> &ResourceBroker {
+        &self.broker
+    }
+
+    pub fn cache_writer_snapshot(&self) -> CacheWriterSnapshot {
+        self.cache_writer.snapshot()
+    }
+
+    /// Lightweight metadata-only probe for disk-only speculative prefetch:
+    /// returns `true` when the persistent cache already holds this derivative,
+    /// avoiding disk reads, decodes, `.access` writes, and `cache_hits` churn.
+    pub fn has_disk_cache(
+        &self,
+        path: &std::path::Path,
+        variant: RenderVariant,
+        render_identity: RenderIdentity,
+    ) -> bool {
+        if matches!(variant, RenderVariant::Full) {
+            return false;
         }
+        let request = RenderRequest {
+            path: path.to_path_buf(),
+            variant,
+            identity: render_identity,
+        };
+        let Ok(identity) = self.backend.source_identity(&request) else {
+            return false;
+        };
+        self.backend.has_disk_cache(&request, identity.as_ref())
     }
 
     pub fn stats(&self) -> PipelineStats {
@@ -534,7 +432,7 @@ impl RenderPipeline {
                 variant,
                 render_identity: RenderIdentity::default(),
                 recipe: None,
-                priority: RenderPriority::from_interactive(interactive),
+                priority: TaskPriority::from_interactive(interactive),
                 durable_cache_write,
             },
             cancelled,
@@ -546,7 +444,16 @@ impl RenderPipeline {
         invocation: RenderInvocation<'_>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Arc<RenderedImage>, Arc<str>> {
-        self.render_with_decode_cache(invocation, cancelled, true, None)
+        self.render_with_decode_cache(invocation, None, cancelled, true, None)
+    }
+
+    pub fn render_with_recipe_promotable(
+        &self,
+        invocation: RenderInvocation<'_>,
+        promotion: Option<&PromotionCell>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Arc<RenderedImage>, Arc<str>> {
+        self.render_with_decode_cache(invocation, promotion, cancelled, true, None)
     }
 
     pub fn render_analysis(
@@ -556,6 +463,7 @@ impl RenderPipeline {
     ) -> Result<Arc<RenderedImage>, Arc<str>> {
         self.render_with_decode_cache(
             invocation,
+            None,
             cancelled,
             false,
             Some(crate::rendering::analysis_memory_budget()),
@@ -565,6 +473,7 @@ impl RenderPipeline {
     fn render_with_decode_cache(
         &self,
         invocation: RenderInvocation<'_>,
+        promotion: Option<&PromotionCell>,
         cancelled: &Arc<AtomicBool>,
         cache_decoded_source: bool,
         analysis_memory_budget: Option<usize>,
@@ -577,6 +486,13 @@ impl RenderPipeline {
             priority,
             durable_cache_write,
         } = invocation;
+        let acquire_permit = |kind: ResourceKind| match promotion {
+            Some(cell) => self
+                .broker
+                .acquire_promotable(kind, cell.clone(), cancelled)
+                .map(|(permit, _)| permit),
+            None => self.broker.acquire(kind, priority, cancelled),
+        };
         let mut plan = RenderPlan::compile(path.clone(), variant, render_identity, recipe)
             .map_err(Arc::from)?;
         if let Some(budget) = analysis_memory_budget {
@@ -594,7 +510,7 @@ impl RenderPipeline {
             // durable disk derivatives; skip disk cache probes completely.
             (None, Ok(None))
         } else {
-            let Some(_permit) = self.cache_reads.acquire(1, priority, cancelled) else {
+            let Some(_permit) = acquire_permit(ResourceKind::DiskIo) else {
                 return Err("render cancelled".into());
             };
             if cancelled.load(Ordering::Acquire) {
@@ -616,9 +532,6 @@ impl RenderPipeline {
         match cached {
             Ok(Some(rendered)) => {
                 self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("render cancelled".into());
-                }
                 return Ok(Arc::new(rendered));
             }
             Ok(None) if variant == RenderVariant::Full => {
@@ -639,7 +552,7 @@ impl RenderPipeline {
         let decode_started = Instant::now();
         let is_raw = plan.is_raw_decode();
         let decode_with_permits = || {
-            let Some(_permit) = self.cpu.acquire(1, priority, cancelled) else {
+            let Some(_permit) = acquire_permit(ResourceKind::Cpu) else {
                 return Err(image::ImageError::Decoding(
                     image::error::DecodingError::new(
                         image::error::ImageFormatHint::Unknown,
@@ -648,7 +561,7 @@ impl RenderPipeline {
                 ));
             };
             let _raw_permit = if is_raw {
-                let Some(permit) = self.raw_cpu.acquire(1, priority, cancelled) else {
+                let Some(permit) = acquire_permit(ResourceKind::RawDecode) else {
                     return Err(image::ImageError::Decoding(
                         image::error::DecodingError::new(
                             image::error::ImageFormatHint::Unknown,
@@ -669,7 +582,7 @@ impl RenderPipeline {
                 ));
             }
             if is_raw {
-                self.raw_pool
+                crate::scheduler::shared_compute_pool()
                     .install(|| self.backend.decode_source(&plan, cancelled))
             } else {
                 self.backend.decode_source(&plan, cancelled)
@@ -695,7 +608,7 @@ impl RenderPipeline {
         };
         self.metrics.source_decode.record(decode_started);
         let rendered = decoded.and_then(|decoded| {
-            let Some(_permit) = self.cpu.acquire(1, priority, cancelled) else {
+            let Some(_permit) = acquire_permit(ResourceKind::Cpu) else {
                 return Err(image::ImageError::Decoding(
                     image::error::DecodingError::new(
                         image::error::ImageFormatHint::Unknown,
@@ -705,7 +618,7 @@ impl RenderPipeline {
             };
             let needs_raw_pool = decoded.raw_linear.is_some();
             let _raw_permit = if needs_raw_pool {
-                let Some(permit) = self.raw_cpu.acquire(1, priority, cancelled) else {
+                let Some(permit) = acquire_permit(ResourceKind::RawDecode) else {
                     return Err(image::ImageError::Decoding(
                         image::error::DecodingError::new(
                             image::error::ImageFormatHint::Unknown,
@@ -719,7 +632,7 @@ impl RenderPipeline {
             };
             let transform_started = Instant::now();
             let result = if needs_raw_pool {
-                self.raw_pool
+                crate::scheduler::shared_compute_pool()
                     .install(|| self.backend.render_source(&plan, decoded, cancelled))
             } else {
                 self.backend.render_source(&plan, decoded, cancelled)
@@ -729,12 +642,12 @@ impl RenderPipeline {
         });
         match rendered {
             Ok(rendered) => {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("render cancelled".into());
-                }
-                // Never delay pixels behind PNG encoding or filesystem writes.
-                // If the tiny maintenance queue is full, this cache write is
-                // disposable and a future request may regenerate it.
+                // Once pixels are already computed, return them so the
+                // scheduler can deliver them to any live successor instead of
+                // discarding completed work; if cancelled or promoted to
+                // foreground mid-render, never block on a full cache-writer queue.
+                let was_cancelled = cancelled.load(Ordering::Acquire);
+                let promoted_foreground = promotion.is_some_and(|cell| cell.get().is_foreground());
                 let rendered = Arc::new(rendered);
                 let cache_write_allowed = plan.includes(RenderStage::CacheWriteEligible)
                     && (!matches!(variant, RenderVariant::FaceCrop { .. }) || durable_cache_write);
@@ -745,7 +658,7 @@ impl RenderPipeline {
                             identity,
                             rendered: rendered.clone(),
                         },
-                        durable_cache_write,
+                        durable_cache_write && !was_cancelled && !promoted_foreground,
                         cancelled,
                     );
                 }

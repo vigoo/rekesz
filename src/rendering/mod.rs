@@ -302,6 +302,16 @@ impl RenderBackend {
         self.disk_cache.load(request, identity, &self.raw)
     }
 
+    fn has_disk_cache(&self, request: &RenderRequest, identity: Option<&SourceIdentity>) -> bool {
+        if matches!(request.variant, RenderVariant::Full) {
+            return false;
+        }
+        let Some(identity) = identity else {
+            return false;
+        };
+        self.disk_cache.contains(request, identity, &self.raw)
+    }
+
     fn disk_cache_usage(&self) -> Result<cache::DiskCacheUsage, String> {
         self.disk_cache.usage()
     }
@@ -402,7 +412,6 @@ impl RenderBackend {
         fidelity_warnings |= raw_fidelity;
         let developed =
             apply_face_variant(developed, plan.request().variant, effective_face_transform);
-        let image = resize::output(developed, plan.resize());
         if cancelled.load(Ordering::Acquire) {
             return Err(image::ImageError::Decoding(
                 image::error::DecodingError::new(
@@ -411,6 +420,7 @@ impl RenderBackend {
                 ),
             ));
         }
+        let image = resize::output(developed, plan.resize());
         let output_dimensions = (image.width(), image.height());
         Ok(RenderedImage {
             image,

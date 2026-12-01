@@ -46,12 +46,13 @@ use {
     crate::{
         catalog,
         config::FaceGpuPolicy,
-        jobs::JobLimiter,
         rendering::{
             DECODER_MODEL_ID, RenderIdentity, RenderVariant,
             pipeline::{RenderInvocation, RenderPipeline},
         },
-        scheduler::{MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler},
+        scheduler::{
+            MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler, ResourceBroker,
+        },
     },
     alignment::{PixelFace, align_face, similarity_transform},
     analysis::{

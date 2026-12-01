@@ -67,18 +67,22 @@ impl PictureBrowser {
             switcher: Vec::new(),
             switcher_filter,
         });
+        let admission = self.maintenance_admission.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             // The page query consumes root/cancelled; the switcher gets its
             // own clones.
             let switcher_root = root.clone();
             let switcher_cancelled = cancelled.clone();
-            let page = cx
-                .background_executor()
-                .spawn(async move { fetch_triage_page(&root, source, person_id, 0, cancelled) });
+            let page_admission = admission.clone();
+            let page = cx.background_executor().spawn(async move {
+                let _foreground = page_admission.begin_foreground_activity();
+                fetch_triage_page(&root, source, person_id, 0, cancelled)
+            });
             // The rail's PEOPLE switcher lists everyone with pending
             // suggestions, most first.
             let switcher = cx.background_executor().spawn(async move {
+                let _foreground = admission.begin_foreground_activity();
                 catalog::people::list_people_page_sorted_cancellable(
                     &switcher_root,
                     None,
@@ -156,8 +160,10 @@ impl PictureBrowser {
         let cancelled = self.people_triage_cancelled.clone();
         let generation = self.people_triage_generation;
         let root = self.settings.root.clone();
+        let admission = self.maintenance_admission.clone();
         cx.spawn(async move |this, cx| {
             let page = cx.background_executor().spawn(async move {
+                let _foreground = admission.begin_foreground_activity();
                 fetch_triage_page(&root, source, person_id, next_offset, cancelled)
             });
             let page = page.await;

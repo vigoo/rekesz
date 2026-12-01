@@ -26,8 +26,9 @@ use crate::{
     catalog::DevelopRecipe,
     rendering::{
         RenderIdentity, RenderVariant,
-        pipeline::{RenderInvocation, RenderPipeline, RenderPriority},
+        pipeline::{RenderInvocation, RenderPipeline},
     },
+    scheduler::{ResourceKind, TaskPriority},
 };
 
 /// Output image file format for exports.
@@ -652,6 +653,7 @@ pub struct ExportFileError {
 /// Lifecycle state of an export session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExportStatus {
+    Queued,
     Running,
     Completed,
     Cancelled,
@@ -712,6 +714,13 @@ impl ExportJobState {
     /// Status-bar summary text (`design/ui-guidelines.md` §4: precise, never
     /// optimistic).
     pub fn status_bar_label(&self) -> String {
+        if self.status == ExportStatus::Queued {
+            return format!(
+                "Export queued · 0/{} {}",
+                self.total,
+                if self.total == 1 { "photo" } else { "photos" }
+            );
+        }
         let mut label = format!(
             "Exporting… {}/{} {}",
             self.completed,
@@ -765,7 +774,7 @@ impl ExportJobState {
                 },
                 dest_name
             ),
-            ExportStatus::Running => self.status_bar_label(),
+            ExportStatus::Queued | ExportStatus::Running => self.status_bar_label(),
         }
     }
 }
@@ -794,7 +803,21 @@ pub fn run_export_session(
         return;
     };
 
-    if let Err(error) = fs::create_dir_all(destination_dir) {
+    let broker = pipeline.broker();
+    let dir_create = {
+        let Some(_disk_permit) =
+            broker.acquire(ResourceKind::DiskIo, TaskPriority::UserBatch, cancelled)
+        else {
+            if let Ok(mut state) = progress.lock() {
+                state.current_file = None;
+                state.status = ExportStatus::Cancelled;
+            }
+            on_update();
+            return;
+        };
+        fs::create_dir_all(destination_dir)
+    };
+    if let Err(error) = dir_create {
         if let Ok(mut state) = progress.lock() {
             state.failed = items.len();
             state.completed = items.len();
@@ -867,7 +890,7 @@ pub fn run_export_session(
                 variant: RenderVariant::Full,
                 render_identity: item.render_identity,
                 recipe: item.recipe.as_ref(),
-                priority: RenderPriority::Background,
+                priority: TaskPriority::UserBatch,
                 durable_cache_write: false,
             },
             cancelled,
@@ -884,6 +907,16 @@ pub fn run_export_session(
 
         let write_result = match rendered {
             Ok(rendered) => {
+                let Some(_cpu_permit) =
+                    broker.acquire(ResourceKind::Cpu, TaskPriority::UserBatch, cancelled)
+                else {
+                    if let Ok(mut state) = progress.lock() {
+                        state.current_file = None;
+                        state.status = ExportStatus::Cancelled;
+                    }
+                    on_update();
+                    return;
+                };
                 let image = match Arc::try_unwrap(rendered) {
                     Ok(owned) => owned.image,
                     Err(shared) => shared.image.clone(),
@@ -1118,5 +1151,121 @@ mod tests {
         settings.resize_mode = ExportResizeMode::LongEdge;
         settings.resize_long_edge = 0;
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn export_session_respects_broker_cpu_and_cancels_while_waiting_on_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let destination = dir.path().join("out");
+        sample_image(32, 32).save(&source).unwrap();
+
+        let broker = crate::scheduler::ResourceBroker::new(1, 1, 2);
+        let held_cpu = broker
+            .acquire(
+                ResourceKind::Cpu,
+                TaskPriority::Visible,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let pipeline = RenderPipeline::with_broker(dir.path().join("cache"), broker.clone(), 1);
+
+        let settings = ExportSettings {
+            destination: Some(destination.clone()),
+            ..ExportSettings::default()
+        };
+        let items = vec![ExportJobItem {
+            path: source,
+            capture_time: None,
+            render_identity: RenderIdentity::default(),
+            recipe: None,
+        }];
+        let progress = Arc::new(Mutex::new(ExportJobState::new(
+            1,
+            "Test".to_owned(),
+            destination,
+            &settings,
+            items.len(),
+        )));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let progress = Arc::clone(&progress);
+            let cancelled = Arc::clone(&cancelled);
+            std::thread::spawn(move || {
+                run_export_session(&pipeline, &items, &settings, &progress, &cancelled, || {});
+            })
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while broker.snapshot().cpu.waiters == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "export session did not wait on shared Cpu broker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        cancelled.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(progress.lock().unwrap().status, ExportStatus::Cancelled);
+        drop(held_cpu);
+    }
+
+    #[test]
+    fn export_session_cancels_while_waiting_on_disk_io_dir_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.png");
+        let destination = dir.path().join("nested/out");
+        sample_image(16, 16).save(&source).unwrap();
+
+        let broker = crate::scheduler::ResourceBroker::new(2, 1, 1);
+        let held_disk = broker
+            .acquire(
+                ResourceKind::DiskIo,
+                TaskPriority::Interactive,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let pipeline = RenderPipeline::with_broker(dir.path().join("cache"), broker.clone(), 1);
+        let settings = ExportSettings {
+            destination: Some(destination.clone()),
+            ..ExportSettings::default()
+        };
+        let items = vec![ExportJobItem {
+            path: source,
+            capture_time: None,
+            render_identity: RenderIdentity::default(),
+            recipe: None,
+        }];
+        let progress = Arc::new(Mutex::new(ExportJobState::new(
+            1,
+            "Test".to_owned(),
+            destination.clone(),
+            &settings,
+            items.len(),
+        )));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let progress = Arc::clone(&progress);
+            let cancelled = Arc::clone(&cancelled);
+            std::thread::spawn(move || {
+                run_export_session(&pipeline, &items, &settings, &progress, &cancelled, || {});
+            })
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while broker.snapshot().disk_io.waiters == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "export session did not wait on shared DiskIo broker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        cancelled.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(progress.lock().unwrap().status, ExportStatus::Cancelled);
+        assert!(!destination.exists());
+        drop(held_disk);
     }
 }

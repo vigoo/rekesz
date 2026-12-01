@@ -47,6 +47,27 @@ impl DiskRenderCache {
         }
     }
 
+    /// Metadata-only existence check: verifies both the image and metadata
+    /// cache files are present without reading, decoding, or touching `.access`.
+    pub(in crate::rendering) fn contains(
+        &self,
+        request: &RenderRequest,
+        identity: &SourceIdentity,
+        settings: &PhotographicSettings,
+    ) -> bool {
+        let Ok(key) = cache_key(request, identity, settings) else {
+            return false;
+        };
+        let extension = cache_extension(request.variant);
+        let image_path = self.root.join(format!("{key}.{extension}"));
+        let metadata_path = self.root.join(format!("{key}.json"));
+        let _guard = self
+            .lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        image_path.is_file() && metadata_path.is_file()
+    }
+
     pub(in crate::rendering) fn load(
         &self,
         request: &RenderRequest,

@@ -58,14 +58,31 @@ impl PictureBrowser {
             .is_none_or(|(cached_key, _)| *cached_key != cluster_key);
         if rebuild_clusters && self.map_cluster_pending_key.get() != Some(cluster_key) {
             self.map_cluster_pending_key.set(Some(cluster_key));
-            self.map_cluster_generation
-                .store(cluster_key, Ordering::Release);
+            let epoch = self.map_cluster_epoch.get().wrapping_add(1);
+            self.map_cluster_epoch.set(epoch);
+            self.map_cluster_generation.store(epoch, Ordering::Release);
+            self.map_cluster_cancelled
+                .borrow()
+                .store(true, Ordering::Release);
+            let cluster_cancelled = Arc::new(AtomicBool::new(false));
+            *self.map_cluster_cancelled.borrow_mut() = Arc::clone(&cluster_cancelled);
             let generation = Arc::clone(&self.map_cluster_generation);
             let cluster_busy = Arc::clone(&self.map_cluster_busy);
             let retry_executor = cx.background_executor().clone();
+            let broker = self.render_pipeline.broker().clone();
+            let tracked = broker.track_task(
+                crate::scheduler::TrackedTaskKind::MapClustering,
+                "Clustering map pins",
+                crate::scheduler::TaskPriority::Visible,
+                crate::scheduler::TrackedTaskStatus::Queued,
+                None,
+            );
             let clustering = cx.background_executor().spawn(async move {
+                let _tracked = tracked;
                 loop {
-                    if generation.load(Ordering::Acquire) != cluster_key {
+                    if generation.load(Ordering::Acquire) != epoch
+                        || cluster_cancelled.load(Ordering::Acquire)
+                    {
                         return None;
                     }
                     if cluster_busy
@@ -77,7 +94,20 @@ impl PictureBrowser {
                     retry_executor.timer(Duration::from_millis(16)).await;
                 }
                 let _guard = AtomicFlagGuard(Arc::clone(&cluster_busy));
-                if generation.load(Ordering::Acquire) != cluster_key {
+                if generation.load(Ordering::Acquire) != epoch
+                    || cluster_cancelled.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                let _cpu_permit = broker.acquire(
+                    crate::scheduler::ResourceKind::Cpu,
+                    crate::scheduler::TaskPriority::Visible,
+                    &cluster_cancelled,
+                )?;
+                _tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
+                if generation.load(Ordering::Acquire) != epoch
+                    || cluster_cancelled.load(Ordering::Acquire)
+                {
                     return None;
                 }
                 Some(map::PhotoClusters::new(&coordinates))
@@ -85,15 +115,13 @@ impl PictureBrowser {
             cx.spawn(async move |this, cx| {
                 let result = clustering.await;
                 this.update(cx, |this, cx| {
-                    if this.map_cluster_pending_key.get() != Some(cluster_key)
-                        || this.map_cluster_generation.load(Ordering::Acquire) != cluster_key
-                    {
+                    if this.map_cluster_generation.load(Ordering::Acquire) != epoch {
                         return;
                     }
+                    this.map_cluster_pending_key.set(None);
                     let Some(result) = result else {
                         return;
                     };
-                    this.map_cluster_pending_key.set(None);
                     *this.map_clusters.borrow_mut() = Some((cluster_key, Some(result)));
                     cx.notify();
                 })
@@ -590,7 +618,10 @@ impl PictureBrowser {
                 )
             })
             .collect();
-        self.replace_render_scope(MAP_CARD_SCOPE, requested, cx);
+        // Avoid flashing the global bottom activity dock on map-card thumbnail
+        // loads (the card tiles already show a Loading state, and toggling the
+        // dock bar resizes the map canvas and shifts the popup under the cursor).
+        self.replace_render_scope_internal(MAP_CARD_SCOPE, requested, false, cx);
     }
 
     pub(crate) fn navigate_map_card(&mut self, delta: isize, cx: &mut Context<Self>) {

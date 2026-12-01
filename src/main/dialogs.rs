@@ -111,6 +111,7 @@ impl PictureBrowser {
         let epoch = self.map_render_epoch.wrapping_add(1);
         self.map_render_epoch = epoch;
         self.map_render_generation.store(epoch, Ordering::Release);
+        self.map_render_cancelled.store(true, Ordering::Release);
         self.map_network_stats = Default::default();
         self.map_render = MapRenderState::Empty;
         self.map_job = None;
@@ -363,6 +364,8 @@ impl PictureBrowser {
         });
         let root = self.model.node(self.model.root()).path.to_path_buf();
         let background = cx.background_executor().clone();
+        let broker = self.render_pipeline.broker().clone();
+        let admission = self.maintenance_admission.clone();
         cx.spawn(async move |this, cx| {
             let catalog_path = match selection.await {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
@@ -407,8 +410,26 @@ impl PictureBrowser {
                 .unwrap_or_default();
             let import_root = root.clone();
             let import_catalog = catalog_path.clone();
+            let lr_label = format!(
+                "Importing Lightroom catalog {}",
+                path_display_name(&import_catalog)
+            );
             let result = background
                 .spawn(async move {
+                    let tracked = broker.track_task(
+                        crate::scheduler::TrackedTaskKind::LightroomImport,
+                        lr_label,
+                        crate::scheduler::TaskPriority::UserBatch,
+                        crate::scheduler::TrackedTaskStatus::Queued,
+                        None,
+                    );
+                    let _foreground = admission.begin_foreground_activity();
+                    let _disk_permit = broker.acquire(
+                        crate::scheduler::ResourceKind::DiskIo,
+                        crate::scheduler::TaskPriority::UserBatch,
+                        &AtomicBool::new(false),
+                    );
+                    tracked.set_status(crate::scheduler::TrackedTaskStatus::Running);
                     let report = catalog::import_lightroom(&import_root, &import_catalog)?;
                     let recipes = catalog::load_recipes(&import_root)?;
                     Ok::<_, anyhow::Error>((report, recipes))
@@ -1139,6 +1160,7 @@ impl PictureBrowser {
         cx: &mut Context<PictureBrowser>,
     ) -> AnyElement {
         let pipeline = self.render_pipeline.stats();
+        let cache_writer = self.render_pipeline.cache_writer_snapshot();
         let previews = self.previews.stats();
         let raw_previews = self.raw_previews.stats();
         let thumbnails = self.thumbnails.stats();
@@ -1309,6 +1331,14 @@ impl PictureBrowser {
                             ))
                             .child(row("Hit rate", hit_rate))
                             .child(row("Writes", pipeline.cache_writes.to_string()))
+                            .child(row(
+                                "Cache writer queue",
+                                format!("{} / {}", cache_writer.queued, cache_writer.capacity),
+                            ))
+                            .child(row(
+                                "Dropped cache writes",
+                                pipeline.dropped_cache_writes.to_string(),
+                            ))
                             .child(row("Bypasses", pipeline.cache_bypasses.to_string()))
                             .child(row(
                                 "Read failures",

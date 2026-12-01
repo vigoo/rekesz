@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::jobs::JobLimiter;
+use crate::scheduler::{ResourceBroker, ResourceKind, TaskPriority};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone as _};
 use rayon::prelude::*;
 
@@ -56,8 +56,9 @@ pub struct ImageOrderingMetadata {
 #[derive(Clone)]
 pub struct MetadataLoader {
     cache: Option<Arc<Mutex<rusqlite::Connection>>>,
-    pool: Arc<rayon::ThreadPool>,
-    limiter: JobLimiter,
+    foreground_pool: Arc<rayon::ThreadPool>,
+    background_pool: Arc<rayon::ThreadPool>,
+    broker: ResourceBroker,
 }
 
 #[derive(Clone, Copy)]
@@ -67,18 +68,24 @@ struct CachedMetadata {
 }
 
 impl MetadataLoader {
-    pub fn new(cache_root: PathBuf, parallelism: usize, limiter: JobLimiter) -> Self {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(parallelism.max(1))
-            .thread_name(|index| format!("rekesz-metadata-{index}"))
+    pub fn new(cache_root: PathBuf, parallelism: usize, broker: ResourceBroker) -> Self {
+        let foreground_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(parallelism.clamp(1, 2))
+            .thread_name(|index| format!("rekesz-metadata-fg-{index}"))
             .build()
-            .expect("failed to create metadata worker pool");
+            .expect("failed to create foreground metadata worker pool");
+        let background_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(parallelism.clamp(1, 4))
+            .thread_name(|index| format!("rekesz-metadata-bg-{index}"))
+            .build()
+            .expect("failed to create background metadata worker pool");
         let cache = open_cache(&cache_root.join(format!("{CACHE_VERSION}.sqlite3")))
             .map(|connection| Arc::new(Mutex::new(connection)));
         Self {
             cache,
-            pool: Arc::new(pool),
-            limiter,
+            foreground_pool: Arc::new(foreground_pool),
+            background_pool: Arc::new(background_pool),
+            broker,
         }
     }
 
@@ -88,15 +95,19 @@ impl MetadataLoader {
         cancelled: Arc<AtomicBool>,
     ) -> Vec<ImageOrderingMetadata> {
         let (cached_entries, missing) =
-            self.load_cached_directory_internal(paths, &cancelled, false);
-        let (resolved_missing, pending): (Vec<_>, Vec<_>) = self.pool.install(|| {
+            self.load_cached_directory_internal(paths, &cancelled, TaskPriority::NearViewport);
+        let (resolved_missing, pending): (Vec<_>, Vec<_>) = self.background_pool.install(|| {
             missing
                 .into_par_iter()
                 .filter_map(|(path, fallback_time, xmp_path, key)| {
                     if cancelled.load(Ordering::Acquire) {
                         return None;
                     }
-                    let _permit = self.limiter.acquire(false, &cancelled)?;
+                    let _permit = self.broker.acquire(
+                        ResourceKind::DiskIo,
+                        TaskPriority::NearViewport,
+                        &cancelled,
+                    )?;
                     Some(resolve_uncached(
                         path,
                         fallback_time,
@@ -118,17 +129,17 @@ impl MetadataLoader {
         paths: Vec<PathBuf>,
         cancelled: Arc<AtomicBool>,
     ) -> (Vec<ImageOrderingMetadata>, Vec<PathBuf>) {
-        self.load_cached_directory_with_priority(paths, cancelled, true)
+        self.load_cached_directory_with_priority(paths, cancelled, TaskPriority::Interactive)
     }
 
     pub fn load_cached_directory_with_priority(
         &self,
         paths: Vec<PathBuf>,
         cancelled: Arc<AtomicBool>,
-        interactive: bool,
+        priority: TaskPriority,
     ) -> (Vec<ImageOrderingMetadata>, Vec<PathBuf>) {
         let (cached_entries, missing) =
-            self.load_cached_directory_internal(paths, &cancelled, interactive);
+            self.load_cached_directory_internal(paths, &cancelled, priority);
         let mut entries = cached_entries;
         let mut missing_paths = Vec::with_capacity(missing.len());
         for (path, fallback_time, _, _) in missing {
@@ -148,19 +159,26 @@ impl MetadataLoader {
         &self,
         paths: Vec<PathBuf>,
         cancelled: &AtomicBool,
-        interactive: bool,
+        priority: TaskPriority,
     ) -> (
         Vec<ImageOrderingMetadata>,
         Vec<(PathBuf, Option<SystemTime>, Option<PathBuf>, Option<String>)>,
     ) {
-        let prepared: Vec<_> = self.pool.install(|| {
+        let pool = if priority.is_foreground() {
+            &self.foreground_pool
+        } else {
+            &self.background_pool
+        };
+        let prepared: Vec<_> = pool.install(|| {
             paths
                 .into_par_iter()
                 .filter_map(|path| {
                     if cancelled.load(Ordering::Acquire) {
                         return None;
                     }
-                    let _permit = self.limiter.acquire(interactive, cancelled)?;
+                    let _permit = self
+                        .broker
+                        .acquire(ResourceKind::DiskIo, priority, cancelled)?;
                     let source_metadata = fs::metadata(&path).ok();
                     let fallback_time = source_metadata
                         .as_ref()
@@ -481,23 +499,29 @@ fn parse_xmp_angle(value: &str, allowed_directions: [char; 2]) -> Option<f64> {
 
 fn embedded_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
     if crate::formats::is_raw(path) {
-        let (raw_time, raw_coord) = raw_metadata(path);
-        if raw_time.is_some() && raw_coord.is_some() {
-            return (raw_time, raw_coord);
-        }
+        // Most camera RAW formats (NEF, CR2, DNG, ARW, ORF, PEF) are standard
+        // TIFF/EXIF containers: read only the EXIF header via streaming
+        // `BufReader` first instead of initializing Rawler on every file.
+        // Fall back to Rawler only for non-TIFF RAW containers (e.g. CR3/RAF)
+        // where `exif_metadata` finds nothing.
         let (exif_time, exif_coord) = exif_metadata(path);
-        (raw_time.or(exif_time), raw_coord.or(exif_coord))
+        if exif_time.is_some() || exif_coord.is_some() {
+            return (exif_time, exif_coord);
+        }
+        raw_metadata(path)
     } else if path
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "heic" | "heif"))
     {
-        let (heif_time, heif_coord) = heif_metadata(path);
-        if heif_time.is_some() && heif_coord.is_some() {
-            return (heif_time, heif_coord);
-        }
+        // `kamadak-exif` reads HEIF/ISOBMFF EXIF boxes via streaming BufReader
+        // without reading the whole file into memory; only fall back to libheif
+        // when `exif_metadata` finds nothing.
         let (exif_time, exif_coord) = exif_metadata(path);
-        (heif_time.or(exif_time), heif_coord.or(exif_coord))
+        if exif_time.is_some() || exif_coord.is_some() {
+            return (exif_time, exif_coord);
+        }
+        heif_metadata(path)
     } else {
         exif_metadata(path)
     }
@@ -514,11 +538,21 @@ pub fn file_capture_time(path: &Path) -> Option<SystemTime> {
 }
 
 fn heif_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
-    let Ok(bytes) = fs::read(path) else {
-        return (None, None);
-    };
-    let Ok(context) = libheif_rs::HeifContext::read_from_bytes(&bytes) else {
-        return (None, None);
+    let bytes;
+    let context = if let Some(path_str) = path.to_str() {
+        match libheif_rs::HeifContext::read_from_file(path_str) {
+            Ok(context) => context,
+            Err(_) => return (None, None),
+        }
+    } else {
+        let Ok(raw) = fs::read(path) else {
+            return (None, None);
+        };
+        bytes = raw;
+        let Ok(context) = libheif_rs::HeifContext::read_from_bytes(&bytes) else {
+            return (None, None);
+        };
+        context
     };
     let Ok(handle) = context.primary_image_handle() else {
         return (None, None);

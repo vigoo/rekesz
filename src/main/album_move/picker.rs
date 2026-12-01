@@ -161,7 +161,15 @@ impl PictureBrowser {
         let directory = picker.directory.clone();
         let album_name: OsString = picker.album.file_name().unwrap_or_default().to_os_string();
         let root = self.settings.root.clone();
+        let admission = self.maintenance_admission.clone();
+        let broker = self.render_pipeline.broker().clone();
         let reading = cx.background_executor().spawn(async move {
+            let _foreground = admission.begin_foreground_activity();
+            let _disk_permit = broker.acquire(
+                crate::scheduler::ResourceKind::DiskIo,
+                crate::scheduler::TaskPriority::Interactive,
+                &std::sync::atomic::AtomicBool::new(false),
+            );
             let entries = read_subfolders(&directory);
             let records = match directory.join(&album_name).strip_prefix(&root) {
                 Ok(relative) => catalog::album_move::destination_records(&root, relative)

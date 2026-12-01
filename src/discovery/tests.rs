@@ -49,11 +49,15 @@ fn promoting_a_queued_directory_overtakes_background_scans() {
     fs::create_dir(&background_path).unwrap();
     fs::create_dir(&selected_path).unwrap();
 
-    let scanner = DirectoryScanner::new(2, JobLimiter::new(2));
-    {
-        let (lock, _) = &*scanner.permits;
-        lock.lock().unwrap().available = 0;
-    }
+    let broker = ResourceBroker::new(2, 1, 2);
+    let cancelled = AtomicBool::new(false);
+    let held_a = broker
+        .acquire(ResourceKind::DiskIo, TaskPriority::Interactive, &cancelled)
+        .unwrap();
+    let held_b = broker
+        .acquire(ResourceKind::DiskIo, TaskPriority::Interactive, &cancelled)
+        .unwrap();
+    let scanner = DirectoryScanner::new(broker.clone());
     let (finished_tx, finished_rx) = mpsc::channel();
     for path in [background_path.clone(), selected_path.clone()] {
         let scanner = scanner.clone();
@@ -72,8 +76,7 @@ fn promoting_a_queued_directory_overtakes_background_scans() {
 
     let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
     loop {
-        let (lock, _) = &*scanner.permits;
-        if lock.lock().unwrap().waiters.len() == 2 {
+        if broker.snapshot().disk_io.waiters == 2 {
             break;
         }
         assert!(Instant::now() < deadline, "scans did not enter the queue");
@@ -81,11 +84,9 @@ fn promoting_a_queued_directory_overtakes_background_scans() {
     }
 
     scanner.promote(&selected_path, DirectoryScanPriority::Interactive);
-    {
-        let (lock, wake) = &*scanner.permits;
-        lock.lock().unwrap().available = 1;
-        wake.notify_all();
-    }
+    // Freeing one permit leaves only the foreground reserve slot: only the
+    // promoted scan can claim it immediately.
+    drop(held_a);
     assert_eq!(
         finished_rx
             .recv_timeout(scaled_budget(Duration::from_secs(2)))
@@ -93,13 +94,8 @@ fn promoting_a_queued_directory_overtakes_background_scans() {
         selected_path
     );
 
-    // Release the background-reserved capacity so the helper thread can
-    // finish instead of leaking into later tests.
-    {
-        let (lock, wake) = &*scanner.permits;
-        lock.lock().unwrap().available = 2;
-        wake.notify_all();
-    }
+    // Release the remaining permit so the background scan finishes cleanly.
+    drop(held_b);
     assert_eq!(
         finished_rx
             .recv_timeout(scaled_budget(Duration::from_secs(2)))
@@ -704,7 +700,7 @@ fn relocating_what_the_model_does_not_know_is_a_no_op() {
 fn concurrent_scans_of_same_directory_do_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
-    let scanner = Arc::new(DirectoryScanner::new(1, crate::jobs::JobLimiter::new(1)));
+    let scanner = Arc::new(DirectoryScanner::new(ResourceBroker::new(1, 1, 1)));
     let barrier = Arc::new(std::sync::Barrier::new(3));
     let mut handles = Vec::new();
     for _ in 0..3 {
@@ -729,22 +725,20 @@ fn concurrent_scans_of_same_directory_do_not_deadlock() {
 }
 
 #[test]
-fn promoted_scan_acquires_job_limiter_as_foreground() {
+fn promoted_scan_acquires_disk_io_as_foreground() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
 
-    // JobLimiter capacity = 2 (reserve = 1). Holding 1 permit leaves only the
+    // DiskIo capacity = 2 (reserve = 1). Holding 1 permit leaves only the
     // foreground reserve slot: background acquires stall for BACKGROUND_GRACE
-    // (2s), while foreground acquires succeed immediately.
-    let limiter = JobLimiter::new(2);
+    // (2s), while promoted Interactive acquires succeed immediately.
+    let broker = ResourceBroker::new(2, 1, 2);
     let cancelled = AtomicBool::new(false);
-    let _held = limiter.acquire(true, &cancelled).unwrap();
+    let _held = broker
+        .acquire(ResourceKind::DiskIo, TaskPriority::Interactive, &cancelled)
+        .unwrap();
 
-    let scanner = DirectoryScanner::new(2, limiter);
-    {
-        let (lock, _) = &*scanner.permits;
-        lock.lock().unwrap().available = 0;
-    }
+    let scanner = DirectoryScanner::new(broker.clone());
     let path = dir.path().to_path_buf();
     let (done_tx, done_rx) = mpsc::channel();
     let worker = {
@@ -764,28 +758,97 @@ fn promoted_scan_acquires_job_limiter_as_foreground() {
 
     let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
     loop {
-        let (lock, _) = &*scanner.permits;
-        if lock.lock().unwrap().waiters.len() == 1 {
+        if broker.snapshot().disk_io.waiters == 1 {
             break;
         }
         assert!(Instant::now() < deadline, "scan did not enter queue");
         thread::yield_now();
     }
 
-    scanner.promote(&path, DirectoryScanPriority::Interactive);
     let started = Instant::now();
-    {
-        let (lock, wake) = &*scanner.permits;
-        lock.lock().unwrap().available = 1;
-        wake.notify_all();
-    }
+    scanner.promote(&path, DirectoryScanPriority::Interactive);
     let effective = done_rx
         .recv_timeout(scaled_budget(Duration::from_millis(500)))
-        .expect("promoted scan must acquire JobLimiter foreground reserve immediately");
+        .expect("promoted scan must acquire DiskIo foreground reserve immediately");
     assert_eq!(effective, DirectoryScanPriority::Interactive);
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "promoted scan must not wait for 2s BACKGROUND_GRACE"
     );
+    worker.join().unwrap();
+}
+
+#[test]
+fn prepared_scan_captures_promote_before_worker_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
+
+    // Hold 1 of 2 DiskIo slots so only the foreground reserve remains free.
+    let broker = ResourceBroker::new(2, 1, 2);
+    let _held = broker
+        .acquire(
+            ResourceKind::DiskIo,
+            TaskPriority::Interactive,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let scanner = DirectoryScanner::new(broker);
+
+    // Prepare synchronously (as the UI thread does before background_spawn),
+    // then promote BEFORE the worker calls `prepared.run(...)`.
+    let prepared =
+        scanner.prepare_scan(dir.path().to_path_buf(), DirectoryScanPriority::Background);
+    scanner.promote(dir.path(), DirectoryScanPriority::Interactive);
+
+    let started = Instant::now();
+    let (scan, effective) = prepared.run(RawJpegPreference::Raw).unwrap();
+    assert_eq!(scan.images.len(), 1);
+    assert_eq!(effective, DirectoryScanPriority::Interactive);
+    assert!(
+        started.elapsed() < scaled_budget(Duration::from_millis(500)),
+        "promotion before worker execution must not be lost"
+    );
+}
+
+#[test]
+fn scan_cancellable_aborts_blocked_disk_io_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
+
+    let broker = ResourceBroker::new(2, 1, 1);
+    let _held = broker
+        .acquire(
+            ResourceKind::DiskIo,
+            TaskPriority::Interactive,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let scanner = DirectoryScanner::new(broker.clone());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let path = dir.path().to_path_buf();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = scanner.scan_cancellable(
+            &path,
+            RawJpegPreference::Raw,
+            DirectoryScanPriority::Interactive,
+            &worker_cancelled,
+        );
+        done_tx.send(result.map_err(|e| e.kind())).unwrap();
+    });
+
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while broker.snapshot().disk_io.waiters == 0 {
+        assert!(Instant::now() < deadline, "scan did not queue on DiskIo");
+        thread::yield_now();
+    }
+
+    cancelled.store(true, Ordering::Release);
+    broker.notify_pool(ResourceKind::DiskIo);
+    let outcome = done_rx
+        .recv_timeout(scaled_budget(Duration::from_secs(1)))
+        .expect("cancelled scan must abort while queued on DiskIo");
+    assert_eq!(outcome.err(), Some(io::ErrorKind::Interrupted));
     worker.join().unwrap();
 }

@@ -13,10 +13,10 @@ use std::{
 use crate::{
     catalog,
     config::FaceGpuPolicy,
-    jobs::JobLimiter,
     rendering::pipeline::RenderPipeline,
     scheduler::{
         MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler, MaintenanceStats,
+        ResourceBroker,
     },
 };
 
@@ -376,13 +376,13 @@ impl FaceAnalysisService {
     #[doc(hidden)]
     pub fn new_with_pipeline(
         parallelism: usize,
-        limiter: JobLimiter,
+        broker: ResourceBroker,
         admission: MaintenanceAdmission,
         pipeline: RenderPipeline,
     ) -> Self {
         Self::new_with_pipeline_and_stages(
             parallelism,
-            limiter,
+            broker,
             admission,
             pipeline,
             FaceGpuPolicy::Off,
@@ -393,7 +393,7 @@ impl FaceAnalysisService {
 
     pub fn new_with_pipeline_and_recognition(
         parallelism: usize,
-        limiter: JobLimiter,
+        broker: ResourceBroker,
         admission: MaintenanceAdmission,
         pipeline: RenderPipeline,
         recognition: RecognitionRefreshService,
@@ -404,7 +404,7 @@ impl FaceAnalysisService {
         });
         Self::new_with_pipeline_and_stages(
             parallelism,
-            limiter,
+            broker,
             admission,
             pipeline,
             gpu_policy,
@@ -415,7 +415,7 @@ impl FaceAnalysisService {
 
     pub(crate) fn new_with_pipeline_and_stages(
         parallelism: usize,
-        limiter: JobLimiter,
+        broker: ResourceBroker,
         admission: MaintenanceAdmission,
         pipeline: RenderPipeline,
         gpu_policy: FaceGpuPolicy,
@@ -444,7 +444,7 @@ impl FaceAnalysisService {
             Arc::new(move |_| {
                 let executor_paused = executor_paused.clone();
                 let executor_admission = executor_admission.clone();
-                let limiter = limiter.clone();
+                let broker = broker.clone();
                 let pipeline = pipeline.clone();
                 let gpu_policy = gpu_policy;
                 let stages = executor_stages.clone();
@@ -466,22 +466,21 @@ impl FaceAnalysisService {
                     if executor_paused.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    let Some(permit) = limiter.acquire(false, cancelled) else {
-                        return Ok(());
-                    };
+                    // The CPU permit is acquired lazily inside `analyze_asset`
+                    // around ONNX detection/embedding (and released around
+                    // `render_analysis`, which acquires its own `Cpu`/`RawDecode`
+                    // permits from the same broker) so maintenance work never
+                    // holds two CPU permits or blocks interactive renders during
+                    // ONNX initialization or SQLite commits.
                     let mut permit_scope = Some(JobPermitScope {
-                        limiter: &limiter,
-                        permit: Some(permit),
+                        broker: &broker,
+                        permit: None,
                     });
                     if !checkpoint_analysis(&executor_admission, &mut permit_scope, cancelled) {
                         return Ok(());
                     }
                     if engine.is_none() {
                         set_analysis_stage(&stages, job, FaceAnalysisStage::Initializing);
-                        // Release the background JobPermit while initializing / benchmarking
-                        // ONNX Runtime sessions so interactive decode work is never blocked.
-                        let held_permit = permit_scope.as_mut().and_then(|s| s.permit.take());
-                        drop(held_permit);
                         #[cfg(test)]
                         let forced_failure = take_face_engine_setup_failure(job);
                         #[cfg(not(test))]
@@ -501,12 +500,6 @@ impl FaceAnalysisService {
                         instrumentation
                             .engines_constructed
                             .fetch_add(1, Ordering::AcqRel);
-                        if let Some(scope) = permit_scope.as_mut() {
-                            let Some(permit) = scope.limiter.acquire(false, cancelled) else {
-                                return Ok(());
-                            };
-                            scope.permit = Some(permit);
-                        }
                         if !checkpoint_analysis(&executor_admission, &mut permit_scope, cancelled) {
                             return Ok(());
                         }

@@ -2629,7 +2629,7 @@ fn reference_people_resource_profile() {
     let lifecycle = Arc::new(QueryWorkloadLifecycle::default());
     let service = crate::face_engine::FaceAnalysisService::new_with_pipeline_and_stages(
         1,
-        crate::jobs::JobLimiter::new(2),
+        crate::scheduler::ResourceBroker::new(2, 1, 2),
         crate::scheduler::MaintenanceAdmission::new(),
         crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
             analysis_root.path().join("resource-cache"),
@@ -5344,7 +5344,7 @@ fn run_reimport_restart_cancel_soak(cycles: usize, max_duration: Option<Duration
         let reached = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let service = crate::face_engine::FaceAnalysisService::new_with_pipeline_and_stages(
             1,
-            crate::jobs::JobLimiter::new(2),
+            crate::scheduler::ResourceBroker::new(2, 1, 2),
             admission,
             crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
                 root.path().join("soak-cache"),
@@ -5450,7 +5450,7 @@ fn run_reimport_restart_cancel_soak(cycles: usize, max_duration: Option<Duration
 
         let restarted = crate::face_engine::FaceAnalysisService::new_with_pipeline(
             1,
-            crate::jobs::JobLimiter::new(2),
+            crate::scheduler::ResourceBroker::new(2, 1, 2),
             crate::scheduler::MaintenanceAdmission::new(),
             crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
                 root.path().join("soak-cache"),
@@ -6673,7 +6673,7 @@ fn setup_failure_resets_exhausted_budget_for_each_changed_engine_or_source_ident
         crate::face_engine::install_face_engine_setup_failure(root.path().to_path_buf(), 1);
         let service = crate::face_engine::FaceAnalysisService::new_with_pipeline(
             1,
-            crate::jobs::JobLimiter::new(2),
+            crate::scheduler::ResourceBroker::new(2, 1, 2),
             crate::scheduler::MaintenanceAdmission::new(),
             crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
                 root.path().join("setup-cache"),
@@ -6762,7 +6762,7 @@ fn repeated_service_setup_failures_exhaust_unchanged_identity_after_five_attempt
         crate::face_engine::install_face_engine_setup_failure(root.path().to_path_buf(), 1);
         let service = crate::face_engine::FaceAnalysisService::new_with_pipeline(
             1,
-            crate::jobs::JobLimiter::new(2),
+            crate::scheduler::ResourceBroker::new(2, 1, 2),
             crate::scheduler::MaintenanceAdmission::new(),
             crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
                 root.path().join(format!("setup-cache-{attempt}")),
@@ -6855,7 +6855,7 @@ fn losing_service_setup_failure_cannot_clobber_an_active_analysis_claim() {
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let service_a = crate::face_engine::FaceAnalysisService::new_with_pipeline_and_stages(
         1,
-        crate::jobs::JobLimiter::new(3),
+        crate::scheduler::ResourceBroker::new(3, 1, 3),
         crate::scheduler::MaintenanceAdmission::new(),
         crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
             root.path().join("race-cache-a"),
@@ -6894,7 +6894,7 @@ fn losing_service_setup_failure_cannot_clobber_an_active_analysis_claim() {
     crate::face_engine::install_face_engine_setup_failure(root.path().to_path_buf(), 1);
     let service_b = crate::face_engine::FaceAnalysisService::new_with_pipeline(
         1,
-        crate::jobs::JobLimiter::new(3),
+        crate::scheduler::ResourceBroker::new(3, 1, 3),
         crate::scheduler::MaintenanceAdmission::new(),
         crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
             root.path().join("race-cache-b"),
@@ -6986,7 +6986,7 @@ fn losing_service_setup_failure_cannot_clobber_an_active_analysis_claim() {
     crate::face_engine::install_face_engine_setup_failure(root.path().to_path_buf(), 1);
     let service_c = crate::face_engine::FaceAnalysisService::new_with_pipeline(
         1,
-        crate::jobs::JobLimiter::new(3),
+        crate::scheduler::ResourceBroker::new(3, 1, 3),
         crate::scheduler::MaintenanceAdmission::new(),
         crate::rendering::pipeline::RenderPipeline::with_source_cache_capacity(
             root.path().join("race-cache-c"),

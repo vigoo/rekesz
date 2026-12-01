@@ -395,7 +395,6 @@ type IndexCache = HashMap<(PathBuf, String, i64), Arc<IndexBuild>>;
 type ModelBuildKey = (PathBuf, String);
 type ModelBuildGates = HashMap<ModelBuildKey, Arc<BuildGate>>;
 static PROTOTYPE_INDEX_CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
-static ANN_BUILD_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 static MODEL_BUILD_GATES: OnceLock<Mutex<ModelBuildGates>> = OnceLock::new();
 
 #[cfg(test)]
@@ -1458,19 +1457,7 @@ fn build_prototype_index(
         }
     }
     let mut hnsw = Hnsw::<f32, DistCosine>::new(8, flat_refs.len(), 12, 64, DistCosine {});
-    let build_pool = if let Some(pool) = ANN_BUILD_POOL.get() {
-        pool
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .thread_name(|index| format!("recognition-ann-{index}"))
-            .build()
-            .context("failed to create bounded recognition ANN pool")?;
-        let _ = ANN_BUILD_POOL.set(pool);
-        ANN_BUILD_POOL
-            .get()
-            .context("recognition ANN pool was not installed")?
-    };
+    let build_pool = crate::scheduler::shared_compute_pool();
     for (chunk_index, chunk) in flat_refs.chunks(128).enumerate() {
         maybe_signal_hnsw_chunk(chunk_index);
         if checkpoint.is_some_and(|(admission, cancelled)| {

@@ -12,7 +12,6 @@ pub mod export;
 pub mod face_engine;
 pub mod formats;
 pub mod import;
-pub mod jobs;
 pub mod map;
 pub mod metadata;
 pub mod preview;
