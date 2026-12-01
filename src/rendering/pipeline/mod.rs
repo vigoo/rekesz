@@ -24,12 +24,40 @@ use crate::{
     },
 };
 
+/// Urgency of a render invocation for internal pipeline permit pools.
+///
+/// - [`Self::Interactive`] (active full-screen photo, triage focus, map card)
+///   wins every fresh permit immediately and can consume the reserved slot.
+/// - [`Self::Visible`] (on-screen grid/people/import thumbnails) can use all
+///   slots immediately whenever no interactive request is waiting, avoiding
+///   artificial reserve stalls while still yielding to interactive arrivals.
+/// - [`Self::Background`] (near-viewport, speculative prefetch, face analysis,
+///   export) leaves the reserved slot open and yields to foreground waiters
+///   until [`BACKGROUND_PERMIT_GRACE`] elapses.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RenderPriority {
+    #[default]
+    Background,
+    Visible,
+    Interactive,
+}
+
+impl RenderPriority {
+    pub const fn from_interactive(interactive: bool) -> Self {
+        if interactive {
+            Self::Interactive
+        } else {
+            Self::Background
+        }
+    }
+}
+
 pub struct RenderInvocation<'a> {
     pub path: PathBuf,
     pub variant: RenderVariant,
     pub render_identity: RenderIdentity,
     pub recipe: Option<&'a DevelopRecipe>,
-    pub interactive: bool,
+    pub priority: RenderPriority,
     pub durable_cache_write: bool,
 }
 
@@ -244,6 +272,7 @@ struct PermitPool {
 struct PermitState {
     available: usize,
     waiting_interactive: usize,
+    waiting_visible: usize,
 }
 
 struct Permit<'a> {
@@ -258,6 +287,7 @@ impl PermitPool {
             state: Mutex::new(PermitState {
                 available: capacity,
                 waiting_interactive: 0,
+                waiting_visible: 0,
             }),
             wake: Condvar::new(),
             capacity,
@@ -268,7 +298,7 @@ impl PermitPool {
     fn acquire(
         &self,
         requested: usize,
-        interactive: bool,
+        priority: RenderPriority,
         cancelled: &AtomicBool,
     ) -> Option<Permit<'_>> {
         let units = requested.min(self.capacity).max(1);
@@ -276,47 +306,77 @@ impl PermitPool {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if interactive {
-            state.waiting_interactive += 1;
+        match priority {
+            RenderPriority::Interactive => state.waiting_interactive += 1,
+            RenderPriority::Visible => state.waiting_visible += 1,
+            RenderPriority::Background => {}
         }
         let enqueued = std::time::Instant::now();
         loop {
-            let grace_elapsed = !interactive && enqueued.elapsed() >= BACKGROUND_PERMIT_GRACE;
-            let admissible = if interactive {
-                state.available >= units
-            } else {
-                (state.waiting_interactive == 0
-                    && state.available >= units.saturating_add(self.interactive_reserve))
-                    || (grace_elapsed && state.available >= units)
+            let grace_elapsed = priority != RenderPriority::Interactive
+                && enqueued.elapsed() >= BACKGROUND_PERMIT_GRACE;
+            let admissible = match priority {
+                RenderPriority::Interactive => state.available >= units,
+                RenderPriority::Visible => {
+                    (state.waiting_interactive == 0 && state.available >= units)
+                        || (grace_elapsed && state.available >= units)
+                }
+                RenderPriority::Background => {
+                    (state.waiting_interactive == 0
+                        && state.waiting_visible == 0
+                        && state.available >= units.saturating_add(self.interactive_reserve))
+                        || (grace_elapsed && state.available >= units)
+                }
             };
             if admissible {
-                if interactive {
-                    state.waiting_interactive -= 1;
-                }
+                let notify_waiters = match priority {
+                    RenderPriority::Interactive => {
+                        state.waiting_interactive -= 1;
+                        state.waiting_interactive == 0
+                    }
+                    RenderPriority::Visible => {
+                        state.waiting_visible -= 1;
+                        state.waiting_visible == 0
+                    }
+                    RenderPriority::Background => false,
+                };
                 state.available -= units;
+                if notify_waiters && state.available > 0 {
+                    self.wake.notify_all();
+                }
                 let waited = enqueued.elapsed();
-                if !interactive && waited >= std::time::Duration::from_secs(5) {
+                if priority == RenderPriority::Background
+                    && waited >= std::time::Duration::from_secs(5)
+                {
                     crate::trace::slow_event(&format!(
-                        "permit pool {}: background admitted after {} (available {} · interactive waiters {})",
+                        "permit pool {}: background admitted after {} (available {} · interactive waiters {} · visible waiters {})",
                         self.name,
                         crate::trace::secs(waited),
                         state.available,
                         state.waiting_interactive,
+                        state.waiting_visible,
                     ));
                 }
                 return Some(Permit { pool: self, units });
             }
             if cancelled.load(Ordering::Acquire) {
-                if interactive {
-                    state.waiting_interactive -= 1;
-                    self.wake.notify_all();
+                match priority {
+                    RenderPriority::Interactive => {
+                        state.waiting_interactive -= 1;
+                        self.wake.notify_all();
+                    }
+                    RenderPriority::Visible => {
+                        state.waiting_visible -= 1;
+                        self.wake.notify_all();
+                    }
+                    RenderPriority::Background => {}
                 }
                 return None;
             }
-            // An aged background waiter must not lose freed capacity to
-            // fresher demand racing it on the condvar: once the grace is
-            // spent, poll fast enough to claim the next free unit.
-            let poll = if !interactive && grace_elapsed {
+            // An aged waiter must not lose freed capacity to fresher demand
+            // racing it on the condvar: once the grace is spent, poll fast
+            // enough to claim the next free unit.
+            let poll = if priority != RenderPriority::Interactive && grace_elapsed {
                 std::time::Duration::from_millis(1)
             } else {
                 std::time::Duration::from_millis(20)
@@ -327,16 +387,17 @@ impl PermitPool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
             let waited = enqueued.elapsed();
-            if !interactive
+            if priority == RenderPriority::Background
                 && waited >= std::time::Duration::from_secs(10)
                 && waited - std::time::Duration::from_secs(waited.as_secs() / 10 * 10) < poll
             {
                 crate::trace::slow_event(&format!(
-                    "permit pool {}: background STILL waiting after {} (available {} · interactive waiters {})",
+                    "permit pool {}: background STILL waiting after {} (available {} · interactive waiters {} · visible waiters {})",
                     self.name,
                     crate::trace::secs(waited),
                     state.available,
                     state.waiting_interactive,
+                    state.waiting_visible,
                 ));
             }
         }
@@ -473,7 +534,7 @@ impl RenderPipeline {
                 variant,
                 render_identity: RenderIdentity::default(),
                 recipe: None,
-                interactive,
+                priority: RenderPriority::from_interactive(interactive),
                 durable_cache_write,
             },
             cancelled,
@@ -513,7 +574,7 @@ impl RenderPipeline {
             variant,
             render_identity,
             recipe,
-            interactive,
+            priority,
             durable_cache_write,
         } = invocation;
         let mut plan = RenderPlan::compile(path.clone(), variant, render_identity, recipe)
@@ -528,8 +589,12 @@ impl RenderPipeline {
         if cancelled.load(Ordering::Acquire) {
             return Err("render cancelled".into());
         }
-        let (identity, cached) = {
-            let Some(_permit) = self.cache_reads.acquire(1, interactive, cancelled) else {
+        let (identity, cached) = if !durable_cache_write && analysis_memory_budget.is_some() {
+            // Face analysis uses transient previews and never writes or reads
+            // durable disk derivatives; skip disk cache probes completely.
+            (None, Ok(None))
+        } else {
+            let Some(_permit) = self.cache_reads.acquire(1, priority, cancelled) else {
                 return Err("render cancelled".into());
             };
             if cancelled.load(Ordering::Acquire) {
@@ -574,7 +639,7 @@ impl RenderPipeline {
         let decode_started = Instant::now();
         let is_raw = plan.is_raw_decode();
         let decode_with_permits = || {
-            let Some(_permit) = self.cpu.acquire(1, interactive, cancelled) else {
+            let Some(_permit) = self.cpu.acquire(1, priority, cancelled) else {
                 return Err(image::ImageError::Decoding(
                     image::error::DecodingError::new(
                         image::error::ImageFormatHint::Unknown,
@@ -583,7 +648,7 @@ impl RenderPipeline {
                 ));
             };
             let _raw_permit = if is_raw {
-                let Some(permit) = self.raw_cpu.acquire(1, interactive, cancelled) else {
+                let Some(permit) = self.raw_cpu.acquire(1, priority, cancelled) else {
                     return Err(image::ImageError::Decoding(
                         image::error::DecodingError::new(
                             image::error::ImageFormatHint::Unknown,
@@ -630,7 +695,7 @@ impl RenderPipeline {
         };
         self.metrics.source_decode.record(decode_started);
         let rendered = decoded.and_then(|decoded| {
-            let Some(_permit) = self.cpu.acquire(1, interactive, cancelled) else {
+            let Some(_permit) = self.cpu.acquire(1, priority, cancelled) else {
                 return Err(image::ImageError::Decoding(
                     image::error::DecodingError::new(
                         image::error::ImageFormatHint::Unknown,
@@ -640,7 +705,7 @@ impl RenderPipeline {
             };
             let needs_raw_pool = decoded.raw_linear.is_some();
             let _raw_permit = if needs_raw_pool {
-                let Some(permit) = self.raw_cpu.acquire(1, interactive, cancelled) else {
+                let Some(permit) = self.raw_cpu.acquire(1, priority, cancelled) else {
                     return Err(image::ImageError::Decoding(
                         image::error::DecodingError::new(
                             image::error::ImageFormatHint::Unknown,

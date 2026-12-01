@@ -576,7 +576,7 @@ impl PictureBrowser {
 
     pub(crate) fn request_map_card_thumbnail(&mut self, cx: &mut Context<Self>) {
         let Some(card) = self.map_card.as_ref() else {
-            self.scheduler.clear_scope(MAP_CARD_SCOPE);
+            self.clear_render_scope(MAP_CARD_SCOPE);
             return;
         };
         let requested = card
@@ -666,7 +666,7 @@ impl PictureBrowser {
 
     pub(crate) fn dismiss_map_card(&mut self) {
         self.map_card = None;
-        self.scheduler.clear_scope(MAP_CARD_SCOPE);
+        self.clear_render_scope(MAP_CARD_SCOPE);
     }
 
     pub(crate) fn map_mouse_down(

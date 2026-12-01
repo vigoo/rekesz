@@ -862,7 +862,7 @@ impl PictureBrowser {
         }
         if self.directory_view_mode == DirectoryViewMode::Map {
             self.map_card = None;
-            self.scheduler.clear_scope(MAP_CARD_SCOPE);
+            self.clear_render_scope(MAP_CARD_SCOPE);
             self.map_pending_fit = Some(self.selected);
             self.request_map_render(cx);
         }

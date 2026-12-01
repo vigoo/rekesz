@@ -28,13 +28,17 @@ fn scaled_budget(budget: Duration) -> Duration {
 fn interactive_permits_bypass_background_reserve() {
     let pool = Arc::new(PermitPool::new("test", 4, 2));
     let cancellation = AtomicBool::new(false);
-    let background = pool.acquire(2, false, &cancellation).unwrap();
+    let background = pool
+        .acquire(2, RenderPriority::Background, &cancellation)
+        .unwrap();
     let (sender, receiver) = mpsc::channel();
     let contender = {
         let pool = pool.clone();
         std::thread::spawn(move || {
             let cancellation = AtomicBool::new(false);
-            let _permit = pool.acquire(2, false, &cancellation).unwrap();
+            let _permit = pool
+                .acquire(2, RenderPriority::Background, &cancellation)
+                .unwrap();
             sender.send("background").unwrap();
         })
     };
@@ -43,7 +47,9 @@ fn interactive_permits_bypass_background_reserve() {
             .recv_timeout(scaled_budget(Duration::from_millis(50)))
             .is_err()
     );
-    let interactive = pool.acquire(2, true, &cancellation).unwrap();
+    let interactive = pool
+        .acquire(2, RenderPriority::Interactive, &cancellation)
+        .unwrap();
     drop(interactive);
     assert!(
         receiver
@@ -64,11 +70,16 @@ fn interactive_permits_bypass_background_reserve() {
 fn permit_wait_is_cooperatively_cancellable() {
     let pool = Arc::new(PermitPool::new("test", 1, 0));
     let cancellation = Arc::new(AtomicBool::new(false));
-    let held = pool.acquire(1, false, &cancellation).unwrap();
+    let held = pool
+        .acquire(1, RenderPriority::Background, &cancellation)
+        .unwrap();
     let waiter = {
         let pool = pool.clone();
         let cancellation = cancellation.clone();
-        std::thread::spawn(move || pool.acquire(1, false, &cancellation).is_none())
+        std::thread::spawn(move || {
+            pool.acquire(1, RenderPriority::Background, &cancellation)
+                .is_none()
+        })
     };
     std::thread::sleep(Duration::from_millis(30));
     cancellation.store(true, Ordering::Release);
@@ -320,8 +331,12 @@ fn aged_background_waiter_admits_on_freed_capacity() {
     let cancelled = Arc::new(AtomicBool::new(false));
     // Hold both units: the interactive waiter started below stays WAITING,
     // so the background gate (waiting_interactive == 0) stays closed.
-    let held_a = pool.acquire(1, true, &cancelled).unwrap();
-    let held_b = pool.acquire(1, true, &cancelled).unwrap();
+    let held_a = pool
+        .acquire(1, RenderPriority::Interactive, &cancelled)
+        .unwrap();
+    let held_b = pool
+        .acquire(1, RenderPriority::Interactive, &cancelled)
+        .unwrap();
     let interactive_waiting = Arc::new(AtomicUsize::new(0));
     let interactive = {
         let pool = Arc::clone(&pool);
@@ -329,7 +344,7 @@ fn aged_background_waiter_admits_on_freed_capacity() {
         let interactive_waiting = Arc::clone(&interactive_waiting);
         std::thread::spawn(move || {
             interactive_waiting.store(1, Ordering::Release);
-            let _permit = pool.acquire(1, true, &cancelled);
+            let _permit = pool.acquire(1, RenderPriority::Interactive, &cancelled);
             interactive_waiting.store(2, Ordering::Release);
         })
     };
@@ -345,7 +360,10 @@ fn aged_background_waiter_admits_on_freed_capacity() {
     let background = {
         let pool = Arc::clone(&pool);
         let cancelled = Arc::clone(&cancelled);
-        std::thread::spawn(move || pool.acquire(1, false, &cancelled).is_some())
+        std::thread::spawn(move || {
+            pool.acquire(1, RenderPriority::Background, &cancelled)
+                .is_some()
+        })
     };
     // Within the grace window the background waiter must NOT be admitted
     // even as a unit frees: the interactive waiter keeps the gate closed.
@@ -365,4 +383,69 @@ fn aged_background_waiter_admits_on_freed_capacity() {
         "aged background waiter must be admitted on freed capacity"
     );
     interactive.join().unwrap();
+}
+
+#[test]
+fn visible_permits_use_all_slots_without_reserve_stall_but_yield_to_interactive() {
+    let pool = Arc::new(PermitPool::new("test", 2, 1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    // With no interactive waiters, Visible can claim BOTH slots immediately
+    // (including the interactive_reserve slot) without waiting 2s for grace.
+    let started = std::time::Instant::now();
+    let first = pool
+        .acquire(1, RenderPriority::Visible, &cancelled)
+        .unwrap();
+    let second = pool
+        .acquire(1, RenderPriority::Visible, &cancelled)
+        .unwrap();
+    assert!(
+        started.elapsed() < scaled_budget(Duration::from_millis(200)),
+        "Visible must not stall on interactive_reserve when no Interactive waiter exists"
+    );
+
+    // While both slots are held, start an Interactive waiter and a Visible
+    // waiter; freeing one slot must admit Interactive ahead of Visible.
+    let (tx, rx) = mpsc::channel();
+    let interactive_thread = {
+        let pool = Arc::clone(&pool);
+        let cancelled = Arc::clone(&cancelled);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _permit = pool
+                .acquire(1, RenderPriority::Interactive, &cancelled)
+                .unwrap();
+            tx.send("interactive").unwrap();
+        })
+    };
+    while pool.state.lock().unwrap().waiting_interactive == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let visible_thread = {
+        let pool = Arc::clone(&pool);
+        let cancelled = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let _permit = pool
+                .acquire(1, RenderPriority::Visible, &cancelled)
+                .unwrap();
+            tx.send("visible").unwrap();
+        })
+    };
+    while pool.state.lock().unwrap().waiting_visible == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(first);
+    assert_eq!(
+        rx.recv_timeout(scaled_budget(Duration::from_secs(1)))
+            .unwrap(),
+        "interactive"
+    );
+    drop(second);
+    assert_eq!(
+        rx.recv_timeout(scaled_budget(Duration::from_secs(1)))
+            .unwrap(),
+        "visible"
+    );
+    interactive_thread.join().unwrap();
+    visible_thread.join().unwrap();
 }

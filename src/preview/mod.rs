@@ -11,7 +11,7 @@ use image::{DynamicImage, Frame};
 use crate::rendering::pipeline::RenderPipeline as CoreRenderPipeline;
 use crate::rendering::{RenderIdentity, RenderVariant};
 
-use crate::rendering::pipeline::RenderInvocation;
+use crate::rendering::pipeline::{RenderInvocation, RenderPriority};
 pub use cache::{DecodedPreview, PreviewCache, PreviewCacheStats, PreviewState};
 
 /// UI adapter around the renderer. Core execution returns a renderer-owned
@@ -68,7 +68,7 @@ impl PreviewRenderer {
                 variant,
                 render_identity: RenderIdentity::default(),
                 recipe: None,
-                interactive,
+                priority: RenderPriority::from_interactive(interactive),
                 durable_cache_write,
             },
             cancelled,

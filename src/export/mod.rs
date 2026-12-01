@@ -26,7 +26,7 @@ use crate::{
     catalog::DevelopRecipe,
     rendering::{
         RenderIdentity, RenderVariant,
-        pipeline::{RenderInvocation, RenderPipeline},
+        pipeline::{RenderInvocation, RenderPipeline, RenderPriority},
     },
 };
 
@@ -867,7 +867,7 @@ pub fn run_export_session(
                 variant: RenderVariant::Full,
                 render_identity: item.render_identity,
                 recipe: item.recipe.as_ref(),
-                interactive: false,
+                priority: RenderPriority::Background,
                 durable_cache_write: false,
             },
             cancelled,

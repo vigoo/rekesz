@@ -341,11 +341,21 @@ impl RenderBackend {
         let face_transform = decoded.face_transform;
         let (source_image, photographic, raw_preapplied, raw_fidelity) = match &decoded.raw_linear {
             Some(raw) => {
-                let (image, metadata) = photographic::render_raw(
+                let analysis_max_dim =
+                    plan.analysis_memory_budget()
+                        .and_then(|_| match plan.request().variant {
+                            RenderVariant::Preview {
+                                max_width,
+                                max_height,
+                            } => Some(max_width.max(max_height)),
+                            _ => None,
+                        });
+                let (image, metadata) = photographic::render_raw_bounded(
                     raw,
                     &self.raw,
                     plan.raw_recipe(),
                     plan.lens_correction(),
+                    analysis_max_dim,
                     cancelled,
                 )
                 .map_err(|error| {
@@ -363,15 +373,35 @@ impl RenderBackend {
             },
         };
         let source_image = resize::before_develop(source_image, plan.resize());
+        let is_face_crop = matches!(plan.request().variant, RenderVariant::FaceCrop { .. });
+        let mut effective_face_transform = face_transform;
         let (developed, mut applied_actions, mut fidelity_warnings) = match plan.post_recipe() {
             Some(recipe) if request_identity.mode == RenderMode::Developed => {
-                develop::apply(&source_image, recipe, cancelled)?
+                if is_face_crop {
+                    // Face crops slice using uncropped canonical source-space coordinates,
+                    // so strip geometric develop ops (crop, straighten, lens distortion,
+                    // upright homography) while preserving tone/color grading.
+                    let mut color_only = recipe.clone();
+                    color_only.crop = None;
+                    color_only.lens_distortion = None;
+                    color_only.upright_homography = None;
+                    develop::apply(&source_image, &color_only, cancelled)?
+                } else {
+                    let pre_w = source_image.width();
+                    let pre_h = source_image.height();
+                    if let Some(crop) = recipe.crop {
+                        effective_face_transform = effective_face_transform
+                            .then(FaceTransform::develop_crop(crop, pre_w, pre_h));
+                    }
+                    develop::apply(&source_image, recipe, cancelled)?
+                }
             }
             _ => (source_image, 0, 0),
         };
         applied_actions |= raw_preapplied;
         fidelity_warnings |= raw_fidelity;
-        let developed = apply_face_variant(developed, plan.request().variant, face_transform);
+        let developed =
+            apply_face_variant(developed, plan.request().variant, effective_face_transform);
         let image = resize::output(developed, plan.resize());
         if cancelled.load(Ordering::Acquire) {
             return Err(image::ImageError::Decoding(
@@ -391,7 +421,7 @@ impl RenderBackend {
                 output_dimensions,
                 variant: plan.request().variant,
                 orientation_applied,
-                face_transform: Some(face_transform),
+                face_transform: Some(effective_face_transform),
                 develop: (request_identity.mode == RenderMode::Developed).then_some(
                     DevelopRenderMetadata {
                         identity: request_identity,
@@ -513,6 +543,32 @@ impl FaceTransform {
         ])
     }
 
+    /// Affine transform matching `CropAction`: optional same-bounds straighten
+    /// rotation around the image center followed by normalized crop `[left, top, right, bottom]`.
+    pub fn develop_crop(crop: crate::catalog::Crop, width: u32, height: u32) -> Self {
+        let rotation = if crop.angle_degrees.abs() > 0.001 && width > 0 && height > 0 {
+            let aspect = width as f32 / height as f32;
+            let (sin, cos) = crop.angle_degrees.to_radians().sin_cos();
+            let a = cos;
+            let b = -sin / aspect;
+            let c = 0.5 - 0.5 * a - 0.5 * b;
+            let d = sin * aspect;
+            let e = cos;
+            let f = 0.5 - 0.5 * d - 0.5 * e;
+            Self([a, b, c, d, e, f])
+        } else {
+            Self::IDENTITY
+        };
+        let left = crop.left.clamp(0.0, 1.0);
+        let top = crop.top.clamp(0.0, 1.0);
+        let right = crop.right.clamp(0.0, 1.0);
+        let bottom = crop.bottom.clamp(0.0, 1.0);
+        if right <= left || bottom <= top {
+            return rotation;
+        }
+        rotation.then(Self::crop(left, top, 1.0 - right, 1.0 - bottom))
+    }
+
     /// Returns `next(self(point))`.
     pub fn then(self, next: Self) -> Self {
         let [a, b, c, d, e, f] = self.0;
@@ -532,7 +588,7 @@ impl FaceTransform {
         (a * x + b * y + c, d * x + e * y + f)
     }
 
-    pub(crate) fn inverse(self) -> Option<Self> {
+    pub fn inverse(self) -> Option<Self> {
         let [a, b, c, d, e, f] = self.0;
         let determinant = a * e - b * d;
         if !determinant.is_finite() || determinant.abs() <= f32::EPSILON {

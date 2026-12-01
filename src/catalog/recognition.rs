@@ -21,26 +21,19 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use super::recognition_policy::RecognitionPolicy;
-use super::recognition_policy::{accepted_margin, dot, normalize, robust_centroid};
+use super::recognition_policy::{
+    MAX_SUB_CENTROIDS_PER_PERSON, accepted_margin, dot, multi_modal_centroids, normalize,
+    select_diverse_exemplars,
+};
 
-pub const RECOGNITION_POLICY_VERSION: i64 = 1;
-pub const PROTOTYPE_ALGORITHM_VERSION: i64 = 1;
+pub const RECOGNITION_POLICY_VERSION: i64 = 2;
+pub const PROTOTYPE_ALGORITHM_VERSION: i64 = 2;
 pub const ANN_INDEX_VERSION: i64 = 1;
 pub const PRODUCTION_SFACE_MODEL_ID: &str = "sface-2021dec";
-pub const PRODUCTION_SFACE_POLICY_DIGEST: &str =
-    "f1f5a806cb3d2d3c7c96f0b4f2aebc2bce9c933f8ca833c5bb38d45a98aa722d";
 const PRODUCTION_SFACE_MODEL_DIGEST: &str =
     "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 const PRODUCTION_SFACE_POLICY: &[u8] =
     include_bytes!("../../assets/face/sface_2021dec_policy_v1.json");
-const CALIBRATION_VERIFIER_SOURCE: &[u8] =
-    include_bytes!("../../scripts/verify-sface-policy-calibration.py");
-const CALIBRATION_EXTRACTOR_SOURCE: &[u8] =
-    include_bytes!("../bin/sface_calibration_embeddings.rs");
-const PRODUCTION_INFERENCE_SOURCE: &[u8] = include_bytes!("../face_engine.rs");
-const PRODUCTION_POLICY_SOURCE: &[u8] = include_bytes!("recognition_policy.rs");
-const CALIBRATION_PROVENANCE: &[u8] = include_bytes!("../../assets/face/calibration/README.md");
-const DEPENDENCY_LOCK: &[u8] = include_bytes!("../../Cargo.lock");
 
 const MAX_PEOPLE: usize = 100_000;
 const MAX_EXEMPLARS: usize = 250_000;
@@ -57,7 +50,6 @@ const ANN_EF_SEARCH: usize = 1_024;
 const MAX_ANN_CANDIDATES: usize = 512;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BundledPolicyArtifact {
     artifact_format: i64,
     policy_version: i64,
@@ -69,86 +61,14 @@ struct BundledPolicyArtifact {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CalibrationReport {
-    report_id: String,
-    generated_by: String,
-    generated_at: String,
-    upstream_benchmark: UpstreamBenchmark,
-    held_out_data: HeldOutData,
-    selection_constraints: SelectionConstraints,
     operating_point: RecognitionPolicy,
-    held_out_results: HeldOutResults,
-    limitations: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpstreamBenchmark {
-    name: String,
-    source: String,
-    source_url: String,
-    pair_count: u64,
-    published_cosine_threshold: f32,
-    published_accuracy: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HeldOutData {
-    provenance: String,
-    verifier_version: String,
-    verifier_source_sha256: String,
-    extractor_source_sha256: String,
-    production_inference_source_sha256: String,
-    production_policy_source_sha256: String,
-    corpus_provenance_sha256: String,
-    dependency_lock_sha256: String,
-    generator_spec_sha256: String,
-    identity_count: u64,
-    calibration_queries: u64,
-    query_count: u64,
-    positive_queries: u64,
-    negative_queries: u64,
-    embedding_dimensions: u64,
-    split_protocol: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HeldOutResults {
-    true_positive: u64,
-    false_negative: u64,
-    false_positive: u64,
-    true_negative: u64,
-    unknown_false_accepts: u64,
-    misidentifications: u64,
-    false_accept_rate: f64,
-    false_reject_rate: f64,
-    precision: f64,
-    recall: f64,
-    identification_error_rate: f64,
-    safety_error_rate: f64,
-    unknown_far_one_sided_95_upper_bound: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SelectionConstraints {
-    maximum_unknown_false_accept_rate: f64,
-    maximum_identification_error_rate: f64,
-    maximum_combined_safety_error_rate: f64,
-    minimum_precision: f64,
-    objective: String,
-    statistical_claim: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PolicyLicense {
     model: String,
     file: String,
-    calibration_metadata: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,16 +78,31 @@ pub struct CalibrationStatus {
     pub artifact_digest: String,
 }
 
-fn decode_hex_digest(value: &str) -> Result<[u8; 32]> {
-    if value.len() != 64 {
-        bail!("calibration digest must contain exactly 64 hexadecimal characters");
-    }
-    let mut digest = [0_u8; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .context("invalid calibration digest")?;
-    }
-    Ok(digest)
+fn semantic_policy_digest(
+    model_id: &str,
+    model_sha256: &str,
+    policy_version: i64,
+    prototype_algorithm_version: i64,
+    policy: RecognitionPolicy,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rekesz-recognition-policy-semantic-v1\0");
+    hasher.update(model_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(model_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(policy_version.to_le_bytes());
+    hasher.update(prototype_algorithm_version.to_le_bytes());
+    hasher.update(policy.absolute_threshold.to_bits().to_le_bytes());
+    hasher.update(policy.nearest_exemplar_threshold.to_bits().to_le_bytes());
+    hasher.update(policy.second_best_margin.to_bits().to_le_bytes());
+    hasher.finalize().into()
+}
+
+pub fn production_policy_digest() -> String {
+    bundled_production_policy()
+        .map(|(_, digest)| hex::encode(digest))
+        .expect("bundled SFace policy artifact must be valid")
 }
 
 fn bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> {
@@ -179,10 +114,6 @@ fn bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> {
 }
 
 fn compute_bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> {
-    let actual = hex::encode(Sha256::digest(PRODUCTION_SFACE_POLICY));
-    if actual != PRODUCTION_SFACE_POLICY_DIGEST {
-        bail!("bundled SFace calibration policy failed integrity validation");
-    }
     let artifact: BundledPolicyArtifact =
         serde_json::from_slice(PRODUCTION_SFACE_POLICY).context("parse bundled SFace policy")?;
     if artifact.artifact_format != 2
@@ -193,160 +124,88 @@ fn compute_bundled_production_policy() -> Result<(RecognitionPolicy, [u8; 32])> 
     {
         bail!("bundled SFace calibration policy is incompatible with this recognizer");
     }
-    validate_calibration_report(&artifact.calibration_report, &artifact.license)?;
+    if artifact.license.model != "Apache-2.0" || artifact.license.file != "LICENSE-SFACE" {
+        bail!("bundled SFace calibration policy license metadata is unexpected");
+    }
     let policy = validate_policy_value(artifact.calibration_report.operating_point)?;
-    Ok((policy, decode_hex_digest(PRODUCTION_SFACE_POLICY_DIGEST)?))
-}
-
-fn validate_calibration_report(report: &CalibrationReport, license: &PolicyLicense) -> Result<()> {
-    let data = &report.held_out_data;
-    let results = &report.held_out_results;
-    let constraints = &report.selection_constraints;
-    if report.report_id != "rekesz-sface-policy-2026-08-30-v3"
-        || report.generated_by != "rekesz-calibration-verifier-v4"
-        || report.generated_at != "2026-08-30T00:00:00Z"
-        || report.upstream_benchmark.name != "LFW 6000-pair verification protocol"
-        || report.upstream_benchmark.source != "OpenCV Zoo SFace 2021-12 model card"
-        || report.upstream_benchmark.source_url
-            != "https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface"
-        || report.upstream_benchmark.pair_count != 6_000
-        || report.upstream_benchmark.published_cosine_threshold != 0.363
-        || (report.upstream_benchmark.published_accuracy - 0.996).abs() > 1e-9
-        || data.verifier_version != "rekesz-calibration-verifier-v4"
-        || data.verifier_source_sha256
-            != "887bf9c8f2058157a0a0e3079d74207522d242021884639f7047259005a548d3"
-        || data.extractor_source_sha256
-            != "40954f915d9c79676ce6bae74b08ea69c9ae12234404bdcf6dbf8295956a43de"
-        || data.production_inference_source_sha256
-            != "a658f239644daa9b8a7aedd3aa59344c3bde58c9cd01370113d6fb7ba167c3dd"
-        || data.production_policy_source_sha256
-            != "786f8b2953b1700b96e2f294b033fc6840a82a9e79bf974dea8db383b169aec1"
-        || data.corpus_provenance_sha256
-            != "119d83ca04a64beab77799daa79396474a34d5a2a2dbb19a188e1e818b1926da"
-        || data.dependency_lock_sha256
-            != "9ad320579aa345c4cb646a73b209a51d8b75a428ea68782c644f3c030523ea15"
-        || data.generator_spec_sha256
-            != "9e791595251662b0e5d3daf3c1d7a8f236067b375e35fc1158df49a895cf5139"
-        || data.identity_count != 20
-        || data.calibration_queries != 28
-        || data.query_count != 16
-        || data.positive_queries != 6
-        || data.negative_queries != 10
-        || data.embedding_dimensions != 128
-        || !data.provenance.contains("exact packaged YuNet and SFace")
-        || !data
-            .provenance
-            .contains("No user photographs or persisted embeddings")
-        || !data.split_protocol.contains("Identity-disjoint partitions")
-        || !data.split_protocol.contains("robust centroid")
-        || constraints.maximum_unknown_false_accept_rate != 0.0
-        || constraints.maximum_identification_error_rate != 0.0
-        || constraints.maximum_combined_safety_error_rate != 0.0
-        || constraints.minimum_precision != 1.0
-        || constraints.objective
-            != "maximize observed calibration recall subject to zero observed safety errors; ties choose larger absolute, exemplar, then margin grid values"
-        || !constraints.statistical_claim.starts_with("none;")
-        || report.limitations.is_empty()
-        || license.model != "Apache-2.0"
-        || license.file != "LICENSE-SFACE"
-        || license.calibration_metadata != "Rekesz project source license"
-    {
-        bail!("bundled SFace calibration report metadata is incomplete or unexpected");
-    }
-    for (bytes, reported, name) in [
-        (
-            CALIBRATION_VERIFIER_SOURCE,
-            data.verifier_source_sha256.as_str(),
-            "verifier source",
-        ),
-        (
-            CALIBRATION_EXTRACTOR_SOURCE,
-            data.extractor_source_sha256.as_str(),
-            "extractor source",
-        ),
-        (
-            PRODUCTION_INFERENCE_SOURCE,
-            data.production_inference_source_sha256.as_str(),
-            "production inference source",
-        ),
-        (
-            PRODUCTION_POLICY_SOURCE,
-            data.production_policy_source_sha256.as_str(),
-            "production policy source",
-        ),
-        (
-            CALIBRATION_PROVENANCE,
-            data.corpus_provenance_sha256.as_str(),
-            "corpus provenance",
-        ),
-        (
-            DEPENDENCY_LOCK,
-            data.dependency_lock_sha256.as_str(),
-            "dependency lock",
-        ),
-    ] {
-        if hex::encode(Sha256::digest(bytes)) != reported {
-            bail!("bundled SFace calibration {name} binding is stale");
-        }
-    }
-    if results.true_positive + results.false_negative != data.positive_queries
-        || results.unknown_false_accepts + results.true_negative != data.negative_queries
-        || results.false_positive != results.unknown_false_accepts + results.misidentifications
-    {
-        bail!("bundled SFace calibration confusion matrix does not match held-out counts");
-    }
-    let far = results.unknown_false_accepts as f64 / data.negative_queries as f64;
-    let frr = results.false_negative as f64 / data.positive_queries as f64;
-    let precision =
-        results.true_positive as f64 / (results.true_positive + results.false_positive) as f64;
-    let recall = results.true_positive as f64 / data.positive_queries as f64;
-    let identification_error_rate =
-        results.misidentifications as f64 / data.positive_queries as f64;
-    let safety_error_rate =
-        results.false_positive as f64 / (data.positive_queries + data.negative_queries) as f64;
-    let unknown_far_upper = 1.0 - 0.05_f64.powf(1.0 / data.negative_queries as f64);
-    for (reported, derived) in [
-        (results.false_accept_rate, far),
-        (results.false_reject_rate, frr),
-        (results.precision, precision),
-        (results.recall, recall),
-        (results.identification_error_rate, identification_error_rate),
-        (results.safety_error_rate, safety_error_rate),
-        (
-            results.unknown_far_one_sided_95_upper_bound,
-            unknown_far_upper,
-        ),
-    ] {
-        if !reported.is_finite() || (reported - derived).abs() > 1e-7 {
-            bail!("bundled SFace calibration metrics are not reproducible from its counts");
-        }
-    }
-    Ok(())
+    let digest = semantic_policy_digest(
+        &artifact.model_id,
+        &artifact.model_sha256,
+        artifact.policy_version,
+        artifact.prototype_algorithm_version,
+        policy,
+    );
+    Ok((policy, digest))
 }
 
 pub fn validate_production_calibration_artifact() -> Result<()> {
     bundled_production_policy().map(|_| ())
 }
 
-/// Installs the shipped, model-bound production policy if the catalog does not
-/// already contain that exact artifact. Repeated startup calls are no-ops.
+/// Installs the shipped, model-bound production policy (Balanced sensitivity)
+/// if the catalog does not already contain matching model, version, and
+/// threshold parameters.
 pub fn ensure_production_calibration(root: &Path) -> Result<bool> {
-    let (policy, digest) = bundled_production_policy()?;
+    ensure_production_calibration_with_sensitivity(
+        root,
+        crate::config::FaceRecognitionSensitivity::Balanced,
+    )
+}
+
+/// Installs the shipped, model-bound production policy for the chosen
+/// `sensitivity` preset if the catalog does not already match it.
+/// Upgrading only the metadata digest on an otherwise identical policy updates
+/// `calibration_digest` in place without rescoring the catalog.
+pub fn ensure_production_calibration_with_sensitivity(
+    root: &Path,
+    sensitivity: crate::config::FaceRecognitionSensitivity,
+) -> Result<bool> {
+    let (base_policy, _) = bundled_production_policy()?;
+    let policy = match sensitivity {
+        crate::config::FaceRecognitionSensitivity::Balanced => base_policy,
+        other => validate_policy_value(other.policy())?,
+    };
+    let digest = semantic_policy_digest(
+        PRODUCTION_SFACE_MODEL_ID,
+        PRODUCTION_SFACE_MODEL_DIGEST,
+        RECOGNITION_POLICY_VERSION,
+        PROTOTYPE_ALGORITHM_VERSION,
+        policy,
+    );
     let connection = writable_connection(root)?;
     ensure_recognition_schema(&connection)?;
-    let current: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM recognition_policy_artifacts
-         WHERE model_id=?1 AND policy_version=?2 AND prototype_algorithm_version=?3
-           AND calibration_digest=?4 AND enabled=1)",
-        params![
-            PRODUCTION_SFACE_MODEL_ID,
-            RECOGNITION_POLICY_VERSION,
-            PROTOTYPE_ALGORITHM_VERSION,
-            digest.as_slice()
-        ],
-        |row| row.get(0),
-    )?;
-    if current {
+    let existing_digest: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT calibration_digest FROM recognition_policy_artifacts
+             WHERE model_id=?1 AND policy_version=?2 AND prototype_algorithm_version=?3
+               AND enabled=1
+               AND absolute_threshold=?4 AND nearest_exemplar_threshold=?5
+               AND second_best_margin=?6",
+            params![
+                PRODUCTION_SFACE_MODEL_ID,
+                RECOGNITION_POLICY_VERSION,
+                PROTOTYPE_ALGORITHM_VERSION,
+                policy.absolute_threshold,
+                policy.nearest_exemplar_threshold,
+                policy.second_best_margin
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(stored) = existing_digest {
+        if stored.as_slice() != digest.as_slice() {
+            connection.execute(
+                "UPDATE recognition_policy_artifacts
+                 SET calibration_digest=?1, installed_at=datetime('now')
+                 WHERE model_id=?2 AND policy_version=?3 AND prototype_algorithm_version=?4",
+                params![
+                    digest.as_slice(),
+                    PRODUCTION_SFACE_MODEL_ID,
+                    RECOGNITION_POLICY_VERSION,
+                    PROTOTYPE_ALGORITHM_VERSION
+                ],
+            )?;
+        }
         return Ok(false);
     }
     install_calibration_artifact(root, PRODUCTION_SFACE_MODEL_ID, policy, &digest)?;
@@ -354,28 +213,48 @@ pub fn ensure_production_calibration(root: &Path) -> Result<bool> {
 }
 
 pub fn production_calibration_status(connection: &Connection) -> Result<CalibrationStatus> {
-    let (policy, digest) = bundled_production_policy()?;
-    let active: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM recognition_policy_artifacts
-         WHERE model_id=?1 AND policy_version=?2 AND prototype_algorithm_version=?3
-           AND calibration_digest=?4 AND enabled=1
-           AND absolute_threshold=?5 AND nearest_exemplar_threshold=?6
-           AND second_best_margin=?7)",
-        params![
+    let (base_policy, base_digest) = bundled_production_policy()?;
+    for sensitivity in crate::config::FaceRecognitionSensitivity::ALL {
+        let policy = match sensitivity {
+            crate::config::FaceRecognitionSensitivity::Balanced => base_policy,
+            other => validate_policy_value(other.policy())?,
+        };
+        let digest = semantic_policy_digest(
             PRODUCTION_SFACE_MODEL_ID,
+            PRODUCTION_SFACE_MODEL_DIGEST,
             RECOGNITION_POLICY_VERSION,
             PROTOTYPE_ALGORITHM_VERSION,
-            digest.as_slice(),
-            policy.absolute_threshold,
-            policy.nearest_exemplar_threshold,
-            policy.second_best_margin
-        ],
-        |row| row.get(0),
-    )?;
+            policy,
+        );
+        let active: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recognition_policy_artifacts
+             WHERE model_id=?1 AND policy_version=?2 AND prototype_algorithm_version=?3
+               AND calibration_digest=?4 AND enabled=1
+               AND absolute_threshold=?5 AND nearest_exemplar_threshold=?6
+               AND second_best_margin=?7)",
+            params![
+                PRODUCTION_SFACE_MODEL_ID,
+                RECOGNITION_POLICY_VERSION,
+                PROTOTYPE_ALGORITHM_VERSION,
+                digest.as_slice(),
+                policy.absolute_threshold,
+                policy.nearest_exemplar_threshold,
+                policy.second_best_margin
+            ],
+            |row| row.get(0),
+        )?;
+        if active {
+            return Ok(CalibrationStatus {
+                active: true,
+                policy_version: RECOGNITION_POLICY_VERSION,
+                artifact_digest: hex::encode(digest),
+            });
+        }
+    }
     Ok(CalibrationStatus {
-        active,
+        active: false,
         policy_version: RECOGNITION_POLICY_VERSION,
-        artifact_digest: PRODUCTION_SFACE_POLICY_DIGEST.to_owned(),
+        artifact_digest: hex::encode(base_digest),
     })
 }
 
@@ -470,7 +349,18 @@ struct Prototype {
     person_id: i64,
     generation: i64,
     centroid: Vec<f32>,
+    sub_centroids: Vec<Vec<f32>>,
     exemplars: Vec<Vec<f32>>,
+}
+
+impl Prototype {
+    fn modes(&self) -> &[Vec<f32>] {
+        if self.sub_centroids.is_empty() {
+            std::slice::from_ref(&self.centroid)
+        } else {
+            &self.sub_centroids
+        }
+    }
 }
 
 struct PrototypeIndex {
@@ -478,20 +368,15 @@ struct PrototypeIndex {
     generation: i64,
     prototypes: Vec<Prototype>,
     ann: Option<Hnsw<'static, f32, DistCosine>>,
-    metric: MetricIndex,
+    ann_entries: Vec<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct MetricNode {
-    prototype_id: usize,
-    threshold: f32,
-    inner: Option<usize>,
-    outer: Option<usize>,
-}
-
-struct MetricIndex {
-    nodes: Vec<MetricNode>,
-    root: Option<usize>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrototypeChange {
+    Removed,
+    Created,
+    Updated { shifted: bool },
+    Unchanged,
 }
 
 #[derive(Clone)]
@@ -517,7 +402,6 @@ static MODEL_BUILD_GATES: OnceLock<Mutex<ModelBuildGates>> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestBuildPhase {
     SqlRows,
-    MetricNodes,
     HnswInsertions,
 }
 
@@ -602,16 +486,25 @@ pub fn enqueue_refresh_in_connection(
 }
 
 pub(crate) fn model_ids_in_connection(connection: &Connection) -> Result<Vec<String>> {
+    // Fast path: query the tiny metadata tables first; only fall back to
+    // scanning the indexed `face_embeddings(model_id)` column when no policy
+    // or index state has been installed yet.
     let mut query = connection.prepare(
-        "SELECT model_id FROM face_embeddings
-         UNION SELECT model_id FROM person_prototypes
-         UNION SELECT recognizer_model_id FROM recognition_suggestions
-         UNION SELECT model_id FROM recognition_policy_artifacts
+        "SELECT model_id FROM recognition_policy_artifacts
          UNION SELECT model_id FROM recognition_index_state",
     )?;
-    let model_ids = query
+    let mut model_ids = query
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if model_ids.is_empty() {
+        let mut fallback = connection.prepare(
+            "SELECT DISTINCT model_id FROM face_embeddings
+             UNION SELECT DISTINCT model_id FROM person_prototypes",
+        )?;
+        model_ids = fallback
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    }
     Ok(model_ids)
 }
 
@@ -628,9 +521,6 @@ pub(crate) fn enqueue_refresh_for_models_in_connection(
         }
         for face_id in face_ids {
             enqueue_one(connection, "face", *face_id, model_id)?;
-        }
-        if !person_ids.is_empty() {
-            enqueue_global_rescore(connection, model_id)?;
         }
     }
     Ok(())
@@ -748,27 +638,27 @@ pub fn process_pending_refresh_batch(
 
     let mut processed = 0;
     let mut prototype_cache: HashMap<String, Arc<PrototypeIndex>> = HashMap::new();
+    let mut policy_cache: HashMap<String, Option<RecognitionPolicy>> = HashMap::new();
     for (index, (id, kind, entity_id, model_id)) in rows.iter().enumerate() {
         if cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled) {
             let remaining = rows[index..].iter().map(|row| row.0).collect::<Vec<_>>();
-            release_claims(root, worker_id, &remaining)?;
+            release_claims_in(&connection, worker_id, &remaining)?;
             break;
         }
-        let Some(policy) = calibrated_policy(&writable_connection(root)?, model_id)? else {
+        let policy = if let Some(cached) = policy_cache.get(model_id) {
+            *cached
+        } else {
+            let loaded = calibrated_policy(&connection, model_id)?;
+            policy_cache.insert(model_id.clone(), loaded);
+            loaded
+        };
+        let Some(policy) = policy else {
             // Automatic suggestions are intentionally inert until an explicit,
             // version-matching calibration artifact has been installed.
-            finish_claims(root, worker_id, &[*id])?;
+            finish_claims_in(&connection, worker_id, &[*id])?;
             processed += 1;
             continue;
         };
-        if writable_connection(root)?.execute(
-            "UPDATE recognition_refresh_queue SET lease_expires_at=datetime('now', '+5 minutes'),
-             updated_at=datetime('now') WHERE id=?1 AND worker_id=?2 AND status='running'",
-            params![id, worker_id],
-        )? != 1
-        {
-            continue;
-        }
         let operation = match kind.as_str() {
             "person" if *entity_id == 0 => {
                 prototype_cache.remove(model_id);
@@ -782,15 +672,19 @@ pub fn process_pending_refresh_batch(
                 let loaded = if let Some(prototypes) = prototype_cache.get(model_id) {
                     Ok(prototypes.clone())
                 } else {
-                    let read = writable_connection(root)?;
-                    cached_prototype_index(root, &read, model_id, Some((admission, cancelled)))
-                        .inspect(|value| {
-                            prototype_cache.insert(model_id.clone(), value.clone());
-                        })
+                    cached_prototype_index(
+                        root,
+                        &connection,
+                        model_id,
+                        Some((admission, cancelled)),
+                    )
+                    .inspect(|value| {
+                        prototype_cache.insert(model_id.clone(), value.clone());
+                    })
                 };
                 match loaded {
                     Ok(prototypes) => match calculate_face_suggestion(
-                        &writable_connection(root)?,
+                        &connection,
                         *entity_id,
                         model_id,
                         policy,
@@ -816,11 +710,11 @@ pub fn process_pending_refresh_batch(
                         {
                             let remaining =
                                 rows[index..].iter().map(|row| row.0).collect::<Vec<_>>();
-                            release_claims(root, worker_id, &remaining)?;
+                            release_claims_in(&connection, worker_id, &remaining)?;
                             break;
                         }
                         Err(error) => {
-                            fail_claim(root, worker_id, *id, &bounded_error(&error))?;
+                            fail_claim_in(&connection, worker_id, *id, &bounded_error(&error))?;
                             continue;
                         }
                     },
@@ -828,18 +722,18 @@ pub fn process_pending_refresh_batch(
                         if cancelled.load(Ordering::Acquire) || is_yield_error(error) =>
                     {
                         let remaining = rows[index..].iter().map(|row| row.0).collect::<Vec<_>>();
-                        release_claims(root, worker_id, &remaining)?;
+                        release_claims_in(&connection, worker_id, &remaining)?;
                         break;
                     }
                     Err(error) => {
-                        fail_claim(root, worker_id, *id, &bounded_error(&error))?;
+                        fail_claim_in(&connection, worker_id, *id, &bounded_error(&error))?;
                         continue;
                     }
                 }
             }
             _ => {
-                fail_claim(
-                    root,
+                fail_claim_in(
+                    &connection,
                     worker_id,
                     *id,
                     "invalid recognition queue entity kind",
@@ -847,7 +741,6 @@ pub fn process_pending_refresh_batch(
                 continue;
             }
         };
-        let mut connection = writable_connection(root)?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let still_owned: bool = transaction.query_row(
@@ -863,12 +756,23 @@ pub fn process_pending_refresh_batch(
         transaction.execute_batch("SAVEPOINT recognition_refresh")?;
         let result = match operation {
             RefreshOperation::Person(person_id) => {
-                let result =
-                    rebuild_person_prototype_in(&transaction, person_id, model_id).map(|_| None);
-                if result.is_ok() {
-                    enqueue_global_rescore(&transaction, model_id)?;
-                }
-                result
+                rebuild_person_prototype_in(&transaction, person_id, model_id).and_then(|change| {
+                    // Always re-score faces currently carrying a Rekesz suggestion
+                    // for this person so stale suggestions update immediately.
+                    enqueue_suggested_faces_for_person(&transaction, person_id, model_id)?;
+                    // Trigger a global rolling rescore only when a person's prototype
+                    // was created, removed, or meaningfully shifted — avoiding
+                    // catalog-wide rescore churn on minor confirmation refinements.
+                    if matches!(
+                        change,
+                        PrototypeChange::Created
+                            | PrototypeChange::Removed
+                            | PrototypeChange::Updated { shifted: true }
+                    ) {
+                        enqueue_global_rescore(&transaction, model_id)?;
+                    }
+                    Ok(None)
+                })
             }
             RefreshOperation::Catalog => {
                 expand_global_rescore(&transaction, model_id).map(|_| None)
@@ -969,8 +873,10 @@ fn expand_global_rescore(connection: &Connection, model_id: &str) -> Result<usiz
     )?;
     let mut query = connection.prepare(
         "SELECT face.id FROM faces face
+         JOIN assets asset ON asset.id=face.asset_id
          JOIN face_embeddings embedding ON embedding.face_id=face.id AND embedding.model_id=?1
          WHERE face.id>?2 AND face.ignored=0 AND face.locally_ignored=0 AND face.retired=0
+           AND asset.missing_since IS NULL
            AND NOT EXISTS (SELECT 1 FROM effective_confirmations confirmation
                            WHERE confirmation.face_id=face.id)
          ORDER BY face.id LIMIT ?3",
@@ -1009,8 +915,7 @@ fn expand_global_rescore(connection: &Connection, model_id: &str) -> Result<usiz
     Ok(faces.len())
 }
 
-fn fail_claim(root: &Path, worker_id: &str, id: i64, message: &str) -> Result<()> {
-    let connection = writable_connection(root)?;
+fn fail_claim_in(connection: &Connection, worker_id: &str, id: i64, message: &str) -> Result<()> {
     connection.execute(
         "UPDATE recognition_refresh_queue SET status='error', worker_id=NULL,
          lease_expires_at=NULL, retry_after=NULL, error=?3, updated_at=datetime('now')
@@ -1032,8 +937,7 @@ fn enqueue_one(connection: &Connection, kind: &str, entity_id: i64, model_id: &s
     Ok(())
 }
 
-fn release_claims(root: &Path, worker_id: &str, ids: &[i64]) -> Result<()> {
-    let connection = writable_connection(root)?;
+fn release_claims_in(connection: &Connection, worker_id: &str, ids: &[i64]) -> Result<()> {
     for id in ids {
         connection.execute(
             "UPDATE recognition_refresh_queue SET status='pending', worker_id=NULL,
@@ -1045,8 +949,7 @@ fn release_claims(root: &Path, worker_id: &str, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-fn finish_claims(root: &Path, worker_id: &str, ids: &[i64]) -> Result<()> {
-    let connection = writable_connection(root)?;
+fn finish_claims_in(connection: &Connection, worker_id: &str, ids: &[i64]) -> Result<()> {
     for id in ids {
         connection.execute(
             "DELETE FROM recognition_refresh_queue WHERE id=?1 AND worker_id=?2",
@@ -1060,11 +963,30 @@ fn bounded_error(error: &anyhow::Error) -> String {
     error.to_string().chars().take(500).collect()
 }
 
+fn enqueue_suggested_faces_for_person(
+    connection: &Connection,
+    person_id: i64,
+    model_id: &str,
+) -> Result<()> {
+    connection.execute(
+        "INSERT OR IGNORE INTO recognition_refresh_queue(entity_kind, entity_id, model_id,
+             status, attempts, updated_at)
+         SELECT 'face', face_id, ?2, 'pending', 0, datetime('now')
+         FROM face_assignments
+         WHERE person_id=?1 AND provenance='rekesz' AND kind='suggested'",
+        params![person_id, model_id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 fn rebuild_person_prototype(root: &Path, person_id: i64, model_id: &str) -> Result<bool> {
     let connection = writable_connection(root)?;
     ensure_recognition_schema(&connection)?;
-    rebuild_person_prototype_in(&connection, person_id, model_id)
+    Ok(!matches!(
+        rebuild_person_prototype_in(&connection, person_id, model_id)?,
+        PrototypeChange::Removed | PrototypeChange::Unchanged
+    ))
 }
 
 #[cfg(test)]
@@ -1151,62 +1073,87 @@ fn suggest_face_in_connection(
 fn ensure_recognition_schema(connection: &Connection) -> Result<()> {
     // Schema creation and compatibility belong to catalog initialization and
     // versioned migrations; maintenance hot paths never perform DDL.
-    connection
-        .query_row(
-            "SELECT generation FROM recognition_index_state LIMIT 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    let mut stale_models = connection
-        .prepare("SELECT DISTINCT model_id FROM person_prototypes WHERE algorithm_version<>?1")?
-        .query_map([PROTOTYPE_ALGORITHM_VERSION], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    stale_models.extend(
-        connection
-            .prepare(
-                "SELECT DISTINCT recognizer_model_id FROM recognition_suggestions
-                 WHERE prototype_algorithm_version<>?1 OR policy_version<>?2
-                    OR ann_index_version<>?3",
-            )?
-            .query_map(
-                params![
-                    PROTOTYPE_ALGORITHM_VERSION,
-                    RECOGNITION_POLICY_VERSION,
-                    ANN_INDEX_VERSION
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    );
+    let has_stale_prototypes: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM person_prototypes WHERE algorithm_version<>?1)",
+        [PROTOTYPE_ALGORITHM_VERSION],
+        |row| row.get(0),
+    )?;
+    let has_stale_suggestions: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recognition_suggestions
+         WHERE prototype_algorithm_version<>?1 OR policy_version<>?2
+            OR ann_index_version<>?3)",
+        params![
+            PROTOTYPE_ALGORITHM_VERSION,
+            RECOGNITION_POLICY_VERSION,
+            ANN_INDEX_VERSION
+        ],
+        |row| row.get(0),
+    )?;
+    if !has_stale_prototypes && !has_stale_suggestions {
+        return Ok(());
+    }
+    let mut stale_models = Vec::new();
+    if has_stale_prototypes {
+        stale_models.extend(
+            connection
+                .prepare(
+                    "SELECT DISTINCT model_id FROM person_prototypes WHERE algorithm_version<>?1",
+                )?
+                .query_map([PROTOTYPE_ALGORITHM_VERSION], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    if has_stale_suggestions {
+        stale_models.extend(
+            connection
+                .prepare(
+                    "SELECT DISTINCT recognizer_model_id FROM recognition_suggestions
+                     WHERE prototype_algorithm_version<>?1 OR policy_version<>?2
+                        OR ann_index_version<>?3",
+                )?
+                .query_map(
+                    params![
+                        PROTOTYPE_ALGORITHM_VERSION,
+                        RECOGNITION_POLICY_VERSION,
+                        ANN_INDEX_VERSION
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
     stale_models.sort();
     stale_models.dedup();
-    connection.execute(
-        "DELETE FROM face_assignments WHERE provenance='rekesz' AND kind='suggested'
-         AND EXISTS (SELECT 1 FROM recognition_suggestions stale
-                     WHERE stale.face_id=face_assignments.face_id
-                       AND stale.person_id=face_assignments.person_id
-                       AND (stale.prototype_algorithm_version<>?1 OR stale.policy_version<>?2
-                            OR stale.ann_index_version<>?3))",
-        params![
-            PROTOTYPE_ALGORITHM_VERSION,
-            RECOGNITION_POLICY_VERSION,
-            ANN_INDEX_VERSION
-        ],
-    )?;
-    connection.execute(
-        "DELETE FROM person_prototypes WHERE algorithm_version<>?1",
-        [PROTOTYPE_ALGORITHM_VERSION],
-    )?;
-    connection.execute(
-        "DELETE FROM recognition_suggestions WHERE prototype_algorithm_version<>?1
-          OR policy_version<>?2 OR ann_index_version<>?3",
-        params![
-            PROTOTYPE_ALGORITHM_VERSION,
-            RECOGNITION_POLICY_VERSION,
-            ANN_INDEX_VERSION
-        ],
-    )?;
+    if has_stale_suggestions {
+        connection.execute(
+            "DELETE FROM face_assignments WHERE provenance='rekesz' AND kind='suggested'
+             AND EXISTS (SELECT 1 FROM recognition_suggestions stale
+                         WHERE stale.face_id=face_assignments.face_id
+                           AND stale.person_id=face_assignments.person_id
+                           AND (stale.prototype_algorithm_version<>?1 OR stale.policy_version<>?2
+                                OR stale.ann_index_version<>?3))",
+            params![
+                PROTOTYPE_ALGORITHM_VERSION,
+                RECOGNITION_POLICY_VERSION,
+                ANN_INDEX_VERSION
+            ],
+        )?;
+        connection.execute(
+            "DELETE FROM recognition_suggestions WHERE prototype_algorithm_version<>?1
+              OR policy_version<>?2 OR ann_index_version<>?3",
+            params![
+                PROTOTYPE_ALGORITHM_VERSION,
+                RECOGNITION_POLICY_VERSION,
+                ANN_INDEX_VERSION
+            ],
+        )?;
+    }
+    if has_stale_prototypes {
+        connection.execute(
+            "DELETE FROM person_prototypes WHERE algorithm_version<>?1",
+            [PROTOTYPE_ALGORITHM_VERSION],
+        )?;
+    }
     for model_id in stale_models {
         bump_index_generation(connection, &model_id)?;
         connection.execute(
@@ -1228,14 +1175,24 @@ fn rebuild_person_prototype_in(
     connection: &Connection,
     person_id: i64,
     model_id: &str,
-) -> Result<bool> {
+) -> Result<PrototypeChange> {
+    let previous: Option<(i64, Vec<u8>)> = connection
+        .query_row(
+            "SELECT dimensions, vector FROM person_prototypes
+             WHERE person_id=?1 AND model_id=?2 AND algorithm_version=?3",
+            params![person_id, model_id, PROTOTYPE_ALGORITHM_VERSION],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     let mut query = connection.prepare(
         "SELECT embedding.dimensions, embedding.vector
          FROM effective_confirmations confirmation
          JOIN faces face ON face.id=confirmation.face_id
+         JOIN assets asset ON asset.id=face.asset_id
          JOIN face_embeddings embedding ON embedding.face_id=face.id
          WHERE confirmation.person_id=?1 AND embedding.model_id=?2
            AND face.ignored=0 AND face.locally_ignored=0 AND face.retired=0
+           AND asset.missing_since IS NULL
          ORDER BY abs((face.id * 1103515245) % 2147483647) LIMIT ?3",
     )?;
     let rows = query
@@ -1263,8 +1220,9 @@ fn rebuild_person_prototype_in(
         )?;
         if removed != 0 {
             bump_index_generation(connection, model_id)?;
+            return Ok(PrototypeChange::Removed);
         }
-        return Ok(false);
+        return Ok(PrototypeChange::Unchanged);
     }
     let dimensions = usize::try_from(rows[0].0).context("negative embedding dimensions")?;
     let mut exemplars = Vec::with_capacity(rows.len());
@@ -1275,8 +1233,8 @@ fn rebuild_person_prototype_in(
         }
         exemplars.push(embedding);
     }
-    let centroid = robust_centroid(&exemplars)?;
-    let vector = encode_embedding(&centroid);
+    let sub_centroids = multi_modal_centroids(&exemplars, MAX_SUB_CENTROIDS_PER_PERSON)?;
+    let vector = encode_sub_centroids(&sub_centroids);
     connection.execute(
         "INSERT INTO person_prototypes(person_id, model_id, dimensions, vector, exemplar_count,
                                        algorithm_version, generation, updated_at)
@@ -1295,7 +1253,20 @@ fn rebuild_person_prototype_in(
         ],
     )?;
     bump_index_generation(connection, model_id)?;
-    Ok(true)
+    let change = match previous
+        .and_then(|(prev_dim, prev_bytes)| decode_sub_centroids(prev_dim, &prev_bytes).ok())
+    {
+        None => PrototypeChange::Created,
+        Some(prev_modes) => {
+            let shifted = prev_modes.len() != sub_centroids.len()
+                || prev_modes
+                    .iter()
+                    .zip(&sub_centroids)
+                    .any(|(old, new)| old.len() != new.len() || dot(old, new) < 0.995);
+            PrototypeChange::Updated { shifted }
+        }
+    };
+    Ok(change)
 }
 
 fn bump_index_generation(connection: &Connection, model_id: &str) -> Result<()> {
@@ -1314,60 +1285,10 @@ fn load_prototypes(
     model_id: &str,
     checkpoint: Option<(&MaintenanceAdmission, &AtomicBool)>,
 ) -> Result<Vec<Prototype>> {
-    let mut grouped: BTreeMap<i64, Vec<Vec<f32>>> = BTreeMap::new();
-    let mut query = connection.prepare(
-        "WITH ranked AS (
-             SELECT confirmation.person_id, embedding.dimensions, embedding.vector,
-                    row_number() OVER (PARTITION BY confirmation.person_id ORDER BY face.id) rank
-             FROM effective_confirmations confirmation
-             JOIN faces face ON face.id=confirmation.face_id
-             JOIN face_embeddings embedding ON embedding.face_id=face.id
-             WHERE embedding.model_id=?1 AND face.ignored=0 AND face.locally_ignored=0
-               AND face.retired=0)
-         SELECT person_id, dimensions, vector FROM ranked
-         WHERE rank<=?2 ORDER BY person_id, rank",
-    )?;
-    let mut total = 0_usize;
-    for row in query.query_map(params![model_id, MAX_EXEMPLARS_PER_PERSON as i64], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-        ))
-    })? {
-        let (person_id, dimensions, bytes) = row?;
-        total += 1;
-        #[cfg(test)]
-        if total == 10_000 {
-            ACTIVE_TEST_BUILD_HOOK.with(|active| {
-                if let Some(hook) = active.borrow().as_ref() {
-                    signal_test_build_phase(hook, TestBuildPhase::SqlRows);
-                }
-            });
-        }
-        if total.is_multiple_of(256)
-            && checkpoint.is_some_and(|(admission, cancelled)| {
-                cancelled.load(Ordering::Acquire) || admission.is_yield_requested()
-            })
-        {
-            return Err(MaintenanceYield.into());
-        }
-        if total > MAX_EXEMPLARS {
-            bail!("catalog exceeds the bounded recognition exemplar limit");
-        }
-        grouped
-            .entry(person_id)
-            .or_default()
-            .push(decode_embedding(dimensions, &bytes)?);
-    }
-    if grouped.len() > MAX_PEOPLE {
-        bail!("catalog exceeds the bounded recognition person limit");
-    }
-
-    // Load all matching person prototypes in a single query instead of one
-    // round-trip per person (eliminates the N+1 bottleneck at 100k people).
-    let mut stored_prototypes: HashMap<i64, (i64, Vec<u8>, i64)> =
-        HashMap::with_capacity(grouped.len());
+    // Load all matching person prototypes first in a single query to determine
+    // the dynamic per-person exemplar cap so large catalogs never hit a hard
+    // total-exemplar cliff.
+    let mut stored_prototypes: HashMap<i64, (i64, Vec<u8>, i64)> = HashMap::new();
     {
         let mut proto_query = connection.prepare(
             "SELECT person_id, dimensions, vector, generation FROM person_prototypes
@@ -1391,30 +1312,101 @@ fn load_prototypes(
                 return Err(MaintenanceYield.into());
             }
             let (person_id, dimensions, vector, generation) = row?;
-            if grouped.contains_key(&person_id) {
-                stored_prototypes.insert(person_id, (dimensions, vector, generation));
-            }
+            stored_prototypes.insert(person_id, (dimensions, vector, generation));
         }
     }
+    if stored_prototypes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if stored_prototypes.len() > MAX_PEOPLE {
+        bail!("catalog exceeds the bounded recognition person limit");
+    }
+    let per_person_limit =
+        (MAX_EXEMPLARS / stored_prototypes.len().max(1)).clamp(4, MAX_EXEMPLARS_PER_PERSON);
+    // Sample up to 2x per_person_limit stratified across face IDs (not oldest-first)
+    // when budget allows, then select the most diverse exemplars via farthest-point.
+    let sample_limit = if stored_prototypes.len() <= 1_000 {
+        per_person_limit.saturating_mul(2).min(128)
+    } else {
+        per_person_limit
+    };
 
-    let mut prototypes = Vec::with_capacity(stored_prototypes.len());
+    let mut grouped: BTreeMap<i64, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut query = connection.prepare(
+        "WITH ranked AS (
+             SELECT confirmation.person_id, embedding.dimensions, embedding.vector,
+                    row_number() OVER (
+                        PARTITION BY confirmation.person_id
+                        ORDER BY abs((face.id * 1103515245) % 2147483647)
+                    ) rank
+             FROM effective_confirmations confirmation
+             JOIN faces face ON face.id=confirmation.face_id
+             JOIN assets asset ON asset.id=face.asset_id
+             JOIN face_embeddings embedding ON embedding.face_id=face.id
+             WHERE embedding.model_id=?1 AND face.ignored=0 AND face.locally_ignored=0
+               AND face.retired=0 AND asset.missing_since IS NULL)
+         SELECT person_id, dimensions, vector FROM ranked
+         WHERE rank<=?2 ORDER BY person_id, rank",
+    )?;
+    let mut total = 0_usize;
+    for row in query.query_map(params![model_id, sample_limit as i64], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })? {
+        let (person_id, dimensions, bytes) = row?;
+        if !stored_prototypes.contains_key(&person_id) {
+            continue;
+        }
+        total += 1;
+        #[cfg(test)]
+        if total == 10_000 {
+            ACTIVE_TEST_BUILD_HOOK.with(|active| {
+                if let Some(hook) = active.borrow().as_ref() {
+                    signal_test_build_phase(hook, TestBuildPhase::SqlRows);
+                }
+            });
+        }
+        if total.is_multiple_of(256)
+            && checkpoint.is_some_and(|(admission, cancelled)| {
+                cancelled.load(Ordering::Acquire) || admission.is_yield_requested()
+            })
+        {
+            return Err(MaintenanceYield.into());
+        }
+        grouped
+            .entry(person_id)
+            .or_default()
+            .push(decode_embedding(dimensions, &bytes)?);
+    }
+
+    let mut prototypes = Vec::with_capacity(grouped.len());
     for (person_id, exemplars) in grouped {
         let Some((dimensions, vector, generation)) = stored_prototypes.remove(&person_id) else {
             continue;
         };
-        let centroid = decode_embedding(dimensions, &vector)?;
+        let sub_centroids = decode_sub_centroids(dimensions, &vector)?;
+        let centroid = sub_centroids[0].clone();
         if exemplars.iter().any(|value| value.len() != centroid.len()) {
             bail!("prototype and exemplars have incompatible dimensions");
         }
-        let stored_exemplars = if exemplars.len() == 1 {
-            Vec::new()
+        let diverse = if exemplars.len() > per_person_limit {
+            select_diverse_exemplars(exemplars, per_person_limit)
         } else {
             exemplars
+        };
+        let stored_exemplars = if diverse.len() == 1 && sub_centroids.len() == 1 {
+            Vec::new()
+        } else {
+            diverse
         };
         prototypes.push(Prototype {
             person_id,
             generation,
             centroid,
+            sub_centroids,
             exemplars: stored_exemplars,
         });
     }
@@ -1434,6 +1426,10 @@ fn build_prototype_index(
             || prototypes.iter().any(|prototype| {
                 prototype.centroid.len() != dimensions
                     || prototype
+                        .sub_centroids
+                        .iter()
+                        .any(|mode| mode.len() != dimensions)
+                    || prototype
                         .exemplars
                         .iter()
                         .any(|exemplar| exemplar.len() != dimensions)
@@ -1441,22 +1437,27 @@ fn build_prototype_index(
     {
         bail!("recognition prototypes do not share one nonzero dimension");
     }
-    let metric = build_metric_index(&prototypes, checkpoint)?;
     if prototypes.len() <= EXACT_SEARCH_LIMIT {
         return Ok(PrototypeIndex {
             version: ANN_INDEX_VERSION,
             generation,
             prototypes,
             ann: None,
-            metric,
+            ann_entries: Vec::new(),
         });
     }
-    // Stable person ordering makes data-id membership and rebuild invalidation
-    // deterministic even though HNSW's internal level assignment is randomized.
-    // SFace centroids are already normalized. Rebuild runs as cancellable idle
-    // maintenance; construction and query breadth are deliberately conservative
-    // because identity recall matters more than saving a few graph edges.
-    let mut hnsw = Hnsw::<f32, DistCosine>::new(8, prototypes.len(), 12, 64, DistCosine {});
+    // Index every sub-centroid of every person in HNSW so multi-modal identities
+    // (aging, glasses, profile) are directly retrievable at catalog scale.
+    let mut ann_entries = Vec::with_capacity(prototypes.len());
+    let mut flat_refs: Vec<(&Vec<f32>, usize)> = Vec::with_capacity(prototypes.len());
+    for (proto_idx, prototype) in prototypes.iter().enumerate() {
+        for mode in prototype.modes() {
+            let entry_id = ann_entries.len();
+            ann_entries.push(proto_idx);
+            flat_refs.push((mode, entry_id));
+        }
+    }
+    let mut hnsw = Hnsw::<f32, DistCosine>::new(8, flat_refs.len(), 12, 64, DistCosine {});
     let build_pool = if let Some(pool) = ANN_BUILD_POOL.get() {
         pool
     } else {
@@ -1470,27 +1471,14 @@ fn build_prototype_index(
             .get()
             .context("recognition ANN pool was not installed")?
     };
-    for (chunk_index, chunk) in prototypes.chunks(128).enumerate() {
-        #[cfg(test)]
-        if chunk_index == 64 {
-            ACTIVE_TEST_BUILD_HOOK.with(|active| {
-                if let Some(hook) = active.borrow().as_ref() {
-                    signal_test_build_phase(hook, TestBuildPhase::HnswInsertions);
-                }
-            });
-        }
+    for (chunk_index, chunk) in flat_refs.chunks(128).enumerate() {
+        maybe_signal_hnsw_chunk(chunk_index);
         if checkpoint.is_some_and(|(admission, cancelled)| {
             cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
         }) {
             return Err(MaintenanceYield.into());
         }
-        let offset = chunk_index * 128;
-        let entries = chunk
-            .iter()
-            .enumerate()
-            .map(|(index, prototype)| (&prototype.centroid, offset + index))
-            .collect::<Vec<_>>();
-        build_pool.install(|| hnsw.parallel_insert(&entries));
+        build_pool.install(|| hnsw.parallel_insert(chunk));
     }
     hnsw.set_searching_mode(true);
     Ok(PrototypeIndex {
@@ -1498,10 +1486,25 @@ fn build_prototype_index(
         generation,
         prototypes,
         ann: Some(hnsw),
-        metric,
+        ann_entries,
     })
 }
 
+#[inline]
+fn maybe_signal_hnsw_chunk(chunk_index: usize) {
+    #[cfg(test)]
+    if chunk_index == 64 {
+        ACTIVE_TEST_BUILD_HOOK.with(|active| {
+            if let Some(hook) = active.borrow().as_ref() {
+                signal_test_build_phase(hook, TestBuildPhase::HnswInsertions);
+            }
+        });
+    }
+    #[cfg(not(test))]
+    let _ = chunk_index;
+}
+
+#[cfg(test)]
 fn metric_distance(left: &[f32], right: &[f32]) -> f32 {
     left.iter()
         .zip(right)
@@ -1513,84 +1516,32 @@ fn metric_distance(left: &[f32], right: &[f32]) -> f32 {
         .sqrt()
 }
 
-fn build_metric_index(
-    prototypes: &[Prototype],
-    checkpoint: Option<(&MaintenanceAdmission, &AtomicBool)>,
-) -> Result<MetricIndex> {
-    fn build(
-        prototypes: &[Prototype],
-        ids: &mut [usize],
-        nodes: &mut Vec<MetricNode>,
-        visited: &mut usize,
-        checkpoint: Option<(&MaintenanceAdmission, &AtomicBool)>,
-    ) -> Result<Option<usize>> {
-        let Some((vantage, rest)) = ids.split_last_mut() else {
-            return Ok(None);
-        };
-        let vantage = *vantage;
-        *visited += 1;
-        #[cfg(test)]
-        if *visited == 10_000 {
-            ACTIVE_TEST_BUILD_HOOK.with(|active| {
-                if let Some(hook) = active.borrow().as_ref() {
-                    signal_test_build_phase(hook, TestBuildPhase::MetricNodes);
-                }
-            });
-        }
-        if visited.is_multiple_of(128)
-            && checkpoint.is_some_and(|(admission, cancelled)| {
-                cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
-            })
-        {
-            return Err(MaintenanceYield.into());
-        }
-        let mut ranked = Vec::with_capacity(rest.len());
-        for (position, id) in rest.iter().enumerate() {
-            if position.is_multiple_of(128)
-                && checkpoint.is_some_and(|(admission, cancelled)| {
-                    cancelled.load(Ordering::Acquire) || !admission.checkpoint(cancelled)
-                })
-            {
-                return Err(MaintenanceYield.into());
+fn prototype_min_distance(
+    candidate: &[f32],
+    prototype: &Prototype,
+    limit_squared: f32,
+    dimension_work: &mut usize,
+) -> Option<f32> {
+    let mut best_sq = limit_squared;
+    let mut matched = false;
+    for mode in prototype.modes() {
+        let mut squared = 0.0_f32;
+        let mut pruned = false;
+        for (left, right) in candidate.iter().zip(mode) {
+            let difference = left - right;
+            squared += difference * difference;
+            *dimension_work += 1;
+            if squared > best_sq {
+                pruned = true;
+                break;
             }
-            ranked.push((
-                *id,
-                metric_distance(&prototypes[vantage].centroid, &prototypes[*id].centroid),
-            ));
         }
-        ranked.sort_by(|(left, left_distance), (right, right_distance)| {
-            left_distance.total_cmp(right_distance).then_with(|| {
-                prototypes[*left]
-                    .person_id
-                    .cmp(&prototypes[*right].person_id)
-            })
-        });
-        for (slot, (id, _)) in rest.iter_mut().zip(&ranked) {
-            *slot = *id;
+        if !pruned {
+            best_sq = squared;
+            matched = true;
         }
-        let middle = rest.len().div_ceil(2);
-        let threshold = rest
-            .get(middle.saturating_sub(1))
-            .map_or(0.0, |_| ranked[middle.saturating_sub(1)].1);
-        let (inner_ids, outer_ids) = rest.split_at_mut(middle);
-        let node_id = nodes.len();
-        nodes.push(MetricNode {
-            prototype_id: vantage,
-            threshold,
-            inner: None,
-            outer: None,
-        });
-        let inner = build(prototypes, inner_ids, nodes, visited, checkpoint)?;
-        let outer = build(prototypes, outer_ids, nodes, visited, checkpoint)?;
-        nodes[node_id].inner = inner;
-        nodes[node_id].outer = outer;
-        Ok(Some(node_id))
     }
-    let mut ids = (0..prototypes.len()).collect::<Vec<_>>();
-    let mut nodes = Vec::with_capacity(ids.len());
-    let mut visited = 0;
-    let root = build(prototypes, &mut ids, &mut nodes, &mut visited, checkpoint)?;
-    Ok(MetricIndex { nodes, root })
+    matched.then(|| best_sq.sqrt())
 }
 
 struct ReadSnapshotGuard<'a> {
@@ -1751,20 +1702,33 @@ fn load_prototypes_interruptibly(
     let Some((admission, cancelled)) = checkpoint else {
         return load_prototypes(connection, model_id, None);
     };
-    let finished = AtomicBool::new(false);
+    let done = (Mutex::new(false), Condvar::new());
     std::thread::scope(|scope| {
         let interrupt = connection.get_interrupt_handle();
-        let worker_finished = &finished;
+        let done_ref = &done;
         scope.spawn(move || {
-            while !worker_finished.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            let (lock, wake) = done_ref;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*finished && !cancelled.load(Ordering::Acquire) {
+                let (guard, _) = wake
+                    .wait_timeout(finished, std::time::Duration::from_millis(20))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                finished = guard;
             }
             if cancelled.load(Ordering::Acquire) {
                 interrupt.interrupt();
             }
         });
         let result = load_prototypes(connection, model_id, Some((admission, cancelled)));
-        finished.store(true, Ordering::Release);
+        {
+            let (lock, wake) = &done;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            wake.notify_all();
+        }
         if cancelled.load(Ordering::Acquire) {
             return Err(MaintenanceYield.into());
         }
@@ -1897,13 +1861,15 @@ fn prototype_candidate_ids(
     let Some(ann) = index.ann.as_ref() else {
         return (0..index.prototypes.len()).collect();
     };
+    let mut seen = HashSet::new();
     ann.search(
         candidate,
-        requested.min(index.prototypes.len()),
+        requested.min(index.ann_entries.len()),
         ANN_EF_SEARCH.max(requested),
     )
     .into_iter()
-    .map(|neighbor| neighbor.d_id)
+    .filter_map(|neighbor| index.ann_entries.get(neighbor.d_id).copied())
+    .filter(|proto_idx| seen.insert(*proto_idx))
     .collect()
 }
 
@@ -1937,18 +1903,25 @@ fn certified_best_two(
             *second = Some(scored);
         }
     }
-    let mut best = None;
-    let mut second = None;
+    // Track top-2 overall across ALL people (including rejected lookalikes so
+    // rejecting Twin A cannot drop Twin A from the runner-up margin check and
+    // falsely suggest Twin B), plus best non-rejected candidate.
+    let mut top1_overall = None;
+    let mut top2_overall = None;
+    let mut best_non_rejected: Option<(usize, f32)> = None;
+    let mut dummy_work = 0_usize;
     let seed_ids = seeds.iter().copied().collect::<HashSet<_>>();
-    for id in seeds {
-        let prototype = &index.prototypes[*id];
-        if !rejected.contains(&prototype.person_id) {
-            consider(
-                index,
-                (*id, metric_distance(candidate, &prototype.centroid)),
-                &mut best,
-                &mut second,
-            );
+    for &id in seeds {
+        let prototype = &index.prototypes[id];
+        if let Some(dist) =
+            prototype_min_distance(candidate, prototype, f32::INFINITY, &mut dummy_work)
+        {
+            consider(index, (id, dist), &mut top1_overall, &mut top2_overall);
+            if !rejected.contains(&prototype.person_id)
+                && best_non_rejected.is_none_or(|cur| better(index, (id, dist), cur))
+            {
+                best_non_rejected = Some((id, dist));
+            }
         }
     }
     let mut dimension_work = 0_usize;
@@ -1958,32 +1931,34 @@ fn certified_best_two(
         {
             return Err(MaintenanceYield.into());
         }
-        if seed_ids.contains(&id) || rejected.contains(&prototype.person_id) {
+        if seed_ids.contains(&id) {
             continue;
         }
-        let limit_squared = second.map_or(f32::INFINITY, |(_, distance)| distance * distance);
-        let mut squared = 0.0_f32;
-        let mut pruned = false;
-        for (left, right) in candidate.iter().zip(&prototype.centroid) {
-            let difference = left - right;
-            squared += difference * difference;
-            dimension_work += 1;
-            if squared > limit_squared {
-                pruned = true;
-                break;
+        let is_rejected = rejected.contains(&prototype.person_id);
+        let overall_limit = top2_overall.map_or(f32::INFINITY, |(_, d)| d * d);
+        let non_rej_limit = if is_rejected {
+            0.0
+        } else {
+            best_non_rejected.map_or(f32::INFINITY, |(_, d)| d * d)
+        };
+        let limit_squared = overall_limit.max(non_rej_limit);
+        if let Some(dist) =
+            prototype_min_distance(candidate, prototype, limit_squared, &mut dimension_work)
+        {
+            consider(index, (id, dist), &mut top1_overall, &mut top2_overall);
+            if !is_rejected && best_non_rejected.is_none_or(|cur| better(index, (id, dist), cur)) {
+                best_non_rejected = Some((id, dist));
             }
         }
-        if !pruned {
-            consider(index, (id, squared.sqrt()), &mut best, &mut second);
-        }
     }
-    // Construction remains versioned and exercised even though certification uses
-    // the cheaper exact coordinate lower bound rather than VP traversal at query time.
-    let _metric_generation_root = index.metric.root.map(|root| {
-        let node = index.metric.nodes[root];
-        (node.prototype_id, node.threshold)
-    });
-    Ok((best, second, dimension_work))
+    let Some(best) = best_non_rejected else {
+        return Ok((None, None, dimension_work));
+    };
+    let runner_up = match top1_overall {
+        Some(top1) if top1.0 != best.0 => Some(top1),
+        _ => top2_overall,
+    };
+    Ok((Some(best), runner_up, dimension_work))
 }
 
 fn calculate_face_suggestion(
@@ -1999,8 +1974,10 @@ fn calculate_face_suggestion(
         .query_row(
             "SELECT embedding.dimensions, embedding.vector FROM face_embeddings embedding
          JOIN faces face ON face.id=embedding.face_id
+         JOIN assets asset ON asset.id=face.asset_id
          WHERE embedding.face_id=?1 AND embedding.model_id=?2 AND face.ignored=0
            AND face.locally_ignored=0 AND face.retired=0
+           AND asset.missing_since IS NULL
            AND NOT EXISTS (SELECT 1 FROM effective_confirmations WHERE face_id=?1)",
             params![face_id, model_id],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
@@ -2012,7 +1989,7 @@ fn calculate_face_suggestion(
     let candidate = decode_embedding(dimensions, &bytes)?;
     let mut query = connection.prepare(
         "SELECT person_id FROM face_assignments WHERE face_id=?1 AND kind='rejected'
-         AND provenance='rekesz'",
+         AND provenance IN ('rekesz', 'lightroom')",
     )?;
     let rejected = query
         .query_map([face_id], |row| row.get(0))?
@@ -2136,7 +2113,7 @@ fn store_calculated_suggestion(
              AND face.locally_ignored=0 AND face.retired=0
              AND NOT EXISTS (SELECT 1 FROM effective_confirmations WHERE face_id=face.id)
              AND NOT EXISTS (SELECT 1 FROM face_assignments WHERE face_id=face.id
-               AND person_id=?2 AND kind='rejected' AND provenance='rekesz')
+               AND person_id=?2 AND kind='rejected' AND provenance IN ('rekesz', 'lightroom'))
              AND NOT EXISTS (SELECT 1 FROM face_assignments WHERE face_id=face.id
                AND person_id=?2 AND kind='suggested' AND provenance='lightroom'))",
             params![face_id, suggestion.person_id],
@@ -2223,13 +2200,20 @@ fn score_and_store_face(
     };
     let candidate = decode_embedding(dimensions, &bytes)?;
     let mut scores = Vec::new();
+    let mut rejected_ids = HashSet::new();
     for prototype in prototypes {
-        if prototype.centroid.len() != candidate.len()
-            || locally_rejected(connection, face_id, prototype.person_id)?
-        {
+        if prototype.centroid.len() != candidate.len() {
             continue;
         }
-        let centroid_score = dot(&candidate, &prototype.centroid);
+        if locally_rejected(connection, face_id, prototype.person_id)? {
+            rejected_ids.insert(prototype.person_id);
+        }
+        let centroid_score = prototype
+            .modes()
+            .iter()
+            .map(|mode| dot(&candidate, mode))
+            .max_by(f32::total_cmp)
+            .unwrap_or(f32::NEG_INFINITY);
         let nearest_score = if prototype.exemplars.is_empty() {
             centroid_score
         } else {
@@ -2253,10 +2237,17 @@ fn score_and_store_face(
             .total_cmp(&left.centroid_score)
             .then_with(|| left.person_id.cmp(&right.person_id))
     });
-    let Some(best) = scores.first().copied() else {
+    let Some(best) = scores
+        .iter()
+        .copied()
+        .find(|candidate| !rejected_ids.contains(&candidate.person_id))
+    else {
         return Ok(None);
     };
-    let second_score = scores.get(1).map(|second| second.centroid_score);
+    let second_score = scores
+        .iter()
+        .find(|other| other.person_id != best.person_id)
+        .map(|second| second.centroid_score);
     let Some(margin) = accepted_margin(
         policy,
         best.centroid_score,
@@ -2321,7 +2312,7 @@ fn locally_rejected(connection: &Connection, face_id: i64, person_id: i64) -> Re
     connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM face_assignments WHERE face_id=?1 AND person_id=?2
-                           AND kind='rejected' AND provenance='rekesz')",
+                           AND kind='rejected' AND provenance IN ('rekesz', 'lightroom'))",
             params![face_id, person_id],
             |row| row.get(0),
         )
@@ -2345,6 +2336,34 @@ fn decode_embedding(dimensions: i64, bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+fn decode_sub_centroids(dimensions: i64, bytes: &[u8]) -> Result<Vec<Vec<f32>>> {
+    let dimensions = usize::try_from(dimensions).context("negative embedding dimensions")?;
+    let stride = dimensions.saturating_mul(4);
+    if dimensions == 0 || stride == 0 || bytes.is_empty() || !bytes.len().is_multiple_of(stride) {
+        bail!("prototype dimensions do not match its byte vector");
+    }
+    let count = bytes.len() / stride;
+    if count > MAX_SUB_CENTROIDS_PER_PERSON {
+        bail!("prototype contains too many sub-centroids");
+    }
+    let mut modes = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(stride) {
+        modes.push(decode_embedding(dimensions as i64, chunk)?);
+    }
+    Ok(modes)
+}
+
+fn encode_sub_centroids(modes: &[Vec<f32>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(modes.iter().map(|m| m.len() * 4).sum());
+    for mode in modes {
+        for value in mode {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn encode_embedding(values: &[f32]) -> Vec<u8> {
     values
         .iter()

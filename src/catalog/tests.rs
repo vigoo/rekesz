@@ -1959,8 +1959,11 @@ fn people_pages_scope_analysis_and_page_multi_person_suggestions_stably() {
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
+    // Generation bumps no longer hide existing Rekesz suggestions before they
+    // are rescored (avoids the rescore livelock where every review click wiped
+    // the queue).
     assert!(
-        !stale_generation
+        stale_generation
             .items
             .iter()
             .any(|face| face.face_id == 109)
@@ -2285,8 +2288,8 @@ fn decisions_invalidate_and_undo_manual_representatives_and_touch_all_people() {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap(),
-        3,
-        "undo must enqueue the affected person, face, and coarse catalog rescore marker"
+        2,
+        "undo must enqueue the affected person and face (global rescore is deferred to Person refresh when the prototype shifts)"
     );
     assert_eq!(
         connection
@@ -4840,7 +4843,7 @@ fn v4_people_summary_migration_failure_rolls_back_and_retries_cleanly() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     let state: (i64, i64, String) = connection
         .query_row(
@@ -5212,7 +5215,7 @@ fn people_diagnostics_are_aggregate_and_failed_jobs_are_retryable() {
         .unwrap();
     drop(connection);
     let diagnostics = people::diagnostics(root.path()).unwrap();
-    assert_eq!(diagnostics.schema_version, 7);
+    assert_eq!(diagnostics.schema_version, SCHEMA_VERSION);
     assert_eq!(diagnostics.detector_model_id, "detector-test");
     assert_eq!(diagnostics.recognizer_model_id, "recognizer-test");
     assert_eq!(diagnostics.analysis_errors, 1);
@@ -5820,7 +5823,7 @@ fn v3_recognition_migration_rolls_back_all_columns_on_failure() {
         restored
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         restored
@@ -5877,7 +5880,7 @@ fn v1_catalog_migrates_to_current_with_path_backup_and_ann_schema() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         connection
@@ -6043,7 +6046,7 @@ fn v2_catalog_migrates_to_v3_with_paths_and_effective_views() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         connection
@@ -6388,7 +6391,7 @@ fn v5_identity_migration_returns_analysis_to_pending_and_discards_derived_vector
             },
         )
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(
         (status.as_str(), attempts, fingerprint, embeddings),
         ("pending", 0, Some(Vec::new()), 0)
@@ -7129,7 +7132,7 @@ fn v6_catalog_migrates_to_v7_with_backup_and_selections_tables() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         connection
@@ -7139,7 +7142,7 @@ fn v6_catalog_migrates_to_v7_with_backup_and_selections_tables() {
                 |row| { row.get::<_, i64>(0) }
             )
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         connection
@@ -7558,7 +7561,7 @@ fn fresh_catalog_creates_the_selections_schema_at_v7() {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     assert_eq!(
         connection
@@ -7568,7 +7571,7 @@ fn fresh_catalog_creates_the_selections_schema_at_v7() {
                 |row| { row.get::<_, i64>(0) }
             )
             .unwrap(),
-        7
+        SCHEMA_VERSION
     );
     for table in ["album_selections", "album_selection_members"] {
         let present: bool = connection

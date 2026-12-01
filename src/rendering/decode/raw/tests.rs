@@ -66,6 +66,19 @@ fn raw_probe_rejects_oversized_and_overflowing_allocations() {
         1,
         768 * 1024 * 1024
     ));
+    // Modern 24 MP and 36 MP Bayer RAWs fit inside the default 768 MiB analysis budget.
+    assert!(raw_allocation_within_budget(
+        6_000,
+        4_000,
+        1,
+        768 * 1024 * 1024
+    ));
+    assert!(raw_allocation_within_budget(
+        7_360,
+        4_912,
+        1,
+        768 * 1024 * 1024
+    ));
     assert!(!raw_allocation_within_budget(
         50_000,
         50_000,

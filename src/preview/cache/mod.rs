@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use gpui::RenderImage;
 
@@ -24,6 +28,7 @@ pub struct DecodedPreview {
 pub struct PreviewCache {
     entries: HashMap<(PathBuf, RenderIdentity, RenderVariant), PreviewState>,
     last_used: HashMap<(PathBuf, RenderIdentity, RenderVariant), u64>,
+    pinned_by_scope: HashMap<u64, HashSet<(PathBuf, RenderIdentity, RenderVariant)>>,
     evicted_images: Vec<Arc<RenderImage>>,
     capacity: usize,
     next_request: RequestId,
@@ -45,6 +50,7 @@ impl PreviewCache {
         Self {
             entries: HashMap::new(),
             last_used: HashMap::new(),
+            pinned_by_scope: HashMap::new(),
             evicted_images: Vec::new(),
             capacity,
             next_request: 0,
@@ -303,6 +309,59 @@ impl PreviewCache {
         }
     }
 
+    pub fn touch_for_variant(
+        &mut self,
+        path: &std::path::Path,
+        identity: RenderIdentity,
+        variant: RenderVariant,
+    ) {
+        let satisfying = self.entries.iter().find_map(
+            |((candidate, candidate_identity, cached_variant), state)| match state {
+                PreviewState::Loaded(preview)
+                    if candidate == path
+                        && *candidate_identity == identity
+                        && variant_satisfies(preview.metadata.variant, variant) =>
+                {
+                    Some(*cached_variant)
+                }
+                _ => None,
+            },
+        );
+        if let Some(cached_variant) = satisfying {
+            self.touch(path, identity, cached_variant);
+        }
+    }
+
+    /// Marks the active foreground keys for `scope` as eviction-protected so
+    /// speculative/idle prefetches never evict currently visible entries while
+    /// any non-pinned entry exists in the cache.
+    pub fn set_pinned_for_scope(
+        &mut self,
+        scope: u64,
+        keys: impl IntoIterator<Item = (PathBuf, RenderIdentity, RenderVariant)>,
+    ) {
+        let keys: HashSet<_> = keys.into_iter().collect();
+        if keys.is_empty() {
+            self.pinned_by_scope.remove(&scope);
+        } else {
+            self.pinned_by_scope.insert(scope, keys);
+        }
+    }
+
+    pub fn clear_pinned_scope(&mut self, scope: u64) {
+        self.pinned_by_scope.remove(&scope);
+    }
+
+    fn is_pinned(&self, key: &(PathBuf, RenderIdentity, RenderVariant)) -> bool {
+        self.pinned_by_scope.values().any(|keys| {
+            keys.contains(key)
+                || (matches!(key.2, RenderVariant::Preview { .. })
+                    && keys.iter().any(|(path, identity, variant)| {
+                        path == &key.0 && *identity == key.1 && variant_satisfies(key.2, *variant)
+                    }))
+        })
+    }
+
     #[cfg(test)]
     fn variant_for_request(
         &self,
@@ -343,7 +402,12 @@ impl PreviewCache {
                 .entries
                 .iter()
                 .filter(|(_, state)| matches_state(state))
-                .min_by_key(|(id, _)| self.last_used.get(*id).copied().unwrap_or(0))
+                .min_by_key(|(id, _)| {
+                    (
+                        self.is_pinned(id),
+                        self.last_used.get(*id).copied().unwrap_or(0),
+                    )
+                })
                 .map(|(id, _)| id.clone());
             if let Some(evicted) = evicted {
                 if let Some(old) = self.entries.remove(&evicted) {

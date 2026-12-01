@@ -12,7 +12,10 @@ use test_r::test;
 use super::*;
 use crate::{
     catalog::DevelopRecipe,
-    rendering::{RenderMode, pipeline::RenderInvocation},
+    rendering::{
+        RenderMode,
+        pipeline::{RenderInvocation, RenderPriority},
+    },
 };
 
 #[test]
@@ -34,7 +37,7 @@ fn developed_renderer_rejects_mismatched_recipe_digest() {
                 renderer_model: crate::catalog::RENDERER_MODEL_VERSION,
             },
             recipe: Some(&recipe),
-            interactive: true,
+            priority: RenderPriority::Interactive,
             durable_cache_write: false,
         },
         &Arc::new(AtomicBool::new(false)),
@@ -119,7 +122,7 @@ fn developed_cr3_metadata_reaches_preview_state() {
             variant: RenderVariant::Thumbnail { width: 64 },
             render_identity: identity,
             recipe: Some(&recipe),
-            interactive: true,
+            priority: RenderPriority::Interactive,
             durable_cache_write: false,
         },
         &Arc::new(AtomicBool::new(false)),

@@ -12,14 +12,14 @@ use serde::{Deserialize, Serialize};
 pub mod album_move;
 pub mod people;
 pub mod recognition;
-mod recognition_policy;
+pub(crate) mod recognition_policy;
 #[cfg(test)]
 mod repair;
 pub mod selections;
 
 pub const CATALOG_DIR: &str = ".rekesz";
 const CATALOG_FILE: &str = "catalog.sqlite3";
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const CONTENT_IDENTITY_BUFFER_BYTES: usize = 64 * 1024;
 const SQLITE_APPLICATION_ID: i64 = 0x5049_4353;
 pub const RENDERER_MODEL_VERSION: u32 = 12;
@@ -957,6 +957,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v4_to_v5(connection)?;
                 migrate_v5_to_v6(connection)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
             }
             2 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -965,6 +966,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v4_to_v5(connection)?;
                 migrate_v5_to_v6(connection)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
             }
             3 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -972,21 +974,29 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v4_to_v5(connection)?;
                 migrate_v5_to_v6(connection)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
             }
             4 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v4_to_v5(connection)?;
                 migrate_v5_to_v6(connection)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
             }
             5 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v5_to_v6(connection)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
             }
             6 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v6_to_v7(connection)?;
+                migrate_v7_to_v8(connection)?;
+            }
+            7 => {
+                backup_catalog_before_migration(connection, version)?;
+                migrate_v7_to_v8(connection)?;
             }
             _ => {
                 bail!("unsupported Rekesz catalog schema {version}; expected {SCHEMA_VERSION}")
@@ -1019,7 +1029,8 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS assets(
              id INTEGER PRIMARY KEY,
              relative_path BLOB NOT NULL UNIQUE,
-             scope_key BLOB NOT NULL
+             scope_key BLOB NOT NULL,
+             missing_since TEXT
          );
          CREATE TABLE IF NOT EXISTS develop_recipes(
              asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
@@ -1364,6 +1375,7 @@ pub fn sync_asset_inventory_with_progress(
         }
     }
     let mut staged = Vec::with_capacity(eligible_paths.len());
+    let mut to_hash = Vec::<(usize, PathBuf, PathBuf)>::new();
     for (index, path) in eligible_paths.iter().enumerate() {
         if !checkpoint() {
             bail!("inventory synchronization cancelled");
@@ -1388,23 +1400,48 @@ pub fn sync_asset_inventory_with_progress(
             let size = metadata.len().min(i64::MAX as u64) as i64;
             let modified = modified_ns(&metadata);
             let encoded = encode_relative_path(relative)?;
-            let identity = stored
+            if let Some((_, _, fingerprint)) = stored
                 .get(&encoded)
-                .filter(|(stored_size, stored_modified, _)| {
-                    *stored_size == size && *stored_modified == modified
-                })
-                .map(|(_, _, fingerprint)| SourceContentIdentity {
-                    size,
-                    modified_ns: modified,
-                    fingerprint: *fingerprint,
-                })
-                .map_or_else(|| stable_content_identity(path), Ok)?;
-            staged.push((
-                relative.to_path_buf(),
-                identity.size,
-                identity.modified_ns,
-                identity.fingerprint,
-            ));
+                .filter(|(s, m, _)| *s == size && *m == modified)
+            {
+                staged.push((relative.to_path_buf(), size, modified, *fingerprint));
+            } else {
+                let slot = staged.len();
+                staged.push((relative.to_path_buf(), size, modified, [0_u8; 32]));
+                to_hash.push((slot, path.clone(), relative.to_path_buf()));
+            }
+        }
+    }
+    if !to_hash.is_empty() {
+        use rayon::prelude::*;
+        let hash_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(2)
+                    .clamp(1, 4),
+            )
+            .thread_name(|i| format!("rekesz-inv-hash-{i}"))
+            .build()
+            .context("create inventory hash thread pool")?;
+        for batch in to_hash.chunks(64) {
+            if !checkpoint() {
+                bail!("inventory synchronization cancelled");
+            }
+            let hashed: Result<Vec<(usize, SourceContentIdentity)>> = hash_pool.install(|| {
+                batch
+                    .par_iter()
+                    .map(|(slot, path, _)| Ok((*slot, stable_content_identity(path)?)))
+                    .collect()
+            });
+            for (slot, identity) in hashed? {
+                staged[slot].1 = identity.size;
+                staged[slot].2 = identity.modified_ns;
+                staged[slot].3 = identity.fingerprint;
+            }
+            if let Some((_, path, _)) = batch.last() {
+                progress(staged.len(), eligible_paths.len().max(1), path);
+            }
         }
     }
     if let Some(last) = eligible_paths.last() {
@@ -1413,6 +1450,37 @@ pub fn sync_asset_inventory_with_progress(
     connection.execute_batch(
         "CREATE TEMP TABLE inventory_seen(asset_id INTEGER PRIMARY KEY) WITHOUT ROWID;",
     )?;
+    // Pre-compute the set of currently present encoded relative paths so that
+    // externally moved/renamed files can be relinked to their existing asset_id
+    // by matching (source_size, source_fingerprint) without duplicating faces.
+    let staged_encoded_set: HashSet<Vec<u8>> = staged
+        .iter()
+        .filter_map(|(relative, ..)| encode_relative_path(relative).ok())
+        .collect();
+    let mut absent_by_identity: HashMap<(i64, [u8; 32]), Vec<i64>> = HashMap::new();
+    {
+        let mut query = connection.prepare(
+            "SELECT asset.id, asset.relative_path, inventory.source_size, inventory.source_fingerprint
+             FROM assets asset
+             JOIN analysis_asset_inventory inventory ON inventory.asset_id=asset.id",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, rel, size, fp) = row?;
+            if !staged_encoded_set.contains(&rel)
+                && let Ok(fp) = <[u8; 32]>::try_from(fp.as_slice())
+            {
+                absent_by_identity.entry((size, fp)).or_default().push(id);
+            }
+        }
+    }
     let mut result = AssetInventorySync::default();
     let decoder_model_id = crate::rendering::DECODER_MODEL_ID;
     let staged_total = staged.len();
@@ -1427,17 +1495,40 @@ pub fn sync_asset_inventory_with_progress(
         for (relative, source_size, source_modified_ns, source_fingerprint) in chunk {
             progress(result.present, staged_total, relative);
             let encoded = encode_relative_path(relative)?;
-            let existed: bool = transaction.query_row(
+            let mut existed: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM assets WHERE relative_path=?1)",
                 [&encoded],
                 |row| row.get(0),
             )?;
-            transaction.execute(
-                "INSERT INTO assets(relative_path, scope_key) VALUES(?1, ?2)
-             ON CONFLICT(relative_path) DO UPDATE SET scope_key=excluded.scope_key
-             WHERE assets.scope_key<>excluded.scope_key",
-                params![encoded, scope_key(relative)?],
-            )?;
+            if !existed {
+                // If an absent asset shares the exact unique (size, fingerprint),
+                // relink it in-place instead of creating a duplicate asset row.
+                let relink_id = absent_by_identity
+                    .get(&(*source_size, *source_fingerprint))
+                    .and_then(|ids| (ids.len() == 1).then_some(ids[0]));
+                if let Some(old_id) = relink_id {
+                    absent_by_identity.remove(&(*source_size, *source_fingerprint));
+                    transaction.execute(
+                        "UPDATE assets SET relative_path=?1, scope_key=?2, missing_since=NULL
+                         WHERE id=?3",
+                        params![encoded, scope_key(relative)?, old_id],
+                    )?;
+                    existed = true;
+                }
+            }
+            if !existed {
+                transaction.execute(
+                    "INSERT INTO assets(relative_path, scope_key, missing_since)
+                     VALUES(?1, ?2, NULL)",
+                    params![encoded, scope_key(relative)?],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE assets SET scope_key=?2, missing_since=NULL
+                     WHERE relative_path=?1 AND (scope_key<>?2 OR missing_since IS NOT NULL)",
+                    params![encoded, scope_key(relative)?],
+                )?;
+            }
             let asset_id: i64 = transaction.query_row(
                 "SELECT id FROM assets WHERE relative_path=?1",
                 [&encoded],
@@ -1463,13 +1554,10 @@ pub fn sync_asset_inventory_with_progress(
                 ],
                 |row| row.get(0),
             )?;
-            transaction.execute(
-                "INSERT INTO analysis_asset_inventory(asset_id, source_size, source_modified_ns,
-                source_fingerprint, decoder_model_id, discovered_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, datetime('now')) ON CONFLICT(asset_id) DO UPDATE SET
-             source_size=excluded.source_size, source_modified_ns=excluded.source_modified_ns,
-             source_fingerprint=excluded.source_fingerprint,
-             decoder_model_id=excluded.decoder_model_id, discovered_at=excluded.discovered_at",
+            let inventory_matches: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM analysis_asset_inventory
+                 WHERE asset_id=?1 AND source_size=?2 AND source_modified_ns=?3
+                   AND source_fingerprint=?4 AND decoder_model_id=?5)",
                 params![
                     asset_id,
                     source_size,
@@ -1477,12 +1565,32 @@ pub fn sync_asset_inventory_with_progress(
                     source_fingerprint.as_slice(),
                     decoder_model_id
                 ],
+                |row| row.get(0),
             )?;
+            if !inventory_matches {
+                transaction.execute(
+                    "INSERT INTO analysis_asset_inventory(asset_id, source_size, source_modified_ns,
+                    source_fingerprint, decoder_model_id, discovered_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, datetime('now')) ON CONFLICT(asset_id) DO UPDATE SET
+                 source_size=excluded.source_size, source_modified_ns=excluded.source_modified_ns,
+                 source_fingerprint=excluded.source_fingerprint,
+                 decoder_model_id=excluded.decoder_model_id, discovered_at=excluded.discovered_at",
+                    params![
+                        asset_id,
+                        source_size,
+                        source_modified_ns,
+                        source_fingerprint.as_slice(),
+                        decoder_model_id
+                    ],
+                )?;
+            }
             if changed {
+                // Content edits invalidate embeddings & suggestions for ALL
+                // provenances (including reconciled 'lightroom' faces), not
+                // just 'rekesz' faces.
                 let face_ids = {
-                    let mut statement = transaction.prepare(
-                        "SELECT id FROM faces WHERE asset_id=?1 AND provenance='rekesz'",
-                    )?;
+                    let mut statement =
+                        transaction.prepare("SELECT id FROM faces WHERE asset_id=?1")?;
                     statement
                         .query_map([asset_id], |row| row.get::<_, i64>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1519,12 +1627,12 @@ pub fn sync_asset_inventory_with_progress(
                     )?;
                     transaction.execute(
                         "DELETE FROM recognition_suggestions WHERE face_id IN
-                       (SELECT id FROM faces WHERE asset_id=?1 AND provenance='rekesz')",
+                       (SELECT id FROM faces WHERE asset_id=?1)",
                         [asset_id],
                     )?;
                     transaction.execute(
                         "DELETE FROM face_embeddings WHERE face_id IN
-                       (SELECT id FROM faces WHERE asset_id=?1 AND provenance='rekesz')",
+                       (SELECT id FROM faces WHERE asset_id=?1)",
                         [asset_id],
                     )?;
                 }
@@ -1573,6 +1681,15 @@ pub fn sync_asset_inventory_with_progress(
         "DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM analysis_asset_inventory)
           AND id NOT IN (SELECT asset_id FROM develop_recipes)
           AND id NOT IN (SELECT asset_id FROM faces)",
+        [],
+    )?;
+    // Mark remaining absent assets (retained because they carry faces or
+    // recipes) as missing so they disappear from People counts/triage while
+    // preserving user tags if an offline drive is reconnected or until purged.
+    transaction.execute(
+        "UPDATE assets SET missing_since=coalesce(missing_since, datetime('now'))
+         WHERE id NOT IN (SELECT asset_id FROM inventory_seen)
+           AND missing_since IS NULL",
         [],
     )?;
     finish_people_summary_bulk(&transaction)?;
@@ -1651,18 +1768,6 @@ fn people_schema() -> &'static str {
                 assignment.provenance, assignment.confidence, assignment.updated_at
          FROM face_assignments assignment
          WHERE assignment.kind='suggested'
-           AND (assignment.provenance!='rekesz' OR NOT EXISTS (
-               SELECT 1 FROM recognition_suggestions suggestion
-               WHERE suggestion.face_id=assignment.face_id
-                 AND suggestion.person_id=assignment.person_id)
-             OR EXISTS (
-               SELECT 1 FROM recognition_suggestions suggestion
-               JOIN recognition_index_state state
-                 ON state.model_id=suggestion.recognizer_model_id
-                AND state.index_version=suggestion.ann_index_version
-                AND state.generation=suggestion.scored_index_generation
-               WHERE suggestion.face_id=assignment.face_id
-                 AND suggestion.person_id=assignment.person_id))
            AND EXISTS (SELECT 1 FROM faces face WHERE face.id=assignment.face_id AND face.retired=0)
            AND NOT EXISTS (
                SELECT 1 FROM face_assignments confirmation
@@ -1681,7 +1786,8 @@ fn people_schema() -> &'static str {
                SELECT 1 FROM face_assignments rejection
                WHERE rejection.face_id=assignment.face_id
                  AND rejection.person_id=assignment.person_id
-                 AND rejection.kind='rejected' AND rejection.provenance='rekesz')
+                 AND rejection.kind='rejected'
+                 AND rejection.provenance IN ('rekesz', 'lightroom'))
            AND (assignment.provenance='lightroom' OR NOT EXISTS (
                SELECT 1 FROM face_assignments preferred
                WHERE preferred.face_id=assignment.face_id
@@ -1823,7 +1929,15 @@ fn people_schema() -> &'static str {
          created_at TEXT NOT NULL
      );
      CREATE INDEX IF NOT EXISTS face_decision_journal_batch
-         ON face_decision_journal(batch_id, id);"
+         ON face_decision_journal(batch_id, id);
+     CREATE INDEX IF NOT EXISTS face_decision_journal_person
+         ON face_decision_journal(person_id);
+     CREATE INDEX IF NOT EXISTS face_embeddings_model
+         ON face_embeddings(model_id);
+     CREATE INDEX IF NOT EXISTS people_representative_face
+         ON people(representative_face_id) WHERE representative_face_id IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS person_prototypes_model_alg
+         ON person_prototypes(model_id, algorithm_version);"
 }
 
 fn people_summary_schema() -> String {
@@ -1992,6 +2106,50 @@ fn migrate_v6_to_v7(connection: &mut Connection) -> Result<()> {
         bail!("Rekesz catalog metadata changed during v7 migration");
     }
     transaction.pragma_update(None, "user_version", 7)?;
+    ensure_foreign_keys_valid(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn migrate_v7_to_v8(connection: &mut Connection) -> Result<()> {
+    let metadata_version: i64 = connection.query_row(
+        "SELECT schema_version FROM catalog_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if metadata_version != 7 {
+        bail!(
+            "Rekesz catalog version markers disagree: PRAGMA is 7 but metadata is {metadata_version}"
+        );
+    }
+    let transaction = connection.transaction()?;
+    let has_missing_since: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='missing_since')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_missing_since {
+        transaction.execute("ALTER TABLE assets ADD COLUMN missing_since TEXT", [])?;
+    }
+    transaction.execute_batch(
+        "DROP VIEW IF EXISTS effective_face_assignments;
+         CREATE INDEX IF NOT EXISTS face_embeddings_model ON face_embeddings(model_id);
+         CREATE INDEX IF NOT EXISTS people_representative_face
+             ON people(representative_face_id) WHERE representative_face_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS person_prototypes_model_alg
+             ON person_prototypes(model_id, algorithm_version);
+         CREATE INDEX IF NOT EXISTS face_decision_journal_person
+             ON face_decision_journal(person_id);",
+    )?;
+    transaction.execute_batch(people_schema())?;
+    let updated = transaction.execute(
+        "UPDATE catalog_meta SET schema_version=8 WHERE id=1 AND schema_version=7",
+        [],
+    )?;
+    if updated != 1 {
+        bail!("Rekesz catalog metadata changed during v8 migration");
+    }
+    transaction.pragma_update(None, "user_version", 8)?;
     ensure_foreign_keys_valid(&transaction)?;
     transaction.commit()?;
     Ok(())

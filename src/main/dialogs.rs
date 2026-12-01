@@ -206,6 +206,8 @@ impl PictureBrowser {
                     == config::FaceCropDiskCachePolicy::Disk
                     && draft.face_crop_disk_cache == config::FaceCropDiskCachePolicy::MemoryOnly;
                 let cache_size_changed = draft.image_cache_size != self.settings.image_cache_size;
+                let sensitivity_changed = draft.face_recognition_sensitivity
+                    != self.settings.face_recognition_sensitivity;
                 // Publish the stricter policy before starting the purge. Any
                 // scheduler work racing the clear immediately stops both disk
                 // reads and writes for face crops and cannot repopulate it.
@@ -213,6 +215,8 @@ impl PictureBrowser {
                     draft.face_crop_disk_cache == config::FaceCropDiskCachePolicy::Disk,
                     Ordering::Release,
                 );
+                self.recognition_refresh
+                    .set_sensitivity(draft.face_recognition_sensitivity);
                 self.previews.set_capacity(draft.image_cache_size);
                 self.raw_previews.set_capacity(draft.image_cache_size);
                 self.thumbnails
@@ -223,11 +227,30 @@ impl PictureBrowser {
                 self.settings = draft;
                 self.settings_draft = None;
                 self.clear_settings_search(window, cx);
-                self.settings_status = Some(if cache_size_changed {
+                self.settings_status = Some(if sensitivity_changed {
+                    "Settings saved. Recognition sensitivity updated; rescoring faces in the background."
+                } else if cache_size_changed {
                     "Settings saved. Image cache size applied immediately; restart Rekesz to apply service and library changes."
                 } else {
                     "Settings saved. Restart Rekesz to apply service and library changes."
                 }.into());
+                if sensitivity_changed {
+                    let root = self.settings.root.clone();
+                    let sensitivity = self.settings.face_recognition_sensitivity;
+                    let recognition = self.recognition_refresh.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if catalog::recognition::ensure_production_calibration_with_sensitivity(
+                                &root,
+                                sensitivity,
+                            )
+                            .is_ok()
+                            {
+                                recognition.enqueue(root, 0);
+                            }
+                        })
+                        .detach();
+                }
                 if self.directory_view_mode == DirectoryViewMode::Map {
                     self.request_map_render(cx);
                 }
@@ -676,6 +699,64 @@ impl PictureBrowser {
                                                                         },
                                                                     )),
                                                                 ),
+                                                            ),
+                                                    )
+                                                },
+                                            )
+
+                                            .when(
+                                                visible("faces", "Recognition sensitivity"),
+                                                |rows| {
+                                                    let current = draft.face_recognition_sensitivity;
+                                                    rows.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_1()
+                                                            .py_2()
+                                                            .border_b_1()
+                                                            .border_color(rgb(ui::ROW_DIVIDER))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .child("Recognition sensitivity")
+                                                                    .child(
+                                                                        ui::segmented_track(
+                                                                            "settings-face-recognition-sensitivity",
+                                                                        )
+                                                                        .children(
+                                                                            config::FaceRecognitionSensitivity::ALL
+                                                                                .into_iter()
+                                                                                .map(|preset| {
+                                                                                    let id = match preset {
+                                                                                        config::FaceRecognitionSensitivity::Conservative => "settings-face-sensitivity-conservative",
+                                                                                        config::FaceRecognitionSensitivity::Balanced => "settings-face-sensitivity-balanced",
+                                                                                        config::FaceRecognitionSensitivity::Broad => "settings-face-sensitivity-broad",
+                                                                                    };
+                                                                                    ui::segmented_option(
+                                                                                        id,
+                                                                                        preset.label(),
+                                                                                        current == preset,
+                                                                                    )
+                                                                                    .on_click(cx.listener(
+                                                                                        move |this, _, _, cx| {
+                                                                                            if let Some(draft) = &mut this.settings_draft {
+                                                                                                draft.face_recognition_sensitivity = preset;
+                                                                                            }
+                                                                                            cx.notify();
+                                                                                        },
+                                                                                    ))
+                                                                                }),
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(ui::TEXT_DIM))
+                                                                    .child(current.description()),
                                                             ),
                                                     )
                                                 },

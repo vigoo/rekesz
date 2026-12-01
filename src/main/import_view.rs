@@ -743,6 +743,8 @@ impl PictureBrowser {
                 let previous = this.import_view.selected_source().cloned();
                 let (sources, kept) = retain_selected_source(refreshed, previous.as_ref());
                 if !kept {
+                    this.clear_render_scope(IMPORT_SCOPE);
+                    this.clear_render_scope(IMPORT_IDLE_SCOPE);
                     this.import_view.selected = None;
                     this.import_view.stack.clear();
                     this.import_view.photos.clear();
@@ -931,6 +933,8 @@ impl PictureBrowser {
     /// (Re)load the photos of the current location: the folder listing, or a
     /// recursive subtree scan when that mode is on.
     pub(crate) fn reload_import_listing(&mut self, cx: &mut Context<Self>) {
+        self.clear_render_scope(IMPORT_SCOPE);
+        self.clear_render_scope(IMPORT_IDLE_SCOPE);
         self.import_view.scan_cancel.store(true, Ordering::Release);
         let scan_cancel = Arc::new(AtomicBool::new(false));
         self.import_view.scan_cancel = Arc::clone(&scan_cancel);
@@ -1044,6 +1048,7 @@ impl PictureBrowser {
                 this.mark_import_duplicates();
                 this.import_select_new_only(cx);
                 this.schedule_import_staging(cx);
+                this.scheduler.clear_scope(IMPORT_IDLE_SCOPE);
                 this.import_view.directory_pass_generation =
                     this.import_view.directory_pass_generation.wrapping_add(1);
                 this.import_view.directory_pass_cursor = 0;
@@ -1245,6 +1250,7 @@ impl PictureBrowser {
                     }
                     if let Ok(Some(path)) = staged {
                         this.import_view.staged.insert(backing, path);
+                        this.schedule_directory_thumbnail_pass(cx);
                     }
                     cx.notify();
                 })
@@ -3018,7 +3024,7 @@ impl PictureBrowser {
         });
     }
 
-    fn publish_import_demand(&mut self, rows: Range<usize>, cx: &mut Context<Self>) {
+    pub(crate) fn publish_import_demand(&mut self, rows: Range<usize>, cx: &mut Context<Self>) {
         let columns = self.grid_columns.max(1);
         let count = self.import_view.photos.len();
         let first = (rows.start.saturating_mul(columns)).min(count);
@@ -3064,10 +3070,8 @@ impl PictureBrowser {
     /// to avoid. A live loop picks up newly appended photos on its own
     /// (the cursor is re-checked each batch), so a re-invocation while
     /// alive is a no-op.
-    fn schedule_directory_thumbnail_pass(&mut self, cx: &mut Context<Self>) {
-        if self.import_view.directory_pass_cursor >= self.import_view.photos.len()
-            || self.import_view.directory_pass_loop_alive.get()
-        {
+    pub(crate) fn schedule_directory_thumbnail_pass(&mut self, cx: &mut Context<Self>) {
+        if self.import_view.photos.is_empty() || self.import_view.directory_pass_loop_alive.get() {
             return;
         }
         let generation = self.import_view.directory_pass_generation;
@@ -3077,16 +3081,18 @@ impl PictureBrowser {
                 .timer(Duration::from_millis(80))
                 .await;
             loop {
-                let Some(batch) = this
+                let keep_going = this
                     .update(cx, |this, cx| {
                         // Every loop exit clears the alive flag exactly once,
                         // here, where the exit is decided.
                         let done = |this: &Self| {
                             this.import_view.directory_pass_loop_alive.set(false);
                         };
-                        if this.directory_view_mode != DirectoryViewMode::Import {
+                        if this.directory_view_mode != DirectoryViewMode::Import
+                            || !matches!(this.main_view, MainView::Dir(..))
+                        {
                             done(this);
-                            return None;
+                            return false;
                         }
                         if this.import_view.directory_pass_generation != generation {
                             // A reload landed while this loop was alive: its
@@ -3095,42 +3101,68 @@ impl PictureBrowser {
                             // new generation instead of dying silently.
                             done(this);
                             this.schedule_directory_thumbnail_pass(cx);
-                            return None;
+                            return false;
                         }
-                        let photos = &this.import_view.photos;
-                        let start = this.import_view.directory_pass_cursor;
-                        if start >= photos.len() {
-                            done(this);
-                            return None;
-                        }
-                        let end = (start + 16).min(photos.len());
-                        let mut requests = Vec::new();
-                        for photo in &photos[start..end] {
-                            if let Some(path) =
-                                import_thumbnail_path(photo, &this.import_view.staged)
-                            {
-                                requests.push((
-                                    path,
-                                    RenderVariant::Thumbnail {
-                                        width: this.thumbnail_width,
-                                    },
-                                    JobPriority::speculative(0),
-                                ));
+                        let variant = RenderVariant::Thumbnail {
+                            width: this.thumbnail_width,
+                        };
+                        // Scan staged photos that still need rendering rather
+                        // than relying on a monotonic cursor: unstaged device
+                        // downloads (MTP/PTP) and batches cancelled by leaving
+                        // Import mode will be picked up cleanly instead of
+                        // permanently skipped, while `directory_pass_done`
+                        // prevents re-rendering photos already completed and
+                        // later evicted from the bounded memory LRU.
+                        let mut batch = Vec::new();
+                        let mut more_remaining = false;
+                        {
+                            let mut ever_rendered =
+                                this.import_view.directory_pass_done.borrow_mut();
+                            for photo in &this.import_view.photos {
+                                let Some(path) =
+                                    import_thumbnail_path(photo, &this.import_view.staged)
+                                else {
+                                    continue;
+                                };
+                                let identity = this.render_identity_for(&path);
+                                if !this.thumbnails.needs_work_for(&path, variant, identity) {
+                                    ever_rendered.insert(path);
+                                    continue;
+                                }
+                                if ever_rendered.contains(&path) {
+                                    continue;
+                                }
+                                if batch.len() < 16 {
+                                    batch.push((path, variant, JobPriority::speculative(0)));
+                                } else {
+                                    more_remaining = true;
+                                    break;
+                                }
                             }
                         }
-                        this.import_view.directory_pass_cursor = end;
-                        Some(requests)
+                        if batch.is_empty() {
+                            done(this);
+                            return false;
+                        }
+                        let stats = this.scheduler.stats();
+                        if this.scheduler.has_foreground_work()
+                            || stats.queued > 0
+                            || stats.running > 0
+                        {
+                            return true;
+                        }
+                        this.replace_background_scope(IMPORT_IDLE_SCOPE, batch, cx);
+                        cx.notify();
+                        if !more_remaining {
+                            done(this);
+                            return false;
+                        }
+                        true
                     })
-                    .ok()
-                    .flatten()
-                else {
+                    .unwrap_or(false);
+                if !keep_going {
                     return;
-                };
-                this.update(cx, |this, cx| {
-                    this.replace_render_scope(IMPORT_SCOPE, batch, cx);
-                    cx.notify();
-                })
-                .ok();
+                }
                 // Return to the executor between batches so user demand and
                 // the UI stay responsive.
                 cx.background_executor()

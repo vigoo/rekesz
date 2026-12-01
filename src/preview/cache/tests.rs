@@ -274,3 +274,79 @@ fn eviction_and_clear_queue_render_images_for_gpu_release() {
     cache.clear();
     assert_eq!(cache.take_evicted_images().len(), 1);
 }
+
+#[test]
+fn pinned_visible_entries_survive_speculative_eviction() {
+    let mut cache = PreviewCache::new(4);
+    let variant = RenderVariant::Thumbnail { width: 216 };
+    let identity = RenderIdentity::default();
+    let visible_a = PathBuf::from("visible-a.jpg");
+    let visible_b = PathBuf::from("visible-b.jpg");
+
+    for path in [&visible_a, &visible_b] {
+        let req = cache.begin_for(path, variant, identity).unwrap();
+        assert!(cache.finish_for(path, identity, variant, req, image_state_for(variant)));
+    }
+    cache.set_pinned_for_scope(
+        2,
+        [
+            (visible_a.clone(), identity, variant),
+            (visible_b.clone(), identity, variant),
+        ],
+    );
+
+    // Load 10 speculative entries — well beyond capacity 4 — without touching
+    // the visible entries again.
+    for index in 0..10 {
+        let path = PathBuf::from(format!("idle-{index}.jpg"));
+        let req = cache.begin_for(&path, variant, identity).unwrap();
+        assert!(cache.finish_for(&path, identity, variant, req, image_state_for(variant)));
+    }
+
+    assert_eq!(cache.stats().loaded, 4);
+    assert!(matches!(
+        cache.state_for_variant(&visible_a, identity, variant),
+        PreviewState::Loaded(_)
+    ));
+    assert!(matches!(
+        cache.state_for_variant(&visible_b, identity, variant),
+        PreviewState::Loaded(_)
+    ));
+
+    // Once unpinned, visible entries become evictable again.
+    cache.clear_pinned_scope(2);
+    for index in 10..16 {
+        let path = PathBuf::from(format!("idle-{index}.jpg"));
+        let req = cache.begin_for(&path, variant, identity).unwrap();
+        assert!(cache.finish_for(&path, identity, variant, req, image_state_for(variant)));
+    }
+    assert!(matches!(
+        cache.state_for_variant(&visible_a, identity, variant),
+        PreviewState::Unloaded
+    ));
+}
+
+#[test]
+fn touch_for_variant_refreshes_lru_order() {
+    let mut cache = PreviewCache::new(2);
+    let variant = RenderVariant::Thumbnail { width: 216 };
+    let identity = RenderIdentity::default();
+    for name in ["first.jpg", "second.jpg"] {
+        let path = Path::new(name);
+        let req = cache.begin_for(path, variant, identity).unwrap();
+        assert!(cache.finish_for(path, identity, variant, req, image_state_for(variant)));
+    }
+    cache.touch_for_variant(Path::new("first.jpg"), identity, variant);
+    let third = Path::new("third.jpg");
+    let req = cache.begin_for(third, variant, identity).unwrap();
+    assert!(cache.finish_for(third, identity, variant, req, image_state_for(variant)));
+
+    assert!(matches!(
+        cache.state_for_variant(Path::new("first.jpg"), identity, variant),
+        PreviewState::Loaded(_)
+    ));
+    assert!(matches!(
+        cache.state_for_variant(Path::new("second.jpg"), identity, variant),
+        PreviewState::Unloaded
+    ));
+}

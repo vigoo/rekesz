@@ -734,6 +734,7 @@ pub(super) fn gpui_test_config(root: &Path, cache: &Path) -> Config {
             face_worker_memory_bytes: 512 * 1024 * 1024,
             face_crop_disk_cache: config::FaceCropDiskCachePolicy::default(),
             face_gpu: config::FaceGpuPolicy::Off,
+            face_recognition_sensitivity: config::FaceRecognitionSensitivity::default(),
             import_recent_sources: Vec::new(),
             import_destination_preset: Default::default(),
             import_include_duplicates: false,
@@ -4862,7 +4863,7 @@ fn export_fixed_reference_renders() {
                     renderer_model: catalog::RENDERER_MODEL_VERSION,
                 },
                 recipe: Some(&entry.recipe),
-                interactive: true,
+                priority: RenderPriority::Interactive,
                 durable_cache_write: false,
             },
             &cancelled,
@@ -5128,6 +5129,7 @@ fn prediction_identity_changes_with_grid_geometry_and_display() {
             max_width: 1920,
             max_height: 1080,
         },
+        developed: false,
     };
     let mut changed = base.clone();
     changed.columns = 5;
@@ -5137,6 +5139,9 @@ fn prediction_identity_changes_with_grid_geometry_and_display() {
         max_width: 3840,
         max_height: 2160,
     };
+    assert_ne!(base, changed);
+    changed = base.clone();
+    changed.developed = true;
     assert_ne!(base, changed);
 }
 
@@ -5155,6 +5160,7 @@ fn virtual_grid_callbacks_merge_fragments_but_replace_a_disjoint_viewport() {
             columns: 3,
             thumbnail_width: 300,
             preview_variant: variant,
+            developed: false,
         },
     );
     merge_grid_demand(
@@ -5165,6 +5171,7 @@ fn virtual_grid_callbacks_merge_fragments_but_replace_a_disjoint_viewport() {
             columns: 3,
             thumbnail_width: 300,
             preview_variant: variant,
+            developed: false,
         },
     );
     assert_eq!(pending.as_ref().unwrap().visible_rows, 2..7);
@@ -5177,6 +5184,7 @@ fn virtual_grid_callbacks_merge_fragments_but_replace_a_disjoint_viewport() {
             columns: 3,
             thumbnail_width: 300,
             preview_variant: variant,
+            developed: false,
         },
     );
     assert_eq!(pending.unwrap().visible_rows, 20..23);
@@ -9970,4 +9978,947 @@ fn gpui_kit_export_slider_and_settings_search_controls(cx: &mut gpui::TestAppCon
         }),
         (85, "85".to_owned(), 85)
     );
+}
+
+/// Settings -> Faces exposes the Recognition sensitivity segmented control,
+/// persists the selected preset, and updates the active catalog policy.
+#[gpui::test]
+fn gpui_settings_face_recognition_sensitivity_saves_and_persists(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(root.path(), 1);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+    cx.update(|_, cx| bind_picture_browser_keys(cx));
+
+    let root_row = cx.debug_bounds("#directory-0").unwrap();
+    cx.simulate_click(root_row.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let faces_category = cx.debug_bounds("#settings-category-faces").unwrap();
+    cx.simulate_click(faces_category.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("#settings-face-recognition-sensitivity")
+            .is_some()
+    );
+    let broad = cx.debug_bounds("#settings-face-sensitivity-broad").unwrap();
+    cx.simulate_click(broad.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    let save = cx.debug_bounds("#settings-save").unwrap();
+    cx.simulate_click(save.center(), gpui::Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| {
+            v.settings_draft.is_none()
+                && v.settings.face_recognition_sensitivity
+                    == config::FaceRecognitionSensitivity::Broad
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "settings did not save");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.settings.face_recognition_sensitivity),
+        config::FaceRecognitionSensitivity::Broad
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (min_centroid, min_exemplar, min_margin): (f64, f64, f64) = loop {
+        let conn = rusqlite::Connection::open(catalog::catalog_path(root.path())).unwrap();
+        let row: Option<(f64, f64, f64)> = conn
+            .query_row(
+                "SELECT absolute_threshold, nearest_exemplar_threshold, second_best_margin
+                 FROM recognition_policy_artifacts
+                 WHERE model_id=?1 AND enabled=1",
+                [catalog::recognition::PRODUCTION_SFACE_MODEL_ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok();
+        if let Some(row) = row
+            && (row.0 - 0.38).abs() < 1e-4
+        {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recognition_policy_artifacts did not update to Broad"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!((min_centroid - 0.38).abs() < 1e-4);
+    assert!((min_exemplar - 0.35).abs() < 1e-4);
+    assert!((min_margin - 0.05).abs() < 1e-4);
+}
+
+/// Triage queue upgrades: smart empty-queue fallback to People Overview,
+/// C (context toggle), decision badge + overwrite guard on Left, A (assign
+/// dialog on top of triage), and O (open photo in image viewer).
+#[gpui::test]
+fn gpui_triage_context_open_assign_decision_badge_and_empty_fallback(
+    cx: &mut gpui::TestAppContext,
+) {
+    // 1. Empty review queue falls back to People Overview instead of an empty dead-end.
+    let empty_root = tempfile::tempdir().unwrap();
+    let empty_cache = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(empty_root.path(), 0);
+    let mut empty_cfg = gpui_test_config(empty_root.path(), empty_cache.path());
+    empty_cfg.settings.automatic_face_analysis = false;
+    let (empty_view, empty_cx) = open_test_browser(cx, &empty_cfg);
+    empty_cx.run_until_parked();
+    let people_tab = empty_cx.debug_bounds("#show-people-view").unwrap();
+    empty_cx.simulate_click(people_tab.center(), gpui::Modifiers::none());
+    empty_cx.run_until_parked();
+    assert!(
+        empty_view.read_with(&*empty_cx, |v, _| v.people_triage.is_none()),
+        "empty review queue must fall back to People Overview"
+    );
+
+    // 2. Non-empty triage supports C, Y + Left badge guard, A assign dialog, and O open photo.
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(root.path(), 2);
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+    cx.update(|_, cx| bind_picture_browser_keys(cx));
+
+    let people_tab = cx.debug_bounds("#show-people-view").unwrap();
+    cx.simulate_click(people_tab.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#triage-context").is_some());
+    assert!(cx.debug_bounds("#triage-open-photo").is_some());
+    assert!(cx.debug_bounds("#triage-assign").is_some());
+    assert!(cx.debug_bounds("#triage-switcher-search").is_some());
+
+    // Focus triage surface and toggle Context via 'c'.
+    let surface = cx.debug_bounds("#people-triage-surface").unwrap();
+    cx.simulate_click(surface.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("c");
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.people_triage.as_ref().unwrap().context_mode));
+
+    // Confirm face 100 with 'y', then press Left and verify decision badge + overwrite guard.
+    cx.simulate_keystrokes("y");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#triage-decision-badge").is_some());
+    // Pressing 'n' on an already-decided face must advance without overwriting the confirmation.
+    cx.simulate_keystrokes("n");
+    cx.run_until_parked();
+    let confirmed_100: i64 = rusqlite::Connection::open(catalog::catalog_path(root.path()))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM face_assignments WHERE face_id=100 AND kind='confirmed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed_100, 1);
+
+    // Press 'a' on face 101 to open the target-person picker on top of triage.
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_some());
+    assert!(cx.debug_bounds("#people-target-search-input").is_some());
+    assert!(cx.debug_bounds("#people-target-create-new").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_none());
+
+    // Press 'o' to open the photo in the image viewer.
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| matches!(v.main_view, MainView::Image(_))));
+}
+
+/// People Overview & Manage upgrades: live search, Manage button on cards and
+/// person grid, Delete person, Ignored faces restore, Unnamed cluster strip,
+/// and Purge missing photos.
+#[gpui::test]
+fn gpui_people_overview_manage_search_delete_ignored_clusters_and_missing(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(root.path(), 1);
+    confirm_test_face(root.path(), 100);
+    // Add a second person (Grace), an ignored face, a 3-face unnamed cluster, and a missing asset.
+    {
+        let conn = rusqlite::Connection::open(catalog::catalog_path(root.path())).unwrap();
+        let unit_vec: Vec<u8> = {
+            let mut v = vec![0.0_f32; 128];
+            v[0] = 1.0;
+            v.iter().flat_map(|f| f.to_le_bytes()).collect()
+        };
+        conn.execute_batch(
+            "INSERT INTO people(id, display_name, created_at, updated_at)
+                 VALUES(20, 'Grace', datetime('now'), datetime('now'));
+             INSERT INTO assets(id, relative_path, scope_key, missing_since)
+                 VALUES(2, X'6d697373696e672e706e67', X'', datetime('now'));
+             INSERT INTO faces(id, asset_id, provenance, source_key, left, top, right, bottom,
+                 origin, ignored, locally_ignored, updated_at)
+                 VALUES(200, 1, 'rekesz', 'ignored-200', .1, .1, .3, .3, 'rekesz', 0, 1, datetime('now')),
+                       (201, 1, 'rekesz', 'clust-201', .1, .1, .3, .3, 'rekesz', 0, 0, datetime('now')),
+                       (202, 1, 'rekesz', 'clust-202', .2, .1, .4, .3, 'rekesz', 0, 0, datetime('now')),
+                       (203, 1, 'rekesz', 'clust-203', .3, .1, .5, .3, 'rekesz', 0, 0, datetime('now'));",
+        )
+        .unwrap();
+        for fid in [201_i64, 202, 203] {
+            conn.execute(
+                "INSERT INTO face_embeddings(face_id, model_id, dimensions, vector, created_at)
+                 VALUES(?1, ?2, 128, ?3, datetime('now'))",
+                rusqlite::params![
+                    fid,
+                    catalog::recognition::PRODUCTION_SFACE_MODEL_ID,
+                    &unit_vec
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    // Open People Overview directly.
+    cx.update_entity(&view, |v, cx| {
+        v.directory_view_mode = DirectoryViewMode::People;
+        v.people_whole_library = true;
+        v.refresh_people_page(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-search-input").is_some());
+    assert!(cx.debug_bounds("#people-open-ignored").is_some());
+    assert!(cx.debug_bounds("#people-purge-missing").is_some());
+    assert!(cx.debug_bounds("#person-card-manage-10").is_some());
+
+    // Live search filters to Grace.
+    let search = cx.debug_bounds("#people-search-input").unwrap();
+    cx.simulate_click(search.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("Grace");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let settled = view.read_with(&*cx, |v, _| {
+            v.people_search == "Grace"
+                && matches!(&v.people_overview, PeoplePageLoad::Loaded(page) if page.items.len() == 1 && page.items[0].id == 20)
+        });
+        if settled && cx.debug_bounds("#person-card-20").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "people search did not settle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(cx.debug_bounds("#person-card-20").is_some());
+    assert!(cx.debug_bounds("#person-card-10").is_none());
+
+    // Clear search, test Purge missing photos.
+    cx.update_entity(&view, |v, cx| {
+        v.people_search.clear();
+        v.refresh_people_page(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| {
+            matches!(&v.people_overview, PeoplePageLoad::Loaded(page) if !page.items.is_empty())
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "people overview did not reload");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let purge = cx.debug_bounds("#people-purge-missing").unwrap();
+    cx.simulate_click(purge.center(), gpui::Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| v.people_missing_assets_count == 0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing purge did not complete");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.people_missing_assets_count),
+        0
+    );
+
+    // Open Ignored faces and restore face 200.
+    let ignored_btn = cx.debug_bounds("#people-open-ignored").unwrap();
+    cx.simulate_click(ignored_btn.center(), gpui::Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds("#restore-face-200").is_some() {
+            break;
+        }
+        cx.simulate_keystrokes("shift");
+        assert!(Instant::now() < deadline, "ignored faces page did not load");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let restore = cx.debug_bounds("#restore-face-200").unwrap();
+    cx.simulate_click(restore.center(), gpui::Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let still_ignored: i64 = rusqlite::Connection::open(catalog::catalog_path(root.path()))
+            .unwrap()
+            .query_row(
+                "SELECT locally_ignored FROM faces WHERE id=200",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if still_ignored == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restore ignored face did not persist"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Open Unnamed faces and verify the unnamed cluster strip + Name cluster dialog.
+    cx.update_entity(&view, |v, cx| {
+        v.people_special_page = Some(PeopleSpecialPage::Unnamed);
+        v.refresh_people_page(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds("#name-unnamed-cluster-0").is_some() {
+            break;
+        }
+        cx.simulate_keystrokes("shift");
+        assert!(
+            Instant::now() < deadline,
+            "unnamed clusters strip did not load"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(cx.debug_bounds("#unnamed-clusters-strip").is_some());
+    let name_cluster = cx.debug_bounds("#name-unnamed-cluster-0").unwrap();
+    cx.simulate_click(name_cluster.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Return to Overview, open Ada's person grid, click "Manage faces", then Delete Ada.
+    cx.update_entity(&view, |v, cx| {
+        v.people_special_page = None;
+        v.refresh_people_page(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds("#person-card-10").is_some() {
+            break;
+        }
+        cx.simulate_keystrokes("shift");
+        assert!(Instant::now() < deadline, "overview card 10 did not reload");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let card_10 = cx.debug_bounds("#person-card-10").unwrap();
+    cx.simulate_click(card_10.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let grid_manage = cx.debug_bounds("#person-grid-manage").unwrap();
+    cx.simulate_click(grid_manage.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(&*cx, |v, _| {
+        assert_eq!(v.directory_view_mode, DirectoryViewMode::People);
+        assert_eq!(v.selected_person, Some(10));
+        assert_eq!(v.selected_person_name.as_deref(), Some("Ada"));
+    });
+
+    // Delete Ada via #delete-person confirmation dialog.
+    let delete_btn = cx.debug_bounds("#delete-person").unwrap();
+    cx.simulate_click(delete_btn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let confirm_btn = cx.debug_bounds("#confirm-people-operation").unwrap();
+    cx.simulate_click(confirm_btn.center(), gpui::Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let ada_exists: i64 = rusqlite::Connection::open(catalog::catalog_path(root.path()))
+            .unwrap()
+            .query_row("SELECT count(*) FROM people WHERE id=10", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if ada_exists == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "delete person did not persist");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Image Viewer face overlay toggle (`F` / `#toggle-viewer-faces`), clicking a
+/// face box to assign it, and manual face box creation (`#toggle-viewer-tag-face`).
+#[gpui::test]
+fn gpui_image_viewer_faces_overlay_toggle_and_manual_face(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(root.path(), 1);
+    confirm_test_face(root.path(), 100);
+    let photo = root.path().join("people-ui.png");
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+    cx.update(|_, cx| bind_picture_browser_keys(cx));
+
+    cx.update_entity(&view, |v, cx| {
+        v.show_image(photo.clone(), cx);
+    });
+    // Wait until the full image renders so FitWindow mounts the overlay container.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let loaded = view.read_with(&*cx, |v, _| {
+            matches!(
+                v.previews.state_for(&photo, v.render_identity_for(&photo)),
+                PreviewState::Loaded(_)
+            )
+        });
+        if loaded {
+            break;
+        }
+        assert!(Instant::now() < deadline, "viewer image did not load");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(cx.debug_bounds("#toggle-viewer-faces").is_some());
+    assert!(cx.debug_bounds("#toggle-viewer-tag-face").is_some());
+
+    // Focus the main viewer and toggle face overlays via 'f'.
+    cx.update_window_entity(&view, |v, window, cx| {
+        v.main_focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds("#viewer-face-box-100").is_some() {
+            break;
+        }
+        cx.simulate_keystrokes("shift");
+        assert!(Instant::now() < deadline, "viewer face box did not appear");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(view.read_with(&*cx, |v, _| v.viewer_show_faces));
+    assert!(cx.debug_bounds("#viewer-face-overlay-container").is_some());
+    let face_box = cx.debug_bounds("#viewer-face-box-100").unwrap();
+
+    // Clicking the face box opens the Assign dialog on top of the Image Viewer.
+    cx.simulate_click(face_box.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_none());
+
+    // Toggle "Tag face" drawing mode and create a manual face box.
+    let tag_btn = cx.debug_bounds("#toggle-viewer-tag-face").unwrap();
+    cx.simulate_click(tag_btn.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.read_with(&*cx, |v, _| v.viewer_draw_face_mode));
+    let overlay = cx.debug_bounds("#viewer-face-overlay-container").unwrap();
+    let start = [
+        f32::from(overlay.origin.x) + f32::from(overlay.size.width) * 0.1,
+        f32::from(overlay.origin.y) + f32::from(overlay.size.height) * 0.1,
+    ];
+    let end = [
+        f32::from(overlay.origin.x) + f32::from(overlay.size.width) * 0.4,
+        f32::from(overlay.origin.y) + f32::from(overlay.size.height) * 0.4,
+    ];
+    cx.update_window_entity(&view, |v, window, cx| {
+        v.finish_viewer_draw_face(start, end, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("#people-operation-dialog").is_some());
+    let manual_count: i64 = rusqlite::Connection::open(catalog::catalog_path(root.path()))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM faces WHERE origin='rekesz-manual'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(manual_count, 1);
+}
+
+#[test]
+fn initial_viewer_prefetch_interleaves_forward_and_backward() {
+    assert_eq!(directional_adjacent_indices(3, 8, 0, 4), vec![4, 2, 5, 1]);
+    assert_eq!(directional_adjacent_indices(0, 8, 0, 4), vec![1, 2, 3, 4]);
+    assert_eq!(directional_adjacent_indices(7, 8, 0, 4), vec![6, 5, 4, 3]);
+    assert_eq!(directional_adjacent_indices(1, 3, 0, 4), vec![2, 0]);
+    assert!(directional_adjacent_indices(0, 1, 0, 4).is_empty());
+}
+
+#[gpui::test]
+fn show_image_clears_grid_scope_and_schedules_initial_image_prefetch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut photos = Vec::new();
+    for i in 0..4 {
+        let p = root.path().join(format!("img_{i}.jpg"));
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10 * i as u8, 20, 30]))
+            .save(&p)
+            .unwrap();
+        photos.push(p);
+    }
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    config.settings.image_cache_size = 8;
+    let (view, cx) = open_test_browser(cx, &config);
+    let load_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| v.selected_images().len() == 4) {
+            break;
+        }
+        assert!(Instant::now() < load_deadline, "directory did not load");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    view.update(&mut *cx, |v, cx| {
+        v.replace_render_scope(
+            GRID_SCOPE,
+            vec![(
+                photos[3].clone(),
+                RenderVariant::Thumbnail { width: 216 },
+                JobPriority::visible(0),
+            )],
+            cx,
+        );
+        v.show_image(photos[1].clone(), cx);
+    });
+
+    // GRID_SCOPE was cleared when entering full-screen view so leftover grid
+    // thumbnails neither compete with IMAGE_SCOPE nor block IMAGE_PREFETCH_SCOPE.
+    let grid_jobs_remaining =
+        view.read_with(&*cx, |v, _| {
+            v.scheduler.snapshot().jobs.iter().any(|job| {
+                matches!(job.key.variant, RenderVariant::Thumbnail { .. }) && !job.cancelled
+            })
+        });
+    assert!(
+        !grid_jobs_remaining,
+        "opening an image must clear GRID_SCOPE"
+    );
+
+    // Wait for IMAGE_SCOPE to finish, then advance past IDLE_PREFETCH_DELAY so
+    // initial bidirectional IMAGE_PREFETCH_SCOPE loads neighbors (+1 and -1).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        let neighbors_loaded = view.read_with(&*cx, |v, _| {
+            matches!(
+                v.previews.state_for(&photos[2], RenderIdentity::default()),
+                PreviewState::Loaded(_)
+            ) && matches!(
+                v.previews.state_for(&photos[0], RenderIdentity::default()),
+                PreviewState::Loaded(_)
+            )
+        });
+        if neighbors_loaded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial image open must prefetch both next (+1) and previous (-1) photos"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn toggle_developed_clears_stale_grid_prediction(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let p = root.path().join("photo.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([100, 120, 140]))
+        .save(&p)
+        .unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    cx.update_window_entity(&view, |v, window, cx| {
+        v.update_grid_prediction(
+            0..1,
+            4,
+            216,
+            PictureBrowser::raw_preview_variant(window, cx),
+            cx,
+        );
+        assert!(v.grid_prediction.is_some());
+        v.toggle_developed(&ToggleDeveloped, window, cx);
+        assert!(
+            v.grid_prediction.is_none(),
+            "toggling Developed must reset grid_prediction so overscan & idle scopes refresh"
+        );
+    });
+}
+
+#[gpui::test]
+fn triage_prioritizes_main_face_above_upcoming_filmstrip(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut faces = Vec::new();
+    for i in 0..4 {
+        let p = root.path().join(format!("face_{i}.jpg"));
+        image::RgbImage::from_pixel(32, 32, image::Rgb([80, 90, 100]))
+            .save(&p)
+            .unwrap();
+        faces.push(catalog::people::FaceReviewItem {
+            face_id: i as i64 + 1,
+            person_id: 1,
+            person_name: Some("Alice".to_owned()),
+            path: p,
+            bounds: [0.1, 0.1, 0.9, 0.9],
+            origin: catalog::people::FaceOrigin::RekeszDetected,
+            kind: catalog::people::FaceAssignmentKind::Suggested,
+            provenance: "test".to_owned(),
+            confidence: Some(0.85),
+        });
+    }
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    view.update(&mut *cx, |v, cx| {
+        v.people_triage = Some(PeopleTriageState {
+            person_id: Some(1),
+            person_name: Some("Alice".to_owned()),
+            source: TriageQueueSource::ReviewQueue,
+            faces: faces.clone(),
+            cursor: 0,
+            offset: 0,
+            total: faces.len() as u64,
+            context_mode: false,
+            decisions: HashMap::new(),
+            switcher: Vec::new(),
+            switcher_filter: String::new(),
+        });
+        v.refresh_triage_scope(cx);
+        let snapshot = v.scheduler.snapshot();
+        for job in &snapshot.jobs {
+            if job.key.path == faces[0].path {
+                assert_eq!(job.priority, JobPriority::INTERACTIVE);
+            } else {
+                assert_eq!(
+                    job.priority.class,
+                    PriorityClass::Visible,
+                    "UP NEXT filmstrip faces must run at Visible priority, below the main Interactive face"
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
+fn import_directory_pass_waits_for_visible_import_scope_without_cancelling_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let library = root.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let (view, cx, _session_dir) = import_view_with_scanner(cx, &library, 20);
+    // Demand visible import row 0 alongside the running directory pass; every
+    // photo must finish rendering without cancelling or wedging the footer.
+    let cancelled_before = view.update(&mut *cx, |v, cx| {
+        v.publish_import_demand(0..1, cx);
+        v.scheduler.stats().cancelled
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let (rendered, total) = view.read_with(&*cx, |v, _| v.import_thumbnail_progress_uncached());
+        if total == 20 && rendered == 20 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "all 20 import thumbnails must finish (rendered {rendered}/{total})"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        view.read_with(&*cx, |v, _| v.scheduler.stats().cancelled),
+        cancelled_before,
+        "background directory pass must not cancel visible IMPORT_SCOPE or previous batches"
+    );
+}
+
+#[test]
+fn recursive_grid_scan_uses_interactive_priority_and_defers_uncached_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("album");
+    std::fs::create_dir(&sub).unwrap();
+    let photo = sub.join("photo.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+        .save(&photo)
+        .unwrap();
+
+    // JobLimiter capacity = 2 with 1 permit held leaves only the foreground
+    // reserve slot: Background scans would stall for 2s (BACKGROUND_GRACE),
+    // while Interactive succeeds immediately.
+    let cache = tempfile::tempdir().unwrap();
+    let limiter = JobLimiter::new(2);
+    let _held = limiter.acquire(true, &AtomicBool::new(false)).unwrap();
+    let scanner = DirectoryScanner::new(2, limiter.clone());
+    let metadata_loader = MetadataLoader::new(cache.path().to_path_buf(), 2, limiter);
+
+    let started = Instant::now();
+    let (images, missing) = collect_recursive_images_cached(
+        &scanner,
+        &metadata_loader,
+        root.path().to_path_buf(),
+        RawJpegPreference::Raw,
+        &HashSet::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "recursive grid scan must acquire foreground reserve immediately, not stall behind background grace"
+    );
+    assert_eq!(images.paths, vec![photo.clone()]);
+    assert_eq!(
+        missing,
+        vec![photo],
+        "uncached EXIF/XMP parsing must be deferred to background enrichment"
+    );
+    assert!(!images.metadata_complete);
+}
+
+#[gpui::test]
+fn start_recursive_grid_shows_images_immediately_and_completes_metadata_enrichment(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let sub_a = root.path().join("sub_a");
+    let sub_b = root.path().join("sub_b");
+    std::fs::create_dir(&sub_a).unwrap();
+    std::fs::create_dir(&sub_b).unwrap();
+    let img_a = sub_a.join("a.jpg");
+    let img_b = sub_b.join("b.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 60, 70]))
+        .save(&img_a)
+        .unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([80, 90, 100]))
+        .save(&img_b)
+        .unwrap();
+
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    let load_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| {
+            v.model
+                .loaded(v.selected)
+                .is_some_and(|c| c.children.len() == 2)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < load_deadline,
+            "root directory did not load"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    view.update(&mut *cx, |v, cx| {
+        v.start_recursive_grid(cx);
+        assert!(
+            v.maintenance_admission.snapshot().foreground_blocked,
+            "starting recursive grid must pause maintenance via foreground activity"
+        );
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let complete = view.read_with(&*cx, |v, _| {
+            matches!(
+                &v.recursive_grid,
+                Some(RecursiveGridState {
+                    status: RecursiveGridStatus::Loaded(images),
+                    ..
+                }) if images.paths.len() == 2 && images.metadata_complete
+            )
+        });
+        if complete {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recursive grid must load images and finish background metadata enrichment"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn recursive_grid_map_mode_keeps_pending_fit_until_recursive_metadata_completes(
+    cx: &mut gpui::TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let sub = root.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let photo = sub.join("a.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+        .save(&photo)
+        .unwrap();
+
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    let load_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(&*cx, |v, _| {
+            v.model
+                .loaded(v.selected)
+                .is_some_and(|c| c.children.len() == 1)
+        }) {
+            break;
+        }
+        assert!(Instant::now() < load_deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Seed an active recursive grid whose phase-2 metadata is not yet complete,
+    // while the empty parent directory's own `metadata_status` is already
+    // `Complete`. Switching to Map must NOT prematurely clear `map_pending_fit`.
+    view.update(&mut *cx, |v, cx| {
+        let selected = v.selected;
+        v.recursive_grid = Some(RecursiveGridState {
+            root: selected,
+            status: RecursiveGridStatus::Loaded(RecursiveImages {
+                paths: vec![photo.clone()],
+                coordinates: HashMap::new(),
+                capture_times: HashMap::new(),
+                companions: HashMap::new(),
+                metadata_complete: false,
+                pending_capture_order: None,
+            }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        v.map_pending_fit = Some(selected);
+        v.set_directory_view_mode(DirectoryViewMode::Map, cx);
+        assert_eq!(
+            v.map_pending_fit,
+            Some(selected),
+            "Map mode must wait for recursive_grid metadata_complete instead of falling through to the empty parent directory"
+        );
+    });
+}
+
+#[test]
+fn person_triage_query_counts_only_suggested_faces() {
+    let root = tempfile::tempdir().unwrap();
+    seed_people_ui_catalog(root.path(), 2);
+    // Confirm face 100 and leave face 101 suggested for the same person.
+    confirm_test_face(root.path(), 100);
+    let page = catalog::people::list_person_suggested_faces_page_cancellable(
+        root.path(),
+        10,
+        None,
+        0,
+        50,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(
+        page.total, 1,
+        "suggested-only total must exclude confirmed faces so pagination terminates"
+    );
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].face_id, 101);
+}
+
+#[gpui::test]
+fn leaving_people_mode_clears_triage_scope_and_thumbnail_pins(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let p = root.path().join("face.jpg");
+    image::RgbImage::from_pixel(32, 32, image::Rgb([80, 90, 100]))
+        .save(&p)
+        .unwrap();
+    let mut config = gpui_test_config(root.path(), cache.path());
+    config.settings.automatic_face_analysis = false;
+    let (view, cx) = open_test_browser(cx, &config);
+    cx.run_until_parked();
+
+    view.update(&mut *cx, |v, cx| {
+        v.directory_view_mode = DirectoryViewMode::People;
+        v.people_triage = Some(PeopleTriageState {
+            person_id: Some(1),
+            person_name: Some("Alice".to_owned()),
+            source: TriageQueueSource::ReviewQueue,
+            faces: vec![catalog::people::FaceReviewItem {
+                face_id: 1,
+                person_id: 1,
+                person_name: Some("Alice".to_owned()),
+                path: p.clone(),
+                bounds: [0.1, 0.1, 0.9, 0.9],
+                origin: catalog::people::FaceOrigin::RekeszDetected,
+                kind: catalog::people::FaceAssignmentKind::Suggested,
+                provenance: "test".to_owned(),
+                confidence: Some(0.9),
+            }],
+            cursor: 0,
+            offset: 0,
+            total: 1,
+            context_mode: false,
+            decisions: HashMap::new(),
+            switcher: Vec::new(),
+            switcher_filter: String::new(),
+        });
+        v.refresh_triage_scope(cx);
+        v.set_directory_view_mode(DirectoryViewMode::Grid, cx);
+        let remaining_triage_jobs =
+            v.scheduler.snapshot().jobs.iter().any(|job| {
+                matches!(job.key.variant, RenderVariant::FaceCrop { .. }) && !job.cancelled
+            });
+        assert!(
+            !remaining_triage_jobs,
+            "leaving People mode must clear TRIAGE_SCOPE"
+        );
+    });
 }

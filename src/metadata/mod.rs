@@ -118,8 +118,17 @@ impl MetadataLoader {
         paths: Vec<PathBuf>,
         cancelled: Arc<AtomicBool>,
     ) -> (Vec<ImageOrderingMetadata>, Vec<PathBuf>) {
+        self.load_cached_directory_with_priority(paths, cancelled, true)
+    }
+
+    pub fn load_cached_directory_with_priority(
+        &self,
+        paths: Vec<PathBuf>,
+        cancelled: Arc<AtomicBool>,
+        interactive: bool,
+    ) -> (Vec<ImageOrderingMetadata>, Vec<PathBuf>) {
         let (cached_entries, missing) =
-            self.load_cached_directory_internal(paths, &cancelled, true);
+            self.load_cached_directory_internal(paths, &cancelled, interactive);
         let mut entries = cached_entries;
         let mut missing_paths = Vec::with_capacity(missing.len());
         for (path, fallback_time, _, _) in missing {

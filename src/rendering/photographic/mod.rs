@@ -15,7 +15,9 @@ mod tone_mapping;
 mod white_balance;
 
 pub mod lens;
+#[cfg(test)]
 pub(super) use raw_render::render_raw;
+pub(super) use raw_render::render_raw_bounded;
 
 /// The packaged lens profile, parsed once. Render caches are invalidated
 /// via `RENDERER_MODEL_VERSION` when this content changes.

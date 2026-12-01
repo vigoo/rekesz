@@ -1,7 +1,7 @@
 {
   "artifact_format": 2,
-  "policy_version": 1,
-  "prototype_algorithm_version": 1,
+  "policy_version": 2,
+  "prototype_algorithm_version": 2,
   "model_id": "sface-2021dec",
   "model_sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
   "calibration_report": {
@@ -43,9 +43,9 @@
       "statistical_claim": "none; observed rates on this small synthetic corpus do not establish population constraints"
     },
     "operating_point": {
-      "absolute_threshold": 0.70,
-      "nearest_exemplar_threshold": 0.70,
-      "second_best_margin": 0.20
+      "absolute_threshold": 0.46,
+      "nearest_exemplar_threshold": 0.42,
+      "second_best_margin": 0.08
     },
     "held_out_results": {
       "true_positive": 6,

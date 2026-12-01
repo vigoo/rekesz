@@ -1006,7 +1006,13 @@ fn initial_lightroom_geometry_reconciliation_survives_reimport_and_landmark_reru
 
 #[test]
 fn face_engine_has_no_network_or_map_dependency() {
-    let source = include_str!("../face_engine.rs");
+    let source = concat!(
+        include_str!("mod.rs"),
+        include_str!("alignment.rs"),
+        include_str!("inference.rs"),
+        include_str!("analysis.rs"),
+        include_str!("services.rs"),
+    );
     assert!(
         !source.contains(&["image", "::open"].concat()),
         "face analysis must use Rekesz's orientation-aware multi-format decoder"
@@ -1079,9 +1085,9 @@ fn analysis_write_path_matches_the_owned_catalog_schema() {
                        (91, 'sface-2021dec', 1, zeroblob(4), datetime('now')),
                        (92, 'sface-2021dec', 1, zeroblob(4), datetime('now'));
              INSERT INTO person_prototypes(person_id, model_id, dimensions, vector,
-                 exemplar_count, generation, updated_at)
-                 VALUES(9, 'sface-2021dec', 1, zeroblob(4), 1, 4, datetime('now')),
-                       (10, 'sface-2021dec', 1, zeroblob(4), 1, 5, datetime('now'));
+                 exemplar_count, generation, algorithm_version, updated_at)
+                 VALUES(9, 'sface-2021dec', 1, zeroblob(4), 1, 4, 2, datetime('now')),
+                       (10, 'sface-2021dec', 1, zeroblob(4), 1, 5, 2, datetime('now'));
              INSERT INTO recognition_suggestions(face_id, person_id, recognizer_model_id,
                  prototype_generation, prototype_algorithm_version, ann_index_version,
                  scored_index_generation, policy_version, score, nearest_exemplar_score,
@@ -2048,7 +2054,9 @@ fn analysis_completes_while_the_shared_pipeline_is_under_render_pressure() {
                         },
                         render_identity: RenderIdentity::default(),
                         recipe: None,
-                        interactive,
+                        priority: crate::rendering::pipeline::RenderPriority::from_interactive(
+                            interactive,
+                        ),
                         durable_cache_write: false,
                     },
                     &cancelled,
@@ -2123,7 +2131,7 @@ fn analysis_completes_under_slow_background_decode_saturation() {
                             },
                             render_identity: RenderIdentity::default(),
                             recipe: None,
-                            interactive: false,
+                            priority: crate::rendering::pipeline::RenderPriority::Background,
                             durable_cache_write: false,
                         },
                         &cancelled,
@@ -2184,5 +2192,99 @@ fn analysis_of_the_field_reported_stuck_file_completes() {
         1,
         "the field-reported file must analyze (failed: {})",
         service.stats().failed
+    );
+}
+
+#[test]
+fn analysis_error_category_marks_allocation_and_memory_budgets_deterministic() {
+    for msg in [
+        "decode foo.CR3 for face analysis: RAW dimensions exceed the decoder allocation budget",
+        "decode foo.heic for face analysis: HEIF source exceeds the pre-read analysis memory budget",
+        "analysis decoder exceeded its pixel budget",
+    ] {
+        let (category, class) = analysis_error_category(&anyhow::anyhow!(msg));
+        assert_eq!(category, "source-exceeds-budget");
+        assert_eq!(class, AnalysisFailureClass::Deterministic);
+    }
+}
+
+#[test]
+fn pixel_face_normalized_uses_exact_resized_dimensions() {
+    // 1000x333 scaled to 640 gives scale=0.64, resized_height = round(213.12) = 213.
+    let face = PixelFace {
+        bounds: [64.0, 21.3, 320.0, 106.5],
+        landmarks: [
+            [128.0, 42.6],
+            [256.0, 42.6],
+            [192.0, 63.9],
+            [140.0, 85.2],
+            [244.0, 85.2],
+        ],
+        confidence: 0.85,
+    };
+    let normalized = face.normalized(640, 213).unwrap();
+    assert!((normalized.bounds[0] - 0.1).abs() < 1e-6);
+    assert!((normalized.bounds[1] - 0.1).abs() < 1e-6);
+    assert!((normalized.bounds[2] - 0.5).abs() < 1e-6);
+    assert!((normalized.bounds[3] - 0.5).abs() < 1e-6);
+    assert!((normalized.landmarks[0][1] - 0.2).abs() < 1e-6);
+}
+
+#[test]
+fn minimum_analysis_face_size_filters_tiny_background_faces() {
+    let tiny = DetectedFace {
+        bounds: [0.1, 0.1, 0.11, 0.11], // 20x20 on 2000x2000
+        landmarks: [[0.105, 0.105]; 5],
+        confidence: 0.9,
+    };
+    let normal = DetectedFace {
+        bounds: [0.1, 0.1, 0.12, 0.12], // 40x40 on 2000x2000
+        landmarks: [[0.11, 0.11]; 5],
+        confidence: 0.7,
+    };
+    assert!(!face_meets_min_analysis_size(&tiny, 2000.0, 2000.0));
+    assert!(face_meets_min_analysis_size(&normal, 2000.0, 2000.0));
+}
+
+#[test]
+fn align_face_rgba8_matches_rgb8_without_copy_divergence() {
+    let rgb = RgbImage::from_fn(200, 200, |x, y| {
+        Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let rgba = DynamicImage::ImageRgb8(rgb.clone()).to_rgba8();
+    let face = DetectedFace {
+        bounds: [0.2, 0.2, 0.8, 0.8],
+        landmarks: [
+            [0.35, 0.40],
+            [0.65, 0.40],
+            [0.50, 0.55],
+            [0.38, 0.70],
+            [0.62, 0.70],
+        ],
+        confidence: 0.95,
+    };
+    let from_rgb = align_face(&DynamicImage::ImageRgb8(rgb), &face).unwrap();
+    let from_rgba = align_face(&DynamicImage::ImageRgba8(rgba), &face).unwrap();
+    assert_eq!(from_rgb.as_raw(), from_rgba.as_raw());
+}
+
+#[test]
+fn loose_lightroom_box_reconciles_with_tight_yunet_detection_when_landmarks_are_inside() {
+    // Lightroom box [0.10, 0.10, 0.50, 0.50] (0.40x0.40) around a tighter YuNet face [0.17, 0.17, 0.43, 0.43] (0.26x0.26).
+    // IoU = 0.0676 / 0.16 = 0.4225 (< 0.55), IoMin = 1.0, all 5 landmarks inside Lightroom box.
+    let existing = [ReconciliationFace {
+        id: 42,
+        bounds: [0.10, 0.10, 0.50, 0.50],
+        provenance: FaceProvenance::Lightroom,
+        landmarks: StoredLandmarks::Missing,
+    }];
+    let tight_yunet = DetectedFace {
+        bounds: [0.17, 0.17, 0.43, 0.43],
+        landmarks: realistic_landmarks([0.17, 0.17, 0.43, 0.43]),
+        confidence: 0.92,
+    };
+    assert_eq!(
+        conservative_reconciliation(&[&tight_yunet], &existing),
+        [ReconciliationMatch::Reuse(42)]
     );
 }

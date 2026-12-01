@@ -104,11 +104,17 @@ pub enum ButtonVariant {
 /// A labeled `gpui-kit` button: id, `debug_selector`, variant, and label are
 /// applied; the caller attaches `.on_click` / `.on_key_down` and extra
 /// spacing.
-pub fn button(id: &'static str, label: impl Into<SharedString>, variant: ButtonVariant) -> Button {
+pub fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+) -> Button {
+    let id = id.into();
+    let selector = format!("#{id}");
     let button = Button::new(id)
         .small()
         .label(label.into())
-        .debug_selector(move || format!("#{id}"));
+        .debug_selector(move || selector.clone());
     match variant {
         ButtonVariant::Primary => button.primary(),
         ButtonVariant::Default => button.outline(),

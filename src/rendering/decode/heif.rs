@@ -58,19 +58,27 @@ fn decode_image(
         .or_else(|| handle.color_profile_nclx().map(HeifColorProfile::Nclx));
     let has_alpha = handle.has_alpha_channel();
     let bit_depth = handle.luma_bits_per_pixel();
+    // Face analysis only consumes 8-bit sRGB pixels; decoding 10-bit HEIFs
+    // directly to 8-bit halves peak memory so 48 MP iPhone HEIFs stay within
+    // the default analysis memory budget.
+    let decode_sixteen_bit = bit_depth > 8 && analysis_memory_budget.is_none();
     if analysis_memory_budget.is_some_and(|budget| {
         !heif_allocation_within_budget(
             bytes.len(),
             handle.width() as usize,
             handle.height() as usize,
             has_alpha,
-            bit_depth > 8,
+            decode_sixteen_bit,
             budget,
         )
     }) {
         return Err("HEIF dimensions exceed the decoder allocation budget".into());
     }
-    let color_space = match (bit_depth > 8, has_alpha, cfg!(target_endian = "little")) {
+    let color_space = match (
+        decode_sixteen_bit,
+        has_alpha,
+        cfg!(target_endian = "little"),
+    ) {
         (false, false, _) => ColorSpace::Rgb(RgbChroma::Rgb),
         (false, true, _) => ColorSpace::Rgb(RgbChroma::Rgba),
         (true, false, true) => ColorSpace::Rgb(RgbChroma::HdrRgbLe),
@@ -89,7 +97,7 @@ fn decode_image(
         return Err("decoded HEIF has empty dimensions or zero stride".into());
     }
     let channels = if has_alpha { 4 } else { 3 };
-    let sample_bytes = if bit_depth > 8 { 2 } else { 1 };
+    let sample_bytes = if decode_sixteen_bit { 2 } else { 1 };
     let row_bytes = (plane.width as usize)
         .checked_mul(channels)
         .and_then(|value| value.checked_mul(sample_bytes))

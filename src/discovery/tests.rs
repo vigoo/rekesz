@@ -727,3 +727,65 @@ fn concurrent_scans_of_same_directory_do_not_deadlock() {
         assert_eq!(scan.images.len(), 1);
     }
 }
+
+#[test]
+fn promoted_scan_acquires_job_limiter_as_foreground() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();
+
+    // JobLimiter capacity = 2 (reserve = 1). Holding 1 permit leaves only the
+    // foreground reserve slot: background acquires stall for BACKGROUND_GRACE
+    // (2s), while foreground acquires succeed immediately.
+    let limiter = JobLimiter::new(2);
+    let cancelled = AtomicBool::new(false);
+    let _held = limiter.acquire(true, &cancelled).unwrap();
+
+    let scanner = DirectoryScanner::new(2, limiter);
+    {
+        let (lock, _) = &*scanner.permits;
+        lock.lock().unwrap().available = 0;
+    }
+    let path = dir.path().to_path_buf();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = {
+        let scanner = scanner.clone();
+        let path = path.clone();
+        thread::spawn(move || {
+            let (_, effective) = scanner
+                .scan_with_priority(
+                    &path,
+                    RawJpegPreference::Raw,
+                    DirectoryScanPriority::Background,
+                )
+                .unwrap();
+            done_tx.send(effective).unwrap();
+        })
+    };
+
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    loop {
+        let (lock, _) = &*scanner.permits;
+        if lock.lock().unwrap().waiters.len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scan did not enter queue");
+        thread::yield_now();
+    }
+
+    scanner.promote(&path, DirectoryScanPriority::Interactive);
+    let started = Instant::now();
+    {
+        let (lock, wake) = &*scanner.permits;
+        lock.lock().unwrap().available = 1;
+        wake.notify_all();
+    }
+    let effective = done_rx
+        .recv_timeout(scaled_budget(Duration::from_millis(500)))
+        .expect("promoted scan must acquire JobLimiter foreground reserve immediately");
+    assert_eq!(effective, DirectoryScanPriority::Interactive);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "promoted scan must not wait for 2s BACKGROUND_GRACE"
+    );
+    worker.join().unwrap();
+}

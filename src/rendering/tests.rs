@@ -321,3 +321,94 @@ fn display_source_dimensions_reconciles_legacy_rotated_cache_entries() {
     });
     assert_eq!(developed.display_source_dimensions(), (3024, 4032));
 }
+
+#[test]
+fn developed_face_crop_ignores_develop_crop_while_preview_updates_face_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quadrants.png");
+    // Top-left quadrant red (where the face sits); bottom-right quadrant blue (where develop crop sits).
+    let img = image::RgbImage::from_fn(200, 200, |x, y| {
+        if x < 100 && y < 100 {
+            image::Rgb([220, 20, 20])
+        } else {
+            image::Rgb([20, 20, 220])
+        }
+    });
+    img.save(&path).unwrap();
+
+    let recipe = DevelopRecipe {
+        crop: Some(crate::catalog::Crop {
+            left: 0.5,
+            top: 0.5,
+            right: 1.0,
+            bottom: 1.0,
+            angle_degrees: 0.0,
+            constrain_aspect: false,
+        }),
+        ..DevelopRecipe::default()
+    };
+    let identity = RenderIdentity {
+        mode: RenderMode::Developed,
+        recipe_digest: recipe.digest().unwrap(),
+        renderer_model: crate::catalog::RENDERER_MODEL_VERSION,
+    };
+    let pipeline =
+        pipeline::RenderPipeline::with_source_cache_capacity(dir.path().join("cache"), 1, 1, 1);
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    // FaceCrop in top-left quadrant must still sample the red face, not the blue develop-cropped area.
+    let face_crop = pipeline
+        .render_with_recipe(
+            pipeline::RenderInvocation {
+                path: path.clone(),
+                variant: RenderVariant::FaceCrop {
+                    face_id: 1,
+                    face_revision: 1,
+                    left_millionths: 100_000,
+                    top_millionths: 100_000,
+                    right_millionths: 400_000,
+                    bottom_millionths: 400_000,
+                    width: 64,
+                    padding_percent: 0,
+                },
+                render_identity: identity,
+                recipe: Some(&recipe),
+                priority: pipeline::RenderPriority::Interactive,
+                durable_cache_write: false,
+            },
+            &cancelled,
+        )
+        .unwrap();
+    let center = face_crop.image.to_rgb8().get_pixel(32, 32).0;
+    assert!(
+        center[0] > 180 && center[2] < 60,
+        "face crop should show the red face in top-left, got {center:?}"
+    );
+
+    // Preview must compose the develop crop into metadata.face_transform.
+    let preview = pipeline
+        .render_with_recipe(
+            pipeline::RenderInvocation {
+                path,
+                variant: RenderVariant::Preview {
+                    max_width: 200,
+                    max_height: 200,
+                },
+                render_identity: identity,
+                recipe: Some(&recipe),
+                priority: pipeline::RenderPriority::Interactive,
+                durable_cache_write: false,
+            },
+            &cancelled,
+        )
+        .unwrap();
+    let mapped = preview
+        .metadata
+        .face_transform
+        .unwrap()
+        .bounds([0.5, 0.5, 0.75, 0.75]);
+    assert!((mapped[0] - 0.0).abs() < 1e-5);
+    assert!((mapped[1] - 0.0).abs() < 1e-5);
+    assert!((mapped[2] - 0.5).abs() < 1e-5);
+    assert!((mapped[3] - 0.5).abs() < 1e-5);
+}

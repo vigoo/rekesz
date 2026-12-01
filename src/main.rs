@@ -106,7 +106,7 @@ use discovery::{
 use jobs::JobLimiter;
 use metadata::MetadataLoader;
 use preview::{PreviewCache, PreviewRenderer, PreviewState};
-use rendering::pipeline::RenderInvocation;
+use rendering::pipeline::{RenderInvocation, RenderPriority};
 use rendering::{RenderIdentity, RenderMode, RenderVariant};
 use scheduler::{
     DemandScopeId, JobCompletion, JobDemand, JobKey, JobPriority, JobSnapshotStatus, PriorityClass,
@@ -127,7 +127,11 @@ actions!(
         ExportPhotos,
         TriageExit,
         TriageLeft,
-        TriageRight
+        TriageRight,
+        TriageToggleContext,
+        TriageOpenPhoto,
+        TriageAssign,
+        ToggleViewerFaces
     ]
 );
 
@@ -177,6 +181,7 @@ const MAP_CARD_SCOPE: DemandScopeId = DemandScopeId(7);
 const PEOPLE_SCOPE: DemandScopeId = DemandScopeId(8);
 const IMPORT_SCOPE: DemandScopeId = DemandScopeId(9);
 const TRIAGE_SCOPE: DemandScopeId = DemandScopeId(10);
+const IMPORT_IDLE_SCOPE: DemandScopeId = DemandScopeId(11);
 #[cfg(test)]
 static PEOPLE_QUERY_TEST_DELAY: std::sync::Mutex<Option<(PathBuf, Duration)>> =
     std::sync::Mutex::new(None);
@@ -424,9 +429,10 @@ impl MaintenanceDriver for ProductionMaintenanceDriver {
             sync.invalidated,
             sync.removed,
         ));
+        const ANALYSIS_REFILL_BATCH: usize = 64;
         face_engine::pending_analysis_jobs_prioritized(
             root,
-            10_000,
+            ANALYSIS_REFILL_BATCH,
             Some(preferred_subtree),
             recent_assets,
         )
@@ -438,10 +444,11 @@ impl MaintenanceDriver for ProductionMaintenanceDriver {
         preferred_subtree: &Path,
         recent_assets: &[PathBuf],
     ) -> Result<MaintenanceRefill> {
+        const ANALYSIS_REFILL_BATCH: usize = 64;
         Ok((
             face_engine::pending_analysis_jobs_prioritized(
                 root,
-                10_000,
+                ANALYSIS_REFILL_BATCH,
                 Some(preferred_subtree),
                 recent_assets,
             )?,
@@ -634,6 +641,7 @@ enum HeaderTitle {
         full_path: PathBuf,
     },
     Person {
+        person_id: i64,
         name: String,
         photos: usize,
         selected: usize,
@@ -680,9 +688,15 @@ enum TriageQueueSource {
 struct PeopleTriageState {
     person_id: Option<i64>,
     person_name: Option<String>,
+    source: TriageQueueSource,
     faces: Vec<catalog::people::FaceReviewItem>,
     cursor: usize,
+    offset: u64,
+    total: u64,
+    context_mode: bool,
+    decisions: HashMap<i64, PeopleDecision>,
     switcher: Vec<PeopleSwitcherEntry>,
+    switcher_filter: String,
 }
 
 impl PeopleTriageState {
@@ -691,13 +705,28 @@ impl PeopleTriageState {
     }
 
     fn remaining(&self) -> usize {
-        self.faces.len().saturating_sub(self.cursor)
+        self.faces
+            .iter()
+            .skip(self.cursor)
+            .filter(|face| !self.decisions.contains_key(&face.face_id))
+            .count()
+    }
+
+    fn has_more_pages(&self) -> bool {
+        self.offset + (self.faces.len() as u64) < self.total
     }
 
     fn scope_label(&self) -> String {
         match (&self.person_name, self.person_id) {
             (Some(name), _) => format!("for {name}"),
             _ => "in the review queue".to_owned(),
+        }
+    }
+
+    fn empty_label(&self) -> String {
+        match (&self.person_name, self.person_id) {
+            (Some(name), _) => format!("No more suggestions for {name}."),
+            _ => "No more suggestions in the review queue.".to_owned(),
         }
     }
 }
@@ -795,6 +824,10 @@ enum PeopleOperationDialog {
         operation: PeopleTargetOperation,
         target_person_id: Option<i64>,
     },
+    DeletePerson {
+        person_id: i64,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -847,6 +880,7 @@ fn validate_people_operation_dialog(dialog: &PeopleOperationDialog) -> Result<()
                 Ok(())
             }
         }
+        PeopleOperationDialog::DeletePerson { .. } => Ok(()),
     }
 }
 
@@ -1043,6 +1077,7 @@ enum EitherPeoplePage {
 enum PeopleSpecialPage {
     Unnamed,
     Review,
+    Ignored,
 }
 
 #[derive(Clone, Copy)]
@@ -1159,6 +1194,7 @@ struct PictureBrowser {
     face_analysis_paused: bool,
     face_crop_disk_cache_enabled: Arc<AtomicBool>,
     face_analysis_refill_scheduled: bool,
+    face_analysis_refill_epoch: u64,
     face_inventory_refresh_scheduled: bool,
     face_inventory_watch_scheduled: bool,
     maintenance_diagnostics_observed: (u64, u64, u64),
@@ -1323,6 +1359,23 @@ struct PictureBrowser {
     people_triage: Option<PeopleTriageState>,
     people_triage_generation: u64,
     people_triage_cancelled: Arc<AtomicBool>,
+    people_search: String,
+    people_search_input: Entity<InputState>,
+    _people_search_subscription: gpui::Subscription,
+    people_target_search: String,
+    people_target_search_input: Option<(Entity<InputState>, gpui::Subscription)>,
+    people_unnamed_clusters: Vec<catalog::people::UnnamedFaceCluster>,
+    people_missing_assets_count: u64,
+    triage_switcher_search_input: Entity<InputState>,
+    _triage_switcher_search_subscription: gpui::Subscription,
+    viewer_show_faces: bool,
+    viewer_faces: Vec<catalog::people::AssetFaceOverlay>,
+    viewer_faces_path: Option<PathBuf>,
+    viewer_faces_generation: u64,
+    viewer_draw_face_mode: bool,
+    viewer_draw_start: Option<[f32; 2]>,
+    viewer_draw_current: Option<[f32; 2]>,
+    viewer_image_bounds: Cell<Option<gpui::Bounds<gpui::Pixels>>>,
 }
 
 /// UTC timestamp in the SQLite `datetime('now')` textual format, matching the
@@ -1580,6 +1633,9 @@ fn directional_adjacent_indices(
     direction: isize,
     count: usize,
 ) -> Vec<usize> {
+    if direction == 0 {
+        return initial_adjacent_indices(current, image_count, count);
+    }
     let mut indices = Vec::with_capacity(count);
     let mut index = current;
     for _ in 0..count {
@@ -1588,6 +1644,33 @@ fn directional_adjacent_indices(
         };
         indices.push(next);
         index = next;
+    }
+    indices
+}
+
+/// Bidirectional adjacent order when an image is opened without a known scroll
+/// direction (`+1, -1, +2, -2, ...`), capped at `count`.
+fn initial_adjacent_indices(current: usize, image_count: usize, count: usize) -> Vec<usize> {
+    let mut indices = Vec::with_capacity(count);
+    for step in 1..=count {
+        let mut added = false;
+        if let Some(forward) = current.checked_add(step).filter(|&i| i < image_count) {
+            indices.push(forward);
+            added = true;
+            if indices.len() == count {
+                break;
+            }
+        }
+        if let Some(backward) = current.checked_sub(step) {
+            indices.push(backward);
+            added = true;
+            if indices.len() == count {
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
     }
     indices
 }
@@ -1902,6 +1985,7 @@ struct GridPredictionState {
     columns: usize,
     thumbnail_width: u32,
     preview_variant: RenderVariant,
+    developed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1911,6 +1995,7 @@ struct PendingGridDemand {
     columns: usize,
     thumbnail_width: u32,
     preview_variant: RenderVariant,
+    developed: bool,
 }
 
 struct RecursiveGridState {
@@ -1931,6 +2016,8 @@ struct RecursiveImages {
     coordinates: HashMap<PathBuf, metadata::GeoCoordinate>,
     capture_times: HashMap<PathBuf, std::time::SystemTime>,
     companions: HashMap<PathBuf, PathBuf>,
+    metadata_complete: bool,
+    pending_capture_order: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -1993,6 +2080,7 @@ fn merge_grid_demand(slot: &mut Option<PendingGridDemand>, next: PendingGridDema
                 && pending.columns == next.columns
                 && pending.thumbnail_width == next.thumbnail_width
                 && pending.preview_variant == next.preview_variant
+                && pending.developed == next.developed
                 && pending.visible_rows.start <= next.visible_rows.end
                 && next.visible_rows.start <= pending.visible_rows.end =>
         {
@@ -2072,7 +2160,11 @@ impl PictureBrowser {
                         variant: key.variant,
                         render_identity: key.render_identity,
                         recipe: key.recipe.as_deref(),
-                        interactive: priority.class == scheduler::PriorityClass::Interactive,
+                        priority: match priority.class {
+                            scheduler::PriorityClass::Interactive => RenderPriority::Interactive,
+                            scheduler::PriorityClass::Visible => RenderPriority::Visible,
+                            _ => RenderPriority::Background,
+                        },
                         durable_cache_write: durable_render_cache_write(
                             scheduler_face_crop_disk_cache.as_ref(),
                             key.variant,
@@ -2085,7 +2177,11 @@ impl PictureBrowser {
         );
         let maintenance_admission = scheduler.maintenance_admission();
         let face_workers = admitted_face_workers(
-            sysinfo::System::new_all().available_memory(),
+            sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::nothing()
+                    .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
+            )
+            .available_memory(),
             settings.face_worker_memory_bytes,
             settings.face_workers,
         );
@@ -2096,6 +2192,7 @@ impl PictureBrowser {
         maintenance_admission.set_max_active(face_workers.max(2));
         let recognition_refresh =
             face_engine::RecognitionRefreshService::new(1, maintenance_admission.clone());
+        recognition_refresh.set_sensitivity(settings.face_recognition_sensitivity);
         let face_analysis = face_engine::FaceAnalysisService::new_with_pipeline_and_recognition(
             face_workers,
             job_limiter.clone(),
@@ -2107,6 +2204,39 @@ impl PictureBrowser {
         let people_summary_rebuild =
             face_engine::PeopleSummaryRebuildService::new(maintenance_admission.clone());
         let settings_search_input = ui::new_input_state(window, cx, "Search settings…", "", false);
+        let people_search_input = ui::new_input_state(window, cx, "Search people…", "", true);
+        let _people_search_subscription = cx.subscribe(
+            &people_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    if this.people_search != query {
+                        this.people_search = query;
+                        this.people_page = 0;
+                        if this.directory_view_mode == DirectoryViewMode::People
+                            && this.selected_person.is_none()
+                            && this.people_special_page.is_none()
+                        {
+                            this.refresh_people_page(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let triage_switcher_search_input =
+            ui::new_input_state(window, cx, "Filter people…", "", true);
+        let _triage_switcher_search_subscription = cx.subscribe(
+            &triage_switcher_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(triage) = &mut this.people_triage
+                {
+                    triage.switcher_filter = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
         let _settings_search_subscription = cx.subscribe_in(
             &settings_search_input,
             window,
@@ -2161,6 +2291,7 @@ impl PictureBrowser {
             face_analysis_paused: !settings.automatic_face_analysis || face_workers == 0,
             face_crop_disk_cache_enabled,
             face_analysis_refill_scheduled: false,
+            face_analysis_refill_epoch: 0,
             face_inventory_refresh_scheduled: false,
             face_inventory_watch_scheduled: false,
             maintenance_diagnostics_observed: (0, 0, 0),
@@ -2172,10 +2303,7 @@ impl PictureBrowser {
             grid_prediction: None,
             scroll_direction: 1,
             idle_prefetch_batch: 0,
-            prefetch_preview_variant: RenderVariant::Preview {
-                max_width: 1920,
-                max_height: 1080,
-            },
+            prefetch_preview_variant: Self::raw_preview_variant(window, cx),
             focused_prefetch_epoch: 0,
             image_prefetch_epoch: 0,
             pending_grid_demand: None,
@@ -2311,6 +2439,23 @@ impl PictureBrowser {
             people_triage: None,
             people_triage_generation: 0,
             people_triage_cancelled: Arc::new(AtomicBool::new(false)),
+            people_search: String::new(),
+            people_search_input,
+            _people_search_subscription,
+            people_target_search: String::new(),
+            people_target_search_input: None,
+            people_unnamed_clusters: Vec::new(),
+            people_missing_assets_count: 0,
+            triage_switcher_search_input,
+            _triage_switcher_search_subscription,
+            viewer_show_faces: false,
+            viewer_faces: Vec::new(),
+            viewer_faces_path: None,
+            viewer_faces_generation: 0,
+            viewer_draw_face_mode: false,
+            viewer_draw_start: None,
+            viewer_draw_current: None,
+            viewer_image_bounds: Cell::new(None),
             settings_category: "library",
             settings_search: String::new(),
             settings_search_input,
@@ -2423,10 +2568,22 @@ impl PictureBrowser {
         let pair_preference = self.pair_preference;
         let scanner = self.directory_scanner.clone();
         let metadata_loader = self.metadata_loader.clone();
+        let admission = self.maintenance_admission.clone();
+        let mut foreground = (priority == DirectoryScanPriority::Interactive)
+            .then(|| admission.begin_foreground_activity());
         let scan = cx.background_spawn(async move {
-            let scan = scanner.scan(&path, pair_preference, priority)?;
+            let (scan, effective_priority) =
+                scanner.scan_with_priority(&path, pair_preference, priority)?;
+            if effective_priority == DirectoryScanPriority::Interactive && foreground.is_none() {
+                foreground = Some(admission.begin_foreground_activity());
+            }
+            let _foreground = foreground;
             let (cached_metadata, missing_metadata) = metadata_loader
-                .load_cached_directory(scan.images.clone(), Arc::new(AtomicBool::new(false)));
+                .load_cached_directory_with_priority(
+                    scan.images.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    effective_priority == DirectoryScanPriority::Interactive,
+                );
             Ok::<_, std::io::Error>((scan, cached_metadata, missing_metadata))
         });
         cx.spawn(async move |this, cx| {
@@ -2566,14 +2723,27 @@ impl PictureBrowser {
 
     fn apply_capture_time_order(&mut self, cx: &mut Context<Self>) {
         let node = self.selected;
-        let images = self
-            .model
-            .loaded(node)
-            .map(|contents| contents.images.as_slice())
-            .unwrap_or_default();
+        let recursive_active = self
+            .recursive_grid
+            .as_ref()
+            .is_some_and(|recursive| recursive.root == node);
+        let current_images: Vec<PathBuf> = if recursive_active {
+            self.recursive_grid
+                .as_ref()
+                .and_then(|recursive| match &recursive.status {
+                    RecursiveGridStatus::Loaded(images) => Some(images.paths.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            self.model
+                .loaded(node)
+                .map(|contents| contents.images.clone())
+                .unwrap_or_default()
+        };
         // In viewer mode the grid selection's indices refer to the filtered
         // listing, so paths must resolve through that index space.
-        let index_space = self.viewer_paths.clone().unwrap_or_else(|| images.to_vec());
+        let index_space = self.viewer_paths.clone().unwrap_or(current_images);
         let selection = match &self.main_view {
             MainView::Dir(_, selection) => selection,
             MainView::Image(_) => &self.saved_selection,
@@ -2586,14 +2756,28 @@ impl PictureBrowser {
         let focused = selection
             .focused
             .and_then(|index| index_space.get(index).cloned());
-        if !self.model.apply_pending_capture_order(node) {
-            return;
-        }
-        let images = self
-            .model
-            .loaded(node)
-            .map(|contents| contents.images.as_slice())
-            .unwrap_or_default();
+        let images: Vec<PathBuf> = if recursive_active {
+            let Some(RecursiveGridState {
+                status: RecursiveGridStatus::Loaded(images),
+                ..
+            }) = &mut self.recursive_grid
+            else {
+                return;
+            };
+            let Some(ordered) = images.pending_capture_order.take() else {
+                return;
+            };
+            images.paths = ordered;
+            images.paths.clone()
+        } else {
+            if !self.model.apply_pending_capture_order(node) {
+                return;
+            }
+            self.model
+                .loaded(node)
+                .map(|contents| contents.images.clone())
+                .unwrap_or_default()
+        };
         let mut restored = ImageSelection::default();
         for (index, path) in images.iter().enumerate() {
             if selected.contains(path) {
@@ -2667,6 +2851,13 @@ impl PictureBrowser {
             .unwrap_or_default()
     }
 
+    fn clear_render_scope(&mut self, scope: DemandScopeId) {
+        self.scheduler.clear_scope(scope);
+        self.previews.clear_pinned_scope(scope.0);
+        self.raw_previews.clear_pinned_scope(scope.0);
+        self.thumbnails.clear_pinned_scope(scope.0);
+    }
+
     fn replace_render_scope(
         &mut self,
         scope: DemandScopeId,
@@ -2685,13 +2876,33 @@ impl PictureBrowser {
     ) {
         let mut requests = HashMap::new();
         let mut demands = Vec::new();
+        let mut pinned_previews = Vec::new();
+        let mut pinned_raw_previews = Vec::new();
+        let mut pinned_thumbnails = Vec::new();
         let recipes = self.recipes.clone().unwrap_or_default();
         for (path, variant, priority) in requested {
             let render_identity = self.render_identity_for(&path);
+            if priority.class >= PriorityClass::Visible {
+                let cache_key = (path.clone(), render_identity, variant);
+                match variant {
+                    RenderVariant::Full => pinned_previews.push(cache_key),
+                    RenderVariant::Preview { .. } => pinned_raw_previews.push(cache_key),
+                    RenderVariant::Thumbnail { .. }
+                    | RenderVariant::FaceCrop { .. }
+                    | RenderVariant::FaceContext { .. } => pinned_thumbnails.push(cache_key),
+                }
+            }
             if !self
                 .cache_for_variant(variant)
                 .needs_work_for(&path, variant, render_identity)
             {
+                if priority.class >= PriorityClass::Visible {
+                    self.cache_for_variant_mut(variant).touch_for_variant(
+                        &path,
+                        render_identity,
+                        variant,
+                    );
+                }
                 continue;
             }
             let request =
@@ -2717,6 +2928,11 @@ impl PictureBrowser {
                 subscribe: request.is_some(),
             });
         }
+        self.previews.set_pinned_for_scope(scope.0, pinned_previews);
+        self.raw_previews
+            .set_pinned_for_scope(scope.0, pinned_raw_previews);
+        self.thumbnails
+            .set_pinned_for_scope(scope.0, pinned_thumbnails);
 
         let subscriptions = self.scheduler.replace_scope(scope, demands);
         let mut progress_started = false;
@@ -2827,6 +3043,7 @@ impl PictureBrowser {
             columns: self.grid_columns,
             thumbnail_width: self.thumbnail_width,
             preview_variant,
+            developed: self.developed,
         };
         merge_grid_demand(&mut self.pending_grid_demand, next);
         if self.grid_publish_scheduled {
@@ -2882,6 +3099,7 @@ impl PictureBrowser {
             columns,
             thumbnail_width,
             preview_variant,
+            developed: self.developed,
         };
         if self.grid_prediction.as_ref() == Some(&prediction) {
             return;
@@ -2952,7 +3170,7 @@ impl PictureBrowser {
     fn run_idle_prefetch(&mut self, epoch: u64, cx: &mut Context<Self>) {
         if epoch != self.grid_demand_epoch
             || !matches!(self.main_view, MainView::Dir(_, _))
-            || self.directory_view_mode == DirectoryViewMode::Import
+            || self.directory_view_mode != DirectoryViewMode::Grid
         {
             return;
         }
@@ -3107,28 +3325,26 @@ impl PictureBrowser {
                 let Some(current) = images.iter().position(|path| path == &current_path) else {
                     return;
                 };
-                let demands = directional_adjacent_indices(
-                    current,
-                    images.len(),
-                    direction,
-                    IMAGE_PREFETCH_COUNT,
-                )
-                .into_iter()
-                .enumerate()
-                .map(|(rank, index)| {
-                    let path = images[index].clone();
-                    let variant = if formats::is_raw(&path) {
-                        preview_variant
-                    } else {
-                        RenderVariant::Full
-                    };
-                    (
-                        path,
-                        variant,
-                        JobPriority::speculative(-(rank.min(i32::MAX as usize) as i32)),
-                    )
-                })
-                .collect();
+                let prefetch_count =
+                    IMAGE_PREFETCH_COUNT.min(this.settings.image_cache_size.saturating_sub(1));
+                let demands =
+                    directional_adjacent_indices(current, images.len(), direction, prefetch_count)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, index)| {
+                            let path = images[index].clone();
+                            let variant = if formats::is_raw(&path) {
+                                preview_variant
+                            } else {
+                                RenderVariant::Full
+                            };
+                            (
+                                path,
+                                variant,
+                                JobPriority::speculative(-(rank.min(i32::MAX as usize) as i32)),
+                            )
+                        })
+                        .collect();
                 this.replace_background_scope(IMAGE_PREFETCH_SCOPE, demands, cx);
             })
             .ok();
@@ -3162,8 +3378,8 @@ impl PictureBrowser {
         if directory_changed && let Some(recursive) = self.recursive_grid.take() {
             recursive.cancelled.store(true, Ordering::Release);
         }
-        self.scheduler.clear_scope(GRID_SCOPE);
-        self.scheduler.clear_scope(IMAGE_SCOPE);
+        self.clear_render_scope(GRID_SCOPE);
+        self.clear_render_scope(IMAGE_SCOPE);
         self.reset_grid_prediction();
         self.cancel_metadata_enrichment();
         self.selected = node;
@@ -3181,6 +3397,10 @@ impl PictureBrowser {
         self.saved_selection = ImageSelection::default();
         self.ensure_directory_loaded(node, DirectoryScanPriority::Interactive, cx);
         self.start_metadata_enrichment(node, cx);
+        if directory_changed && !self.face_analysis_paused && self.face_analysis.clear_queued() > 0
+        {
+            self.schedule_face_analysis_refill_inner(Duration::from_millis(250), true, cx);
+        }
         if directory_changed && self.directory_view_mode == DirectoryViewMode::Map {
             if self.model.loaded(node).is_some_and(|contents| {
                 contents.metadata_status == DirectoryMetadataStatus::Complete
@@ -3341,30 +3561,72 @@ impl PictureBrowser {
     }
 
     fn show_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.show_image_with_prefetch_direction(path, 0, cx);
+    }
+
+    fn show_image_with_prefetch_direction(
+        &mut self,
+        path: PathBuf,
+        prefetch_direction: isize,
+        cx: &mut Context<Self>,
+    ) {
         if let MainView::Dir(_, selection) = &self.main_view {
             self.saved_selection = selection.clone();
         }
-        // Full-screen navigation owns background prediction. Invalidate grid
-        // timers and remove their speculative work so the job list and worker
-        // budget contain only relevant adjacent images.
+        let preview_variant = self.prefetch_preview_variant;
+        let current_variant = if formats::is_raw(&path) {
+            preview_variant
+        } else {
+            RenderVariant::Full
+        };
+        // Publish `IMAGE_SCOPE` BEFORE clearing `FOCUSED_PREFETCH_SCOPE` and
+        // `IMAGE_PREFETCH_SCOPE` so any in-flight speculative render for this
+        // exact photo promotes to `Interactive` and preserves its cache
+        // subscription instead of being cancelled and decoded again.
+        self.replace_render_scope(
+            IMAGE_SCOPE,
+            vec![(path.clone(), current_variant, JobPriority::INTERACTIVE)],
+            cx,
+        );
+        // Full-screen navigation owns render priority and background
+        // prediction. Clear `GRID_SCOPE` (loaded thumbnails remain cached in
+        // `self.thumbnails`) and invalidate grid prediction timers so leftover
+        // grid work neither contends with viewer decode nor blocks
+        // `IMAGE_PREFETCH_SCOPE` via `has_foreground_work()`.
         self.grid_demand_epoch = self.grid_demand_epoch.wrapping_add(1);
         self.focused_prefetch_epoch = self.focused_prefetch_epoch.wrapping_add(1);
-        self.scheduler.clear_scope(NEAR_GRID_SCOPE);
-        self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
-        self.scheduler.clear_scope(FOCUSED_PREFETCH_SCOPE);
-        self.scheduler.clear_scope(MAP_CARD_SCOPE);
+        self.grid_prediction = None;
+        self.pending_grid_demand = None;
+        self.clear_render_scope(GRID_SCOPE);
+        self.clear_render_scope(NEAR_GRID_SCOPE);
+        self.clear_render_scope(IDLE_PREFETCH_SCOPE);
+        self.clear_render_scope(FOCUSED_PREFETCH_SCOPE);
+        self.clear_render_scope(MAP_CARD_SCOPE);
+        self.clear_render_scope(PEOPLE_SCOPE);
+        self.clear_render_scope(TRIAGE_SCOPE);
+        self.clear_render_scope(IMPORT_SCOPE);
+        self.clear_render_scope(IMPORT_IDLE_SCOPE);
         self.recent_face_assets.retain(|recent| recent != &path);
         self.recent_face_assets.push_front(path.clone());
         self.recent_face_assets.truncate(32);
+        self.viewer_draw_face_mode = false;
+        self.viewer_draw_start = None;
+        self.viewer_draw_current = None;
+        self.viewer_image_bounds.set(None);
+        self.viewer_faces.clear();
+        self.viewer_faces_path = None;
         self.main_view = MainView::Image(ImageViewState::new(path.clone()));
-        // Keep visible thumbnail demand alive. Returning to the grid can then
-        // resume without rebuilding its visible cache entries.
         let identity = self.render_identity_for(&path);
         self.previews.mark_used_for(&path, identity);
+        self.raw_previews.mark_used_for(&path, identity);
+        self.schedule_image_prefetch(path, prefetch_direction, preview_variant, cx);
+        if self.viewer_show_faces {
+            self.refresh_viewer_faces(cx);
+        }
         cx.notify();
     }
 
-    fn open_selected_image(&mut self, _: &OpenImage, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected_image(&mut self, _: &OpenImage, window: &mut Window, cx: &mut Context<Self>) {
         if self.directory_view_mode == DirectoryViewMode::Import || self.people_triage.is_some() {
             return;
         }
@@ -3373,6 +3635,7 @@ impl PictureBrowser {
             MainView::Image(_) => None,
         };
         if let Some(path) = index.and_then(|index| self.selected_images().get(index).cloned()) {
+            self.prefetch_preview_variant = Self::raw_preview_variant(window, cx);
             self.show_image(path, cx);
         }
     }
@@ -3505,15 +3768,27 @@ impl PictureBrowser {
             return;
         }
         if matches!(self.main_view, MainView::Image(_)) {
-            self.scheduler.clear_scope(IMAGE_SCOPE);
-            self.scheduler.clear_scope(IMAGE_PREFETCH_SCOPE);
+            self.clear_render_scope(IMAGE_SCOPE);
+            self.clear_render_scope(IMAGE_PREFETCH_SCOPE);
             self.image_prefetch_epoch = self.image_prefetch_epoch.wrapping_add(1);
+            self.viewer_draw_face_mode = false;
+            self.viewer_draw_start = None;
+            self.viewer_draw_current = None;
+            self.viewer_image_bounds.set(None);
             self.main_view = MainView::Dir(
                 self.model.node(self.selected).path.to_path_buf(),
                 self.saved_selection.clone(),
             );
             if self.directory_view_mode == DirectoryViewMode::Map && self.map_card.is_some() {
                 self.request_map_card_thumbnail(cx);
+            } else if self.directory_view_mode == DirectoryViewMode::People {
+                if self.people_triage.is_some() {
+                    self.refresh_triage_scope(cx);
+                } else {
+                    self.refresh_people_render_demand(cx);
+                }
+            } else if self.directory_view_mode == DirectoryViewMode::Import {
+                self.schedule_directory_thumbnail_pass(cx);
             }
             cx.notify();
         }
@@ -3528,6 +3803,13 @@ impl PictureBrowser {
         let MainView::Image(state) = &mut self.main_view else {
             return;
         };
+        if self.viewer_draw_face_mode && state.zoom == ZoomLevel::FitWindow {
+            let pos = [f32::from(event.position.x), f32::from(event.position.y)];
+            self.viewer_draw_start = Some(pos);
+            self.viewer_draw_current = Some(pos);
+            cx.notify();
+            return;
+        }
         if event.click_count >= 2 {
             state.toggle_zoom();
         } else if state.zoom == ZoomLevel::ActualSize {
@@ -3543,6 +3825,12 @@ impl PictureBrowser {
         cx: &mut Context<Self>,
     ) {
         if !event.dragging() {
+            return;
+        }
+        if self.viewer_draw_face_mode && self.viewer_draw_start.is_some() {
+            self.viewer_draw_current =
+                Some([f32::from(event.position.x), f32::from(event.position.y)]);
+            cx.notify();
             return;
         }
         let identity = match &self.main_view {
@@ -3596,7 +3884,22 @@ impl PictureBrowser {
         )
     }
 
-    fn image_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn image_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer_draw_face_mode
+            && let Some(start) = self.viewer_draw_start.take()
+        {
+            let end = self
+                .viewer_draw_current
+                .take()
+                .unwrap_or([f32::from(event.position.x), f32::from(event.position.y)]);
+            self.finish_viewer_draw_face(start, end, window, cx);
+            return;
+        }
         if let MainView::Image(state) = &mut self.main_view {
             state.drag_last = None;
             cx.notify();
@@ -3641,23 +3944,9 @@ impl PictureBrowser {
             return;
         };
         let path = images[target].clone();
-        let preview_variant = Self::raw_preview_variant(window, cx);
-        let current_variant = if formats::is_raw(&path) {
-            preview_variant
-        } else {
-            RenderVariant::Full
-        };
+        self.prefetch_preview_variant = Self::raw_preview_variant(window, cx);
         self.saved_selection.select(target, false, false);
-        self.show_image(path.clone(), cx);
-        // Promote before clearing the old speculative scope. This transfers
-        // the in-flight cache subscription instead of cancelling the render
-        // for the image the user just navigated to.
-        self.replace_render_scope(
-            IMAGE_SCOPE,
-            vec![(path.clone(), current_variant, JobPriority::INTERACTIVE)],
-            cx,
-        );
-        self.schedule_image_prefetch(path, direction, preview_variant, cx);
+        self.show_image_with_prefetch_direction(path, direction, cx);
     }
 
     fn selected_images(&self) -> &[PathBuf] {
@@ -3952,14 +4241,22 @@ impl PictureBrowser {
             self.map_render_generation
                 .store(self.map_render_epoch, Ordering::Release);
             self.map_job = None;
+            self.clear_render_scope(MAP_CARD_SCOPE);
         }
-        let metadata_complete = self.recursive_grid.as_ref().is_some_and(|recursive| {
-            recursive.root == self.selected
-                && matches!(recursive.status, RecursiveGridStatus::Loaded(_))
-        }) || self
-            .model
-            .loaded(self.selected)
-            .is_some_and(|contents| contents.metadata_status == DirectoryMetadataStatus::Complete);
+        let metadata_complete = if let Some(recursive) = self
+            .recursive_grid
+            .as_ref()
+            .filter(|recursive| recursive.root == self.selected)
+        {
+            matches!(
+                &recursive.status,
+                RecursiveGridStatus::Loaded(images) if images.metadata_complete
+            )
+        } else {
+            self.model.loaded(self.selected).is_some_and(|contents| {
+                contents.metadata_status == DirectoryMetadataStatus::Complete
+            })
+        };
         if mode == DirectoryViewMode::Map
             && metadata_complete
             && self.map_pending_fit == Some(self.selected)
@@ -3969,6 +4266,24 @@ impl PictureBrowser {
         }
         if mode == DirectoryViewMode::Map {
             self.request_map_render(cx);
+            if self.map_card.is_some() {
+                self.request_map_card_thumbnail(cx);
+            }
+        }
+        if mode != DirectoryViewMode::Grid {
+            // Free library grid scopes and thumbnail pins when hidden behind
+            // Map, People, or Import.
+            self.reset_grid_prediction();
+            self.pending_grid_demand = None;
+            for scope in [
+                GRID_SCOPE,
+                NEAR_GRID_SCOPE,
+                IDLE_PREFETCH_SCOPE,
+                FOCUSED_PREFETCH_SCOPE,
+                IMAGE_PREFETCH_SCOPE,
+            ] {
+                self.clear_render_scope(scope);
+            }
         }
         if mode == DirectoryViewMode::People {
             // The triage work queue is the People mode's front surface
@@ -3981,31 +4296,25 @@ impl PictureBrowser {
                 && self.people_special_page.is_none()
             {
                 self.open_people_review_queue(cx);
+            } else if self.people_triage.is_some() {
+                self.refresh_triage_scope(cx);
             } else {
                 self.refresh_people_page(cx);
             }
         } else {
             self.people_query_generation = self.people_query_generation.wrapping_add(1);
             self.people_query_cancelled.store(true, Ordering::Release);
-            self.scheduler.clear_scope(PEOPLE_SCOPE);
+            self.clear_render_scope(PEOPLE_SCOPE);
+            self.clear_render_scope(TRIAGE_SCOPE);
         }
         if mode == DirectoryViewMode::Import {
-            // Free the library grid's scheduling machinery so import
-            // thumbnails own the render workers.
-            self.reset_grid_prediction();
-            self.pending_grid_demand = None;
-            for scope in [
-                GRID_SCOPE,
-                NEAR_GRID_SCOPE,
-                IDLE_PREFETCH_SCOPE,
-                FOCUSED_PREFETCH_SCOPE,
-                IMAGE_PREFETCH_SCOPE,
-            ] {
-                self.scheduler.clear_scope(scope);
-            }
             self.refresh_import_sources(cx);
+            if !self.import_view.photos.is_empty() {
+                self.schedule_directory_thumbnail_pass(cx);
+            }
         } else {
-            self.scheduler.clear_scope(IMPORT_SCOPE);
+            self.clear_render_scope(IMPORT_SCOPE);
+            self.clear_render_scope(IMPORT_IDLE_SCOPE);
             self.import_view.report = None;
             // Leaving Import through the view switcher must stop device
             // work the same way `exit_import_view` does — a running scanner
@@ -4157,8 +4466,21 @@ impl PictureBrowser {
 
     #[cfg(not(test))]
     fn start_people_summary_maintenance(&mut self, cx: &mut Context<Self>) {
-        if self.face_analysis_paused || self.album_move.dialog.is_some() {
-            let timer = cx.background_executor().timer(Duration::from_secs(2));
+        // Defer people_summary rebuilds while face analysis or recognition
+        // refresh is actively mutating the catalog to avoid abort/GC livelock.
+        let analysis_stats = self.face_analysis.stats();
+        let recognition_stats = self.recognition_refresh.stats();
+        let face_pipeline_busy = analysis_stats.running > 0
+            || analysis_stats.queued > 0
+            || recognition_stats.running > 0
+            || recognition_stats.queued > 0;
+        if self.face_analysis_paused || self.album_move.dialog.is_some() || face_pipeline_busy {
+            let delay = if face_pipeline_busy {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(5)
+            };
+            let timer = cx.background_executor().timer(delay);
             cx.spawn(async move |this, cx| {
                 timer.await;
                 this.update(cx, |this, cx| {
@@ -4176,19 +4498,22 @@ impl PictureBrowser {
         cx.spawn(async move |this, cx| {
             let result = status.await;
             this.update(cx, |this, cx| {
+                let mut next_delay = Duration::from_secs(5);
                 if !this.face_analysis_paused && this.album_move.dialog.is_none() {
                     match result {
                         Ok(status) if status.ready_to_enqueue() => {
                             this.people_summary_rebuild
                                 .enqueue(this.settings.root.clone(), 0);
+                            next_delay = Duration::from_secs(3);
                         }
                         Ok(_) => {}
                         Err(error) => {
                             eprintln!("Could not refill People summary maintenance: {error:#}");
+                            next_delay = Duration::from_secs(10);
                         }
                     }
                 }
-                let timer = cx.background_executor().timer(Duration::from_secs(2));
+                let timer = cx.background_executor().timer(next_delay);
                 cx.spawn(async move |this, cx| {
                     timer.await;
                     this.update(cx, |this, cx| {
@@ -4259,25 +4584,95 @@ impl PictureBrowser {
     #[cfg(test)]
     fn schedule_face_analysis_refill(&mut self, _: Duration, _: &mut Context<Self>) {}
 
+    #[cfg(test)]
+    fn schedule_face_analysis_refill_inner(
+        &mut self,
+        _: Duration,
+        force: bool,
+        _: &mut Context<Self>,
+    ) {
+        if force {
+            self.face_analysis_refill_epoch = self.face_analysis_refill_epoch.wrapping_add(1);
+        }
+    }
+
     #[cfg(not(test))]
     fn schedule_face_analysis_refill(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        if self.face_analysis_paused || self.face_analysis_refill_scheduled {
+        self.schedule_face_analysis_refill_inner(delay, false, cx);
+    }
+
+    #[cfg(not(test))]
+    fn schedule_face_analysis_refill_inner(
+        &mut self,
+        delay: Duration,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.face_analysis_paused || (!force && self.face_analysis_refill_scheduled) {
             return;
         }
+        // Low-water-mark check: if enough work is already queued, wait before
+        // querying SQLite again instead of re-fetching and re-enqueuing every 2s.
+        let low_water_mark = (self.settings.face_workers.max(1) * 4).max(16);
+        if self.face_analysis.stats().queued >= low_water_mark {
+            self.face_analysis_refill_epoch = self.face_analysis_refill_epoch.wrapping_add(1);
+            let epoch = self.face_analysis_refill_epoch;
+            self.face_analysis_refill_scheduled = true;
+            let timer = cx
+                .background_executor()
+                .timer(delay.max(Duration::from_secs(2)));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                this.update(cx, |this, cx| {
+                    if this.face_analysis_refill_epoch != epoch {
+                        return;
+                    }
+                    this.face_analysis_refill_scheduled = false;
+                    if !this.face_analysis_paused {
+                        // Dispatch immediately if the queue has drained below
+                        // the low-water mark instead of sleeping a second 2s.
+                        this.schedule_face_analysis_refill_inner(Duration::ZERO, false, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        self.face_analysis_refill_epoch = self.face_analysis_refill_epoch.wrapping_add(1);
+        let epoch = self.face_analysis_refill_epoch;
         self.face_analysis_refill_scheduled = true;
-        let root = self.settings.root.clone();
-        let preferred_subtree = self.model.node(self.selected).path.clone();
-        let recent_assets = self.recent_face_assets.iter().cloned().collect::<Vec<_>>();
-        let maintenance_driver = self.maintenance_driver.clone();
-        let executor = cx.background_executor().clone();
-        let timer_executor = executor.clone();
-        let refill = executor.spawn(async move {
-            timer_executor.timer(delay).await;
-            maintenance_driver.refill(&root, &preferred_subtree, &recent_assets)
-        });
+        let timer = cx.background_executor().timer(delay);
         cx.spawn(async move |this, cx| {
+            timer.await;
+            let request = this
+                .update(cx, |this, cx| {
+                    if this.face_analysis_refill_epoch != epoch {
+                        return None;
+                    }
+                    if this.face_analysis_paused {
+                        this.face_analysis_refill_scheduled = false;
+                        return None;
+                    }
+                    let root = this.settings.root.clone();
+                    let preferred_subtree = this.model.node(this.selected).path.clone();
+                    let recent_assets = this.recent_face_assets.iter().cloned().collect::<Vec<_>>();
+                    let maintenance_driver = this.maintenance_driver.clone();
+                    let executor = cx.background_executor().clone();
+                    Some(executor.spawn(async move {
+                        maintenance_driver.refill(&root, &preferred_subtree, &recent_assets)
+                    }))
+                })
+                .ok()
+                .flatten();
+            let Some(refill) = request else {
+                return Ok::<_, anyhow::Error>(());
+            };
             let result = refill.await;
             this.update(cx, |this, cx| {
+                if this.face_analysis_refill_epoch != epoch {
+                    return;
+                }
                 this.face_analysis_refill_scheduled = false;
                 match result {
                     Ok((jobs, next_wake)) if !this.face_analysis_paused => {
@@ -4323,7 +4718,7 @@ impl PictureBrowser {
         self.people_query_cancelled = Arc::new(AtomicBool::new(false));
         self.people_rendered_face_indices.clear();
         self.people_rendered_overview_indices.clear();
-        self.scheduler.clear_scope(PEOPLE_SCOPE);
+        self.clear_render_scope(PEOPLE_SCOPE);
         let generation = self.people_query_generation;
         let cancelled = self.people_query_cancelled.clone();
         let root = self.settings.root.clone();
@@ -4333,23 +4728,56 @@ impl PictureBrowser {
         let selected_person = self.selected_person;
         let special_page = self.people_special_page;
         let sort = self.people_sort;
+        let search_query = self.people_search.trim().to_owned();
         let representative_offsets = self.people_representative_offsets.clone();
         if selected_person.is_some() || special_page.is_some() {
             self.people_face_selection.clear();
             self.people_faces = PeoplePageLoad::Loading;
+            if special_page != Some(PeopleSpecialPage::Unnamed) {
+                self.people_unnamed_clusters.clear();
+            } else {
+                let cluster_root = root.clone();
+                let cluster_subtree = subtree.clone();
+                let clusters_task = cx.background_executor().spawn(async move {
+                    catalog::people::list_unnamed_face_clusters(
+                        &cluster_root,
+                        cluster_subtree.as_deref(),
+                        2,
+                        24,
+                    )
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = clusters_task.await;
+                    this.update(cx, |this, cx| {
+                        if generation == this.people_query_generation
+                            && this.people_special_page == Some(PeopleSpecialPage::Unnamed)
+                        {
+                            this.people_unnamed_clusters = result.unwrap_or_default();
+                            this.refresh_people_render_demand(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
         } else {
             self.people_overview = PeoplePageLoad::Loading;
             self.people_diagnostics = None;
+            self.people_unnamed_clusters.clear();
             let diagnostics_root = root.clone();
-            let diagnostics = cx
-                .background_executor()
-                .spawn(async move { catalog::people::diagnostics(&diagnostics_root) });
+            let diagnostics = cx.background_executor().spawn(async move {
+                let diag = catalog::people::diagnostics(&diagnostics_root);
+                let missing = catalog::people::count_missing_assets(&diagnostics_root).unwrap_or(0);
+                (diag, missing)
+            });
             cx.spawn(async move |this, cx| {
-                let result = diagnostics.await;
+                let (result, missing) = diagnostics.await;
                 this.update(cx, |this, cx| {
                     if generation == this.people_query_generation
                         && this.directory_view_mode == DirectoryViewMode::People
                     {
+                        this.people_missing_assets_count = missing;
                         this.people_diagnostics = Some(result.map(Arc::new).map_err(|error| {
                             Arc::from(format!("Could not load People diagnostics: {error:#}"))
                         }));
@@ -4360,7 +4788,7 @@ impl PictureBrowser {
             })
             .detach();
         }
-        self.scheduler.clear_scope(PEOPLE_SCOPE);
+        self.clear_render_scope(PEOPLE_SCOPE);
         let foreground = self.maintenance_admission.begin_foreground_activity();
         let query = cx.background_executor().spawn(async move {
             let _foreground = foreground;
@@ -4393,12 +4821,21 @@ impl PictureBrowser {
                             cancelled.clone(),
                         )
                     }
+                    PeopleSpecialPage::Ignored => {
+                        catalog::people::list_ignored_faces_page_cancellable(
+                            &root,
+                            subtree.as_deref(),
+                            offset,
+                            30,
+                            cancelled.clone(),
+                        )
+                    }
                 }
                 .map(EitherPeoplePage::Faces)
             } else {
                 selected_person.map_or_else(
                     || {
-                        catalog::people::list_people_page_sorted_cancellable(
+                        let mut page = catalog::people::list_people_page_sorted_cancellable(
                             &root,
                             subtree.as_deref(),
                             sort,
@@ -4406,8 +4843,15 @@ impl PictureBrowser {
                             30,
                             representative_offsets.clone(),
                             cancelled.clone(),
-                        )
-                        .map(EitherPeoplePage::Overview)
+                        )?;
+                        if !search_query.is_empty() {
+                            let matches =
+                                catalog::people::search_people_by_name(&root, &search_query, 100)?;
+                            page.total = matches.len() as u64;
+                            page.offset = 0;
+                            page.items = matches;
+                        }
+                        Ok(EitherPeoplePage::Overview(page))
                     },
                     |person_id| {
                         catalog::people::list_person_faces_page_cancellable(
@@ -4459,7 +4903,9 @@ impl PictureBrowser {
                     }
                 }
                 this.refresh_people_render_demand(cx);
-                this.people_restore_grid_focus = true;
+                if this.selected_person.is_some() || this.people_special_page.is_some() {
+                    this.people_restore_grid_focus = true;
+                }
                 cx.notify();
             })?;
             Ok::<_, anyhow::Error>(())
@@ -4504,34 +4950,51 @@ impl PictureBrowser {
 
     fn refresh_people_render_demand(&mut self, cx: &mut Context<Self>) {
         if self.directory_view_mode != DirectoryViewMode::People {
-            self.scheduler.clear_scope(PEOPLE_SCOPE);
+            self.clear_render_scope(PEOPLE_SCOPE);
             return;
         }
         let requests = if self.selected_person.is_some() || self.people_special_page.is_some() {
-            let PeoplePageLoad::Loaded(page) = &self.people_faces else {
-                self.scheduler.clear_scope(PEOPLE_SCOPE);
+            let mut list: Vec<(PathBuf, RenderVariant, JobPriority)> =
+                if let PeoplePageLoad::Loaded(page) = &self.people_faces {
+                    page.items
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| self.people_rendered_face_indices.contains(index))
+                        .map(|(_, face)| {
+                            let key = PeopleFaceKey {
+                                face_id: face.face_id,
+                                person_id: face.person_id,
+                            };
+                            let variant = if self.people_face_uses_context(key) {
+                                RenderVariant::face_context(320)
+                            } else {
+                                RenderVariant::face_crop(face.face_id, face.bounds, 320)
+                            };
+                            (face.path.clone(), variant, JobPriority::visible(0))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if self.people_special_page == Some(PeopleSpecialPage::Unnamed) {
+                for cluster in self.people_unnamed_clusters.iter().take(6) {
+                    if let Some(rep) = cluster.faces.first() {
+                        list.push((
+                            rep.path.clone(),
+                            RenderVariant::face_crop(rep.face_id, rep.bounds, 128),
+                            JobPriority::visible(0),
+                        ));
+                    }
+                }
+            }
+            if list.is_empty() && !matches!(self.people_faces, PeoplePageLoad::Loaded(_)) {
+                self.clear_render_scope(PEOPLE_SCOPE);
                 return;
-            };
-            page.items
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| self.people_rendered_face_indices.contains(index))
-                .map(|(_, face)| {
-                    let key = PeopleFaceKey {
-                        face_id: face.face_id,
-                        person_id: face.person_id,
-                    };
-                    let variant = if self.people_face_uses_context(key) {
-                        RenderVariant::face_context(320)
-                    } else {
-                        RenderVariant::face_crop(face.face_id, face.bounds, 320)
-                    };
-                    (face.path.clone(), variant, JobPriority::visible(0))
-                })
-                .collect()
+            }
+            list
         } else {
             let PeoplePageLoad::Loaded(page) = &self.people_overview else {
-                self.scheduler.clear_scope(PEOPLE_SCOPE);
+                self.clear_render_scope(PEOPLE_SCOPE);
                 return;
             };
             let visible = page
@@ -5132,6 +5595,8 @@ impl PictureBrowser {
                         this.people_special_page = None;
                         this.set_people_context_default(false, cx);
                         this.people_page = 0;
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
                         this.refresh_people_page(cx);
                     }
                     accessibility::PeopleAccessibilityAction::PreviousPage
@@ -5195,12 +5660,16 @@ impl PictureBrowser {
                         this.selected_person = None;
                         this.people_special_page = Some(PeopleSpecialPage::Review);
                         this.people_page = 0;
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
                         this.refresh_people_page(cx);
                     }
                     accessibility::PeopleAccessibilityAction::OpenUnnamedFaces => {
                         this.selected_person = None;
                         this.people_special_page = Some(PeopleSpecialPage::Unnamed);
                         this.people_page = 0;
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
                         this.refresh_people_page(cx);
                     }
                     accessibility::PeopleAccessibilityAction::UseWholeLibrary(value) => {
@@ -5470,18 +5939,48 @@ impl PictureBrowser {
         self.people_operation_input = None;
         self.people_operation_targets.clear();
         self.people_merge_preview = None;
+        self.people_target_search.clear();
+        let search_input = ui::new_input_state(window, cx, "Search target person…", "", true);
+        let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value().to_string();
+                if this.people_target_search != query {
+                    this.people_target_search = query;
+                    this.load_people_operation_target_page(0, cx);
+                }
+            }
+        });
+        self.people_operation_focus = search_input.focus_handle(cx);
+        search_input.update(cx, |state, cx| state.focus(window, cx));
+        self.people_target_search_input = Some((search_input, search_sub));
         self.people_operation_target_cancelled
             .store(true, Ordering::Release);
         self.people_operation_target_cancelled = Arc::new(AtomicBool::new(false));
         self.people_operation_target_page = 0;
         self.people_operation_target_total = 0;
-        self.people_operation_focus = cx.focus_handle();
         self.people_operation_dialog = Some(PeopleOperationDialog::Target {
             operation,
             target_person_id: None,
         });
-        self.people_operation_focus.focus(window, cx);
         self.load_people_operation_target_page(0, cx);
+    }
+
+    fn open_people_delete_dialog(
+        &mut self,
+        person_id: i64,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.people_operation_status = None;
+        self.people_operation_input = None;
+        self.people_target_search_input = None;
+        self.people_merge_preview = None;
+        self.people_operation_focus = cx.focus_handle();
+        self.people_operation_dialog =
+            Some(PeopleOperationDialog::DeletePerson { person_id, name });
+        self.people_operation_focus.focus(window, cx);
+        cx.notify();
     }
 
     fn load_people_operation_target_page(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -5495,10 +5994,24 @@ impl PictureBrowser {
         self.people_operation_target_loading = true;
         self.people_operation_status = None;
         let root = self.settings.root.clone();
+        let search = self.people_target_search.trim().to_owned();
         let scope =
             (!self.people_whole_library).then(|| self.model.node(self.selected).path.to_path_buf());
         const TARGET_PAGE_SIZE: usize = 100;
         let work = cx.background_executor().spawn(async move {
+            if !search.is_empty() {
+                let items = catalog::people::search_people_by_name(&root, &search, 100)?;
+                let total = items.len() as u64;
+                return Ok(catalog::people::PersonPage {
+                    items,
+                    total,
+                    offset: 0,
+                    unnamed_faces: 0,
+                    review_faces: 0,
+                    analysis_pending: 0,
+                    analysis_errors: 0,
+                });
+            }
             catalog::people::list_people_page_sorted_cancellable(
                 &root,
                 scope.as_deref(),
@@ -5637,6 +6150,8 @@ impl PictureBrowser {
             .store(true, Ordering::Release);
         self.people_operation_dialog = None;
         self.people_operation_input = None;
+        self.people_target_search_input = None;
+        self.people_target_search.clear();
         self.people_merge_preview = None;
         self.people_restore_grid_focus = true;
     }
@@ -5670,6 +6185,35 @@ impl PictureBrowser {
         }
         self.people_operation_pending = true;
         self.people_operation_status = None;
+        let preserve_page = matches!(
+            &dialog,
+            PeopleOperationDialog::Target {
+                operation: PeopleTargetOperation::Assign { .. },
+                ..
+            }
+        );
+        let preserve_selected_person = matches!(
+            &dialog,
+            PeopleOperationDialog::Target {
+                operation: PeopleTargetOperation::Move { .. },
+                ..
+            }
+        );
+        let assigned_from_triage_face = if self.people_triage.is_some() {
+            match &dialog {
+                PeopleOperationDialog::Target {
+                    operation: PeopleTargetOperation::Assign { face_ids },
+                    ..
+                }
+                | PeopleOperationDialog::Name {
+                    operation: PeopleNameOperation::Create { face_ids },
+                    ..
+                } => face_ids.first().copied(),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let root = self.settings.root.clone();
         let foreground = self.maintenance_admission.begin_foreground_activity();
         let work = cx.background_executor().spawn(async move {
@@ -5722,6 +6266,10 @@ impl PictureBrowser {
                         }
                     }
                 }
+                PeopleOperationDialog::DeletePerson { person_id, name } => {
+                    catalog::people::delete_person(&root, person_id)?;
+                    Ok((format!("Deleted {name}"), None))
+                }
             };
             result
         });
@@ -5733,18 +6281,47 @@ impl PictureBrowser {
                     Ok((message, selected)) => {
                         this.people_operation_dialog = None;
                         this.people_operation_input = None;
+                        this.people_target_search_input = None;
+                        this.people_target_search.clear();
                         this.people_operation_status = Some(Arc::from(message));
                         this.people_face_selection.clear();
-                        if let Some((person_id, name)) = selected {
-                            this.selected_person = Some(person_id);
-                            this.selected_person_name = Some(name);
-                            this.people_special_page = None;
-                        } else if this.selected_person.is_some() {
-                            this.selected_person = None;
-                            this.selected_person_name = None;
+                        if let Some(triage_face_id) = assigned_from_triage_face
+                            && let Some(triage) = &mut this.people_triage
+                        {
+                            triage
+                                .decisions
+                                .insert(triage_face_id, PeopleDecision::Confirm);
+                            if triage
+                                .current()
+                                .is_some_and(|f| f.face_id == triage_face_id)
+                            {
+                                let pid = triage.faces[triage.cursor].person_id;
+                                for entry in &mut triage.switcher {
+                                    if entry.person_id == pid {
+                                        entry.suggested = entry.suggested.saturating_sub(1);
+                                    }
+                                }
+                                triage.cursor += 1;
+                            }
+                            this.refresh_triage_scope(cx);
+                        } else if matches!(this.main_view, MainView::Image(_)) {
+                            this.refresh_viewer_faces(cx);
+                        } else {
+                            if let Some((person_id, name)) = selected {
+                                this.selected_person = Some(person_id);
+                                this.selected_person_name = Some(name);
+                                this.people_special_page = None;
+                            } else if this.selected_person.is_some() && !preserve_selected_person {
+                                this.selected_person = None;
+                                this.selected_person_name = None;
+                            }
+                            if !preserve_page {
+                                this.people_page = 0;
+                            }
+                            this.refresh_people_page(cx);
                         }
-                        this.people_page = 0;
-                        this.refresh_people_page(cx);
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
                     }
                     Err(error) => {
                         this.people_operation_status =
@@ -6053,6 +6630,13 @@ impl PictureBrowser {
                     return;
                 } else if failed.is_empty() {
                     this.people_decision_error = None;
+                    if this.pending_people_decisions.is_empty()
+                        && this.people_triage.as_ref().is_some_and(|triage| {
+                            triage.cursor >= triage.faces.len() && triage.has_more_pages()
+                        })
+                    {
+                        this.load_next_triage_page(cx);
+                    }
                 } else {
                     if let Some(triage) = &mut this.people_triage
                         && let Some(earliest_failed) = triage.faces.iter().position(|face| {
@@ -6074,7 +6658,9 @@ impl PictureBrowser {
                     )));
                 }
                 this.refresh_people_render_demand(cx);
-                this.people_restore_grid_focus = true;
+                if this.selected_person.is_some() || this.people_special_page.is_some() {
+                    this.people_restore_grid_focus = true;
+                }
                 cx.notify();
             })?;
             Ok::<_, anyhow::Error>(())
@@ -6118,6 +6704,9 @@ impl PictureBrowser {
                                 TriageQueueSource::ReviewQueue
                             };
                             this.begin_people_triage(person_id, person_name, source, cx);
+                        }
+                        if this.viewer_show_faces {
+                            this.refresh_viewer_faces(cx);
                         }
                         this.refresh_people_page(cx);
                     }
@@ -6272,7 +6861,41 @@ impl PictureBrowser {
                                         .overflow_hidden()
                                         .child(image),
                                 )
-                                .child(div().text_lg().child(person.name.clone()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_lg()
+                                                .child(person.name.clone()),
+                                        )
+                                        .child({
+                                            let manage_name = person.name.clone();
+                                            ui::button(
+                                                SharedString::from(format!(
+                                                    "person-card-manage-{person_id}"
+                                                )),
+                                                "Manage",
+                                                ui::ButtonVariant::Subtle,
+                                            )
+                                            .flex_none()
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_person_manage(
+                                                        person_id,
+                                                        manage_name.clone(),
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                        }),
+                                )
                                 .child(format!(
                                     "{} confirmed · {} suggestions",
                                     person.confirmed_faces, person.suggested_faces
@@ -6368,6 +6991,7 @@ impl PictureBrowser {
                                         match self.people_special_page {
                                             Some(PeopleSpecialPage::Unnamed) => "Unnamed faces",
                                             Some(PeopleSpecialPage::Review) => "Review queue",
+                                            Some(PeopleSpecialPage::Ignored) => "Ignored faces",
                                             None => "Person",
                                         }
                                     )
@@ -6461,6 +7085,24 @@ impl PictureBrowser {
                                         },
                                     )),
                                 )
+                                .child(
+                                    ui::button(
+                                        "delete-person",
+                                        "Delete",
+                                        ui::ButtonVariant::Danger,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            let name = this
+                                                .selected_person_name
+                                                .clone()
+                                                .unwrap_or_else(|| format!("person {person_id}"));
+                                            this.open_people_delete_dialog(
+                                                person_id, name, window, cx,
+                                            );
+                                        },
+                                    )),
+                                )
                         }))
                         .child(
                             ui::button(
@@ -6512,16 +7154,110 @@ impl PictureBrowser {
                         .child(status.to_string())
                 }))
                 .children(
+                    (self.people_special_page == Some(PeopleSpecialPage::Unnamed)
+                        && !self.people_unnamed_clusters.is_empty())
+                    .then(|| {
+                        div()
+                            .id("unnamed-clusters-strip")
+                            .debug_selector(|| "#unnamed-clusters-strip".to_owned())
+                            .mb_3()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(ui::PANEL_SUNK))
+                            .border_1()
+                            .border_color(rgb(ui::BORDER))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui::TEXT_DIM))
+                                    .child(format!(
+                                        "SIMILAR UNNAMED FACES ({} clusters)",
+                                        self.people_unnamed_clusters.len()
+                                    )),
+                            )
+                            .child(div().flex().flex_wrap().gap_2().children(
+                                self.people_unnamed_clusters.iter().take(6).enumerate().map(
+                                    |(idx, cluster)| {
+                                        let face_ids: Vec<i64> =
+                                            cluster.faces.iter().map(|f| f.face_id).collect();
+                                        let count = face_ids.len();
+                                        let rep_thumb = cluster.faces.first().map(|rep| {
+                                            div()
+                                                .w(px(32.0))
+                                                .h(px(32.0))
+                                                .rounded_sm()
+                                                .overflow_hidden()
+                                                .flex_none()
+                                                .bg(rgb(ui::CANVAS_DEEP))
+                                                .child(people_face_image(
+                                                    &self.thumbnails,
+                                                    &rep.path,
+                                                    self.render_identity_for(&rep.path),
+                                                    RenderVariant::face_crop(
+                                                        rep.face_id,
+                                                        rep.bounds,
+                                                        128,
+                                                    ),
+                                                    None,
+                                                ))
+                                        });
+                                        div()
+                                            .id(("unnamed-cluster-card", idx))
+                                            .debug_selector(move || {
+                                                format!("#unnamed-cluster-card-{idx}")
+                                            })
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_sm()
+                                            .bg(rgb(ui::DEFAULT_SURFACE))
+                                            .border_1()
+                                            .border_color(rgb(ui::BORDER))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .children(rep_thumb)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(ui::TEXT))
+                                                    .child(format!("{count} similar faces")),
+                                            )
+                                            .child(
+                                                ui::button(
+                                                    SharedString::from(format!(
+                                                        "name-unnamed-cluster-{idx}"
+                                                    )),
+                                                    "Name cluster…",
+                                                    ui::ButtonVariant::Primary,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_people_name_dialog(
+                                                            PeopleNameOperation::Create {
+                                                                face_ids: face_ids.clone(),
+                                                            },
+                                                            String::new(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                    },
+                                ),
+                            ))
+                    }),
+                )
+                .children(
                     (selected_count > 0).then(|| {
                         people_selection_toolbar(selected_count, self.selected_person, cx)
                     }),
                 )
                 .child(div().flex_1().overflow_hidden().child(content))
-                .children(
-                    self.people_operation_dialog
-                        .as_ref()
-                        .map(|dialog| people_operation_dialog(self, dialog, cx)),
-                )
                 .into_any_element();
         }
 
@@ -6633,7 +7369,9 @@ impl PictureBrowser {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .gap_y_2()
                     .mb_4()
                     .child(
                         ui::segmented_track("people-scope-switcher")
@@ -6695,6 +7433,39 @@ impl PictureBrowser {
                             this.refresh_people_page(cx);
                         })),
                     )
+                    .child(div().ml_3().w(px(200.0)).child(ui::input_field_cleanable(
+                        "people-search-input",
+                        &self.people_search_input,
+                    )))
+                    .child(
+                        ui::button(
+                            "people-open-ignored",
+                            "Ignored faces",
+                            ui::ButtonVariant::Subtle,
+                        )
+                        .ml_2()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_person = None;
+                            this.selected_person_name = None;
+                            this.people_special_page = Some(PeopleSpecialPage::Ignored);
+                            this.people_page = 0;
+                            this.refresh_people_page(cx);
+                        })),
+                    )
+                    .when(self.people_missing_assets_count > 0, |row| {
+                        let missing = self.people_missing_assets_count;
+                        row.child(
+                            ui::button(
+                                "people-purge-missing",
+                                format!("Purge {missing} missing"),
+                                ui::ButtonVariant::Danger,
+                            )
+                            .ml_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.purge_missing_people_assets(cx);
+                            })),
+                        )
+                    })
                     .child(
                         div()
                             .ml_3()
@@ -6718,6 +7489,9 @@ impl PictureBrowser {
                                 "Pause analysis"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.settings.face_workers == 0 {
+                                    return;
+                                }
                                 this.face_analysis_paused = !this.face_analysis_paused;
                                 this.face_analysis.set_paused(this.face_analysis_paused);
                                 this.recognition_refresh
@@ -6730,6 +7504,9 @@ impl PictureBrowser {
                                 cx.notify();
                             }))
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                if this.settings.face_workers == 0 {
+                                    return;
+                                }
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                     this.face_analysis_paused = !this.face_analysis_paused;
                                     this.face_analysis.set_paused(this.face_analysis_paused);
@@ -6772,7 +7549,7 @@ impl PictureBrowser {
         });
         self.map_pending_fit = Some(node);
         self.map_card = None;
-        self.scheduler.clear_scope(MAP_CARD_SCOPE);
+        self.clear_render_scope(MAP_CARD_SCOPE);
         self.reset_grid_prediction();
         if let MainView::Dir(_, selection) = &mut self.main_view {
             *selection = ImageSelection::default();
@@ -6786,8 +7563,13 @@ impl PictureBrowser {
         let pair_preference = self.pair_preference;
         let hidden = self.hidden_subtrees.clone();
         let task_cancelled = cancelled.clone();
+        // Hold a foreground activity while walking the selected subtree so
+        // whole-library maintenance (Face Inventory / Face Analysis) yields
+        // immediately instead of starving this user-initiated grid load.
+        let foreground = self.maintenance_admission.begin_foreground_activity();
         let loading = cx.background_executor().spawn(async move {
-            collect_recursive_images(
+            let _foreground = foreground;
+            collect_recursive_images_cached(
                 &scanner,
                 &metadata_loader,
                 root,
@@ -6798,8 +7580,61 @@ impl PictureBrowser {
         });
         cx.spawn(async move |this, cx| {
             let result = loading.await;
+            let missing_for_enrichment = this
+                .update(cx, |this, cx| {
+                    this.work.finish(work);
+                    let is_active = this.recursive_grid.as_ref().is_some_and(|active| {
+                        active.root == node && Arc::ptr_eq(&active.cancelled, &cancelled)
+                    });
+                    if !is_active || cancelled.load(Ordering::Acquire) {
+                        cx.notify();
+                        return None;
+                    }
+                    let mut missing_metadata = Vec::new();
+                    if let Some(active) = &mut this.recursive_grid {
+                        active.status = match result {
+                            Ok((images, missing)) => {
+                                this.thumbnail_companions.extend(images.companions.clone());
+                                missing_metadata = missing;
+                                RecursiveGridStatus::Loaded(images)
+                            }
+                            Err(error) => RecursiveGridStatus::Error(error.to_string().into()),
+                        };
+                    }
+                    if this.directory_view_mode == DirectoryViewMode::Map
+                        && this.map_pending_fit == Some(node)
+                    {
+                        if missing_metadata.is_empty() {
+                            this.fit_map_to_selected_images();
+                            this.map_pending_fit = None;
+                        }
+                        this.request_map_render(cx);
+                    }
+                    this.reset_grid_prediction();
+                    cx.notify();
+                    if missing_metadata.is_empty() {
+                        None
+                    } else {
+                        let enrich_work = this.work.start(format!(
+                            "Reading metadata for {} images…",
+                            missing_metadata.len()
+                        ));
+                        Some((enrich_work, this.metadata_loader.clone(), missing_metadata))
+                    }
+                })
+                .ok()
+                .flatten();
+
+            let Some((enrich_work, loader, missing_metadata)) = missing_for_enrichment else {
+                return;
+            };
+            let enrich_cancelled = cancelled.clone();
+            let enriched = cx
+                .background_executor()
+                .spawn(async move { loader.load_directory(missing_metadata, enrich_cancelled) })
+                .await;
             this.update(cx, |this, cx| {
-                this.work.finish(work);
+                this.work.finish(enrich_work);
                 let is_active = this.recursive_grid.as_ref().is_some_and(|active| {
                     active.root == node && Arc::ptr_eq(&active.cancelled, &cancelled)
                 });
@@ -6807,23 +7642,57 @@ impl PictureBrowser {
                     cx.notify();
                     return;
                 }
-                if let Some(active) = &mut this.recursive_grid {
-                    active.status = match result {
-                        Ok(images) => {
-                            this.thumbnail_companions.extend(images.companions.clone());
-                            RecursiveGridStatus::Loaded(images)
-                        }
-                        Err(error) => RecursiveGridStatus::Error(error.to_string().into()),
-                    };
-                }
-                if this.directory_view_mode == DirectoryViewMode::Map
-                    && this.map_pending_fit == Some(node)
+                if let Some(RecursiveGridState {
+                    status: RecursiveGridStatus::Loaded(images),
+                    ..
+                }) = &mut this.recursive_grid
                 {
-                    this.fit_map_to_selected_images();
-                    this.map_pending_fit = None;
+                    let mut capture_times_by_path: HashMap<PathBuf, Option<std::time::SystemTime>> =
+                        HashMap::new();
+                    for entry in enriched {
+                        if let Some(coordinate) = entry.coordinate {
+                            images.coordinates.insert(entry.path.clone(), coordinate);
+                        }
+                        if let Some(time) = entry.capture_time.or(entry.fallback_time) {
+                            images.capture_times.insert(entry.path.clone(), time);
+                        }
+                        capture_times_by_path.insert(entry.path, entry.capture_time);
+                    }
+                    // Compute the full capture-time order now that uncached
+                    // EXIF/XMP is loaded; if it differs from the initial
+                    // cached/mtime order, expose the same "Order by capture
+                    // time" header offer used by single directories.
+                    let mut ordering: Vec<metadata::ImageOrderingMetadata> = images
+                        .paths
+                        .iter()
+                        .map(|path| {
+                            let capture_time = capture_times_by_path
+                                .get(path)
+                                .copied()
+                                .unwrap_or_else(|| images.capture_times.get(path).copied());
+                            let fallback_time = images.capture_times.get(path).copied();
+                            metadata::ImageOrderingMetadata {
+                                path: path.clone(),
+                                capture_time,
+                                fallback_time,
+                                coordinate: images.coordinates.get(path).copied(),
+                            }
+                        })
+                        .collect();
+                    discovery::sort_metadata(&mut ordering);
+                    let ordered_paths: Vec<PathBuf> =
+                        ordering.into_iter().map(|entry| entry.path).collect();
+                    images.pending_capture_order =
+                        (ordered_paths != images.paths).then_some(ordered_paths);
+                    images.metadata_complete = true;
+                }
+                if this.directory_view_mode == DirectoryViewMode::Map {
+                    if this.map_pending_fit == Some(node) {
+                        this.fit_map_to_selected_images();
+                        this.map_pending_fit = None;
+                    }
                     this.request_map_render(cx);
                 }
-                this.reset_grid_prediction();
                 cx.notify();
             })
             .ok();
@@ -6840,7 +7709,7 @@ impl PictureBrowser {
             self.map_fit_node = None;
             self.map_pending_fit = None;
             self.map_card = None;
-            self.scheduler.clear_scope(MAP_CARD_SCOPE);
+            self.clear_render_scope(MAP_CARD_SCOPE);
             if self.directory_view_mode == DirectoryViewMode::Map {
                 self.fit_map_to_selected_images();
                 self.request_map_render(cx);
@@ -7437,7 +8306,7 @@ impl PictureBrowser {
                             this.reset_grid_prediction();
                         }
                         this.map_card = None;
-                        this.scheduler.clear_scope(MAP_CARD_SCOPE);
+                        this.clear_render_scope(MAP_CARD_SCOPE);
                         this.hidden_subtrees = desired;
                         this.rebuild_visible();
                         if restart_recursive {
@@ -7570,15 +8439,36 @@ impl PictureBrowser {
                     self.decide_triage_current(PeopleDecision::NotFace, cx);
                     return;
                 }
+                "c" => {
+                    self.toggle_triage_context(cx);
+                    return;
+                }
+                "o" => {
+                    self.open_triage_current_photo(cx);
+                    return;
+                }
+                "a" => {
+                    self.open_triage_assign_dialog(window, cx);
+                    return;
+                }
                 _ => {}
             }
+        }
+        if keystroke.key == "f" && !modal_open && matches!(self.main_view, MainView::Image(_)) {
+            self.toggle_viewer_faces(&ToggleViewerFaces, window, cx);
+            return;
         }
         if keystroke.key == "d" && !modal_open {
             self.toggle_developed(&ToggleDeveloped, window, cx);
         }
     }
 
-    fn toggle_developed(&mut self, _: &ToggleDeveloped, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_developed(
+        &mut self,
+        _: &ToggleDeveloped,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A move card is modal: a shortcut behind it does nothing.
         if self.album_move.dialog.is_some() {
             return;
@@ -7587,6 +8477,23 @@ impl PictureBrowser {
             return;
         }
         self.developed = !self.developed;
+        self.prefetch_preview_variant = Self::raw_preview_variant(window, cx);
+        self.reset_grid_prediction();
+        if let MainView::Image(state) = &self.main_view {
+            let path = state.path.clone();
+            let preview_variant = self.prefetch_preview_variant;
+            let variant = if state.zoom == ZoomLevel::FitWindow && formats::is_raw(&path) {
+                preview_variant
+            } else {
+                RenderVariant::Full
+            };
+            self.replace_render_scope(
+                IMAGE_SCOPE,
+                vec![(path.clone(), variant, JobPriority::INTERACTIVE)],
+                cx,
+            );
+            self.schedule_image_prefetch(path, 0, preview_variant, cx);
+        }
         if self.map_card.is_some()
             && self.directory_view_mode == DirectoryViewMode::Map
             && matches!(self.main_view, MainView::Dir(_, _))
@@ -7826,7 +8733,7 @@ impl PictureBrowser {
         }
         self.recursive_grid = None;
         self.people_triage = None;
-        self.scheduler.clear_scope(TRIAGE_SCOPE);
+        self.clear_render_scope(TRIAGE_SCOPE);
         self.person_grid_generation = self.person_grid_generation.wrapping_add(1);
         self.person_grid_cancelled.store(true, Ordering::Release);
         self.person_grid_cancelled = Arc::new(AtomicBool::new(false));
@@ -7891,6 +8798,8 @@ impl PictureBrowser {
                             coordinates,
                             capture_times,
                             companions: HashMap::new(),
+                            metadata_complete: true,
+                            pending_capture_order: None,
                         }
                     });
                     Ok(images.await)
@@ -7924,6 +8833,256 @@ impl PictureBrowser {
         self.grid_selection_mode = GridSelectionMode::Default;
         self.viewer_paths = None;
         cx.notify();
+    }
+
+    /// Opens the per-person management view (rename, merge, delete, confirmed &
+    /// suggested faces) from People Overview, person-filtered grid, or triage.
+    fn open_person_manage(&mut self, person_id: i64, name: String, cx: &mut Context<Self>) {
+        self.person_grid_generation = self.person_grid_generation.wrapping_add(1);
+        self.person_grid_cancelled.store(true, Ordering::Release);
+        self.person_grid = None;
+        self.reset_grid_prediction();
+        self.pending_grid_demand = None;
+        for scope in [
+            GRID_SCOPE,
+            NEAR_GRID_SCOPE,
+            IDLE_PREFETCH_SCOPE,
+            FOCUSED_PREFETCH_SCOPE,
+            IMAGE_PREFETCH_SCOPE,
+            MAP_CARD_SCOPE,
+            TRIAGE_SCOPE,
+        ] {
+            self.clear_render_scope(scope);
+        }
+        self.people_triage_generation = self.people_triage_generation.wrapping_add(1);
+        self.people_triage_cancelled.store(true, Ordering::Release);
+        self.people_triage = None;
+        self.directory_view_mode = DirectoryViewMode::People;
+        self.selected_person = Some(person_id);
+        self.selected_person_name = Some(name);
+        self.people_special_page = None;
+        self.people_page = 0;
+        self.refresh_people_page(cx);
+        cx.notify();
+    }
+
+    fn restore_ignored_face(&mut self, face_id: i64, cx: &mut Context<Self>) {
+        let root = self.settings.root.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { catalog::people::restore_ignored_faces(&root, &[face_id]) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
+                        this.refresh_people_page(cx);
+                        if this.viewer_show_faces {
+                            this.refresh_viewer_faces(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.people_operation_status =
+                            Some(Arc::from(format!("Could not restore face: {error:#}")));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn purge_missing_people_assets(&mut self, cx: &mut Context<Self>) {
+        let root = self.settings.root.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { catalog::people::purge_missing_assets(&root) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(purged) => {
+                        this.people_missing_assets_count = 0;
+                        this.recognition_refresh
+                            .enqueue(this.settings.root.clone(), 0);
+                        this.refresh_people_page(cx);
+                        if purged > 0 {
+                            this.settings_status = Some(format!(
+                                "Purged {purged} missing photo{} from catalog.",
+                                if purged == 1 { "" } else { "s" }
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        this.people_operation_status = Some(Arc::from(format!(
+                            "Could not purge missing photos: {error:#}"
+                        )));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_viewer_faces(
+        &mut self,
+        _: &ToggleViewerFaces,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.main_view, MainView::Image(_)) || self.has_active_overlay() {
+            return;
+        }
+        self.viewer_show_faces = !self.viewer_show_faces;
+        if self.viewer_show_faces {
+            self.refresh_viewer_faces(cx);
+        } else {
+            self.viewer_draw_face_mode = false;
+            self.viewer_draw_start = None;
+            self.viewer_draw_current = None;
+        }
+        cx.notify();
+    }
+
+    fn refresh_viewer_faces(&mut self, cx: &mut Context<Self>) {
+        let MainView::Image(state) = &self.main_view else {
+            return;
+        };
+        let path = state.path.clone();
+        let root = self.settings.root.clone();
+        self.viewer_faces_generation = self.viewer_faces_generation.wrapping_add(1);
+        let generation = self.viewer_faces_generation;
+        self.viewer_faces_path = Some(path.clone());
+        let work = cx
+            .background_executor()
+            .spawn(async move { catalog::people::list_asset_faces(&root, &path) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                if this.viewer_faces_generation != generation {
+                    return;
+                }
+                if let Ok(faces) = result {
+                    this.viewer_faces = faces;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_viewer_draw_face_mode(&mut self, cx: &mut Context<Self>) {
+        let MainView::Image(state) = &mut self.main_view else {
+            return;
+        };
+        self.viewer_draw_face_mode = !self.viewer_draw_face_mode;
+        self.viewer_draw_start = None;
+        self.viewer_draw_current = None;
+        if self.viewer_draw_face_mode {
+            state.zoom = ZoomLevel::FitWindow;
+            state.pan = (0.0, 0.0);
+            self.viewer_show_faces = true;
+            self.refresh_viewer_faces(cx);
+        }
+        cx.notify();
+    }
+
+    fn finish_viewer_draw_face(
+        &mut self,
+        start: [f32; 2],
+        end: [f32; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(img_bounds) = self.viewer_image_bounds.get() else {
+            return;
+        };
+        let width = f32::from(img_bounds.size.width);
+        let height = f32::from(img_bounds.size.height);
+        if width <= 1.0 || height <= 1.0 {
+            return;
+        }
+        let origin_x = f32::from(img_bounds.origin.x);
+        let origin_y = f32::from(img_bounds.origin.y);
+        let x0 = ((start[0].min(end[0]) - origin_x) / width).clamp(0.0, 1.0);
+        let y0 = ((start[1].min(end[1]) - origin_y) / height).clamp(0.0, 1.0);
+        let x1 = ((start[0].max(end[0]) - origin_x) / width).clamp(0.0, 1.0);
+        let y1 = ((start[1].max(end[1]) - origin_y) / height).clamp(0.0, 1.0);
+        if (x1 - x0) < 0.02 || (y1 - y0) < 0.02 {
+            cx.notify();
+            return;
+        }
+        let MainView::Image(state) = &self.main_view else {
+            return;
+        };
+        let path = state.path.clone();
+        let identity = self.render_identity_for(&path);
+        let variant = if formats::is_raw(&path) {
+            Self::raw_preview_variant(window, cx)
+        } else {
+            RenderVariant::Full
+        };
+        let preview_state = match variant {
+            RenderVariant::Preview { .. } => self.raw_previews.state_for(&path, identity),
+            _ => self.previews.state_for(&path, identity),
+        };
+        let display_bounds = [x0, y0, x1, y1];
+        let canonical_bounds = if let PreviewState::Loaded(preview) = preview_state {
+            let forward = preview.metadata.face_transform.unwrap_or_else(|| {
+                rendering::FaceTransform::orientation(
+                    preview.metadata.orientation_applied.unwrap_or(1),
+                )
+            });
+            forward
+                .inverse()
+                .map(|inv| {
+                    let mapped = inv.bounds(display_bounds);
+                    [
+                        mapped[0].clamp(0.0, 1.0),
+                        mapped[1].clamp(0.0, 1.0),
+                        mapped[2].clamp(0.0, 1.0),
+                        mapped[3].clamp(0.0, 1.0),
+                    ]
+                })
+                .unwrap_or(display_bounds)
+        } else {
+            display_bounds
+        };
+        self.viewer_draw_face_mode = false;
+        let root = self.settings.root.clone();
+        let work = cx.background_executor().spawn(async move {
+            catalog::people::add_manual_face(&root, &path, canonical_bounds, None, None)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(face_id) => {
+                        this.refresh_viewer_faces(cx);
+                        this.open_people_target_dialog(
+                            PeopleTargetOperation::Assign {
+                                face_ids: vec![face_id],
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.settings_status =
+                            Some(format!("Could not add manual face box: {error:#}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn schedule_scheduler_refresh(&mut self, cx: &mut Context<Self>) {
@@ -8798,9 +9957,16 @@ fn people_review_tile(
                 .text_color(rgb(0xaeb4bf))
                 .child(format!(
                     "{}{:?} · {}{}",
-                    face.person_name
-                        .as_ref()
-                        .map_or_else(String::new, |name| format!("Suggested: {name} · ")),
+                    match (&face.person_name, face.kind) {
+                        (Some(name), catalog::people::FaceAssignmentKind::Suggested) => {
+                            format!("Suggested: {name} · ")
+                        }
+                        (Some(name), catalog::people::FaceAssignmentKind::Confirmed) => {
+                            format!("{name} · ")
+                        }
+                        (Some(name), _) => format!("{name} · "),
+                        (None, _) => String::new(),
+                    },
                     face.origin,
                     face.provenance,
                     face.confidence.map_or_else(String::new, |confidence| {
@@ -8959,40 +10125,58 @@ fn people_review_tile(
                     })),
             )
             .children(
-                (face.kind != catalog::people::FaceAssignmentKind::Ignored).then(|| {
-                    div()
-                        .id(SharedString::from(format!("ignore-face-{row_key}")))
-                        .debug_selector(move || format!("#ignore-face-{face_id}-{person_id}"))
-                        .tab_index(0)
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .bg(rgb(if pending { 0x3b4658 } else { 0x613e42 }))
-                        .when(!pending, |button| button.cursor_pointer())
-                        .child(if pending { "Saving…" } else { "Not a face" })
-                        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                            if !pending && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                this.apply_people_decision(
-                                    face_id,
-                                    person_id,
-                                    PeopleDecision::NotFace,
-                                    cx,
-                                );
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !pending {
-                                this.apply_people_decision(
-                                    face_id,
-                                    person_id,
-                                    PeopleDecision::NotFace,
-                                    cx,
-                                );
-                            }
-                            cx.stop_propagation();
-                        }))
+                (browser.people_special_page == Some(PeopleSpecialPage::Ignored)).then(|| {
+                    ui::button(
+                        SharedString::from(format!("restore-face-{face_id}")),
+                        "Restore",
+                        ui::ButtonVariant::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_ignored_face(face_id, cx);
+                        cx.stop_propagation();
+                    }))
                 }),
+            )
+            .children(
+                (browser.people_special_page != Some(PeopleSpecialPage::Ignored)
+                    && face.kind != catalog::people::FaceAssignmentKind::Ignored)
+                    .then(|| {
+                        div()
+                            .id(SharedString::from(format!("ignore-face-{row_key}")))
+                            .debug_selector(move || format!("#ignore-face-{face_id}-{person_id}"))
+                            .tab_index(0)
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(if pending { 0x3b4658 } else { 0x613e42 }))
+                            .when(!pending, |button| button.cursor_pointer())
+                            .child(if pending { "Saving…" } else { "Not a face" })
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                    if !pending
+                                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    {
+                                        this.apply_people_decision(
+                                            face_id,
+                                            person_id,
+                                            PeopleDecision::NotFace,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !pending {
+                                    this.apply_people_decision(
+                                        face_id,
+                                        person_id,
+                                        PeopleDecision::NotFace,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }))
+                    }),
             ),
     )
     .into_any_element()
@@ -9035,9 +10219,27 @@ fn people_operation_dialog(
             };
             ("Choose target person", body)
         }
+        PeopleOperationDialog::DeletePerson { name, .. } => (
+            "Delete person",
+            format!(
+                "Delete \"{name}\"? Their confirmed photos will remain intact and their faces will return to unnamed."
+            ),
+        ),
+    };
+    let is_delete = matches!(dialog, PeopleOperationDialog::DeletePerson { .. });
+    let create_face_ids_from_target = match dialog {
+        PeopleOperationDialog::Target {
+            operation: PeopleTargetOperation::Assign { face_ids },
+            ..
+        } => Some(face_ids.clone()),
+        PeopleOperationDialog::Target {
+            operation: PeopleTargetOperation::Move { face_ids, .. },
+            ..
+        } => Some(face_ids.clone()),
+        _ => None,
     };
     let panel = ui::dialog_card("people-operation-dialog", 560.0)
-        .max_h(px(620.0))
+        .max_h(px(660.0))
         .overflow_hidden()
         .p_5()
         .gap_3()
@@ -9051,6 +10253,47 @@ fn people_operation_dialog(
                         .people_operation_input
                         .as_ref()
                         .map(|(state, _)| ui::input_field("people-operation-name-input", state))
+                }),
+        )
+        .children(
+            matches!(dialog, PeopleOperationDialog::Target { .. })
+                .then_some(())
+                .and_then(|_| {
+                    browser
+                        .people_target_search_input
+                        .as_ref()
+                        .map(|(state, _)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().child(ui::input_field_cleanable(
+                                    "people-target-search-input",
+                                    state,
+                                )))
+                                .when_some(create_face_ids_from_target.clone(), |row, face_ids| {
+                                    let initial = browser.people_target_search.trim().to_owned();
+                                    row.child(
+                                        ui::button(
+                                            "people-target-create-new",
+                                            "New person…",
+                                            ui::ButtonVariant::Default,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_people_name_dialog(
+                                                    PeopleNameOperation::Create {
+                                                        face_ids: face_ids.clone(),
+                                                    },
+                                                    initial.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
+                        })
                 }),
         )
         .children(
@@ -9169,10 +10412,16 @@ fn people_operation_dialog(
                         "confirm-people-operation",
                         if browser.people_operation_pending {
                             "Saving…"
+                        } else if is_delete {
+                            "Delete person"
                         } else {
                             "Confirm"
                         },
-                        ui::ButtonVariant::Primary,
+                        if is_delete {
+                            ui::ButtonVariant::Danger
+                        } else {
+                            ui::ButtonVariant::Primary
+                        },
                     )
                     .disabled(browser.people_operation_pending)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -9477,14 +10726,18 @@ fn face_overlay_bounds(
     )
 }
 
-fn collect_recursive_images(
+/// Walks `root` recursively at interactive priority and resolves only
+/// already-cached ordering metadata so the grid can display thumbnails
+/// immediately. Uncached paths are returned for non-blocking background
+/// enrichment.
+fn collect_recursive_images_cached(
     scanner: &DirectoryScanner,
     metadata_loader: &MetadataLoader,
     root: PathBuf,
     pair_preference: RawJpegPreference,
     hidden_subtrees: &HashSet<PathBuf>,
     cancelled: Arc<AtomicBool>,
-) -> Result<RecursiveImages, std::io::Error> {
+) -> Result<(RecursiveImages, Vec<PathBuf>), std::io::Error> {
     let mut pending = vec![root];
     let mut visited = HashSet::new();
     let mut images = Vec::new();
@@ -9506,13 +10759,14 @@ fn collect_recursive_images(
         let scan = scanner.scan(
             &directory,
             pair_preference,
-            DirectoryScanPriority::Background,
+            DirectoryScanPriority::Interactive,
         )?;
         images.extend(scan.images);
         companions.extend(scan.companions);
         pending.extend(scan.directories);
     }
-    let mut metadata = metadata_loader.load_directory(images, cancelled);
+    let (mut metadata, missing) =
+        metadata_loader.load_cached_directory_with_priority(images, cancelled, true);
     discovery::sort_metadata(&mut metadata);
     let coordinates = metadata
         .iter()
@@ -9531,12 +10785,37 @@ fn collect_recursive_images(
                 .map(|time| (entry.path.clone(), time))
         })
         .collect();
-    Ok(RecursiveImages {
-        paths: metadata.into_iter().map(|entry| entry.path).collect(),
-        coordinates,
-        capture_times,
-        companions,
-    })
+    Ok((
+        RecursiveImages {
+            paths: metadata.into_iter().map(|entry| entry.path).collect(),
+            coordinates,
+            capture_times,
+            companions,
+            metadata_complete: missing.is_empty(),
+            pending_capture_order: None,
+        },
+        missing,
+    ))
+}
+
+#[cfg(test)]
+fn collect_recursive_images(
+    scanner: &DirectoryScanner,
+    metadata_loader: &MetadataLoader,
+    root: PathBuf,
+    pair_preference: RawJpegPreference,
+    hidden_subtrees: &HashSet<PathBuf>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<RecursiveImages, std::io::Error> {
+    let (images, _) = collect_recursive_images_cached(
+        scanner,
+        metadata_loader,
+        root,
+        pair_preference,
+        hidden_subtrees,
+        cancelled,
+    )?;
+    Ok(images)
 }
 
 fn speculative_indices(
@@ -10025,6 +11304,17 @@ impl Render for PictureBrowser {
                     .iter()
                     .any(|path| self.render_identity_for(path).mode == RenderMode::Developed),
             };
+        if self.people_restore_grid_focus && !self.has_active_overlay() {
+            self.people_restore_grid_focus = false;
+            if self.people_triage.is_some()
+                || (self.directory_view_mode == DirectoryViewMode::People
+                    && (self.selected_person.is_some() || self.people_special_page.is_some()))
+            {
+                self.people_grid_focus.focus(window, cx);
+            } else if matches!(self.main_view, MainView::Image(_)) {
+                self.main_focus.focus(window, cx);
+            }
+        }
         if self.directory_view_mode != DirectoryViewMode::People
             || !matches!(self.main_view, MainView::Dir(_, _))
         {
@@ -10039,8 +11329,10 @@ impl Render for PictureBrowser {
                 let context_path = path.clone();
                 let zoom = state.zoom;
                 let pan = state.pan;
+                let live_preview = Self::raw_preview_variant(window, cx);
+                self.prefetch_preview_variant = live_preview;
                 let variant = if zoom == ZoomLevel::FitWindow && formats::is_raw(&path) {
-                    Self::raw_preview_variant(window, cx)
+                    live_preview
                 } else {
                     RenderVariant::Full
                 };
@@ -10062,10 +11354,159 @@ impl Render for PictureBrowser {
                 };
                 let content = match state {
                     PreviewState::Loaded(preview) => match zoom {
-                        ZoomLevel::FitWindow => img(preview.image.clone())
-                            .max_w_full()
-                            .max_h_full()
-                            .into_any_element(),
+                        ZoomLevel::FitWindow => {
+                            if self.viewer_show_faces {
+                                let (image_w, image_h) = preview.metadata.output_dimensions;
+                                let (vp_w, vp_h) = self.image_viewport_size(window);
+                                let max_w = (vp_w - 48.0).max(1.0);
+                                let max_h = (vp_h - 48.0).max(1.0);
+                                let iw = image_w.max(1) as f32;
+                                let ih = image_h.max(1) as f32;
+                                let scale = (max_w / iw).min(max_h / ih).min(1.0);
+                                let fit_w = (iw * scale).max(1.0);
+                                let fit_h = (ih * scale).max(1.0);
+                                let overlay_faces: Vec<_> =
+                                    if self.viewer_faces_path.as_ref() == Some(&path) {
+                                        self.viewer_faces.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                let draw_rect = if self.viewer_draw_face_mode
+                                    && let (Some(start), Some(current), Some(img_bounds)) = (
+                                        self.viewer_draw_start,
+                                        self.viewer_draw_current,
+                                        self.viewer_image_bounds.get(),
+                                    )
+                                    && f32::from(img_bounds.size.width) > 1.0
+                                    && f32::from(img_bounds.size.height) > 1.0
+                                {
+                                    let ox = f32::from(img_bounds.origin.x);
+                                    let oy = f32::from(img_bounds.origin.y);
+                                    let bw = f32::from(img_bounds.size.width);
+                                    let bh = f32::from(img_bounds.size.height);
+                                    let x0 = ((start[0].min(current[0]) - ox) / bw).clamp(0.0, 1.0);
+                                    let y0 = ((start[1].min(current[1]) - oy) / bh).clamp(0.0, 1.0);
+                                    let x1 = ((start[0].max(current[0]) - ox) / bw).clamp(0.0, 1.0);
+                                    let y1 = ((start[1].max(current[1]) - oy) / bh).clamp(0.0, 1.0);
+                                    Some([x0, y0, x1, y1])
+                                } else {
+                                    None
+                                };
+                                let entity = cx.entity();
+                                div()
+                                    .id("viewer-face-overlay-container")
+                                    .debug_selector(|| "#viewer-face-overlay-container".to_owned())
+                                    .relative()
+                                    .w(px(fit_w))
+                                    .h(px(fit_h))
+                                    .child(img(preview.image.clone()).size_full())
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, cx| {
+                                                entity
+                                                    .read(cx)
+                                                    .viewer_image_bounds
+                                                    .set(Some(bounds));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .children(overlay_faces.into_iter().map(|face| {
+                                        let bounds =
+                                            face_overlay_bounds(&preview.metadata, face.bounds);
+                                        let x0 = bounds[0].clamp(0.0, 1.0);
+                                        let y0 = bounds[1].clamp(0.0, 1.0);
+                                        let x1 = bounds[2].clamp(x0, 1.0);
+                                        let y1 = bounds[3].clamp(y0, 1.0);
+                                        let (border_color, label) = match face.kind {
+                                            catalog::people::FaceAssignmentKind::Confirmed => (
+                                                ui::SUCCESS,
+                                                face.person_name
+                                                    .clone()
+                                                    .unwrap_or_else(|| "Named".to_owned()),
+                                            ),
+                                            catalog::people::FaceAssignmentKind::Suggested => (
+                                                ui::ACCENT,
+                                                format!(
+                                                    "{}?",
+                                                    face.person_name
+                                                        .clone()
+                                                        .unwrap_or_else(|| "Suggested".to_owned())
+                                                ),
+                                            ),
+                                            _ => (ui::BORDER_STRONG, "Tag…".to_owned()),
+                                        };
+                                        let face_id = face.face_id;
+                                        div()
+                                            .id(("viewer-face-box", face_id as usize))
+                                            .debug_selector(move || {
+                                                format!("#viewer-face-box-{face_id}")
+                                            })
+                                            .absolute()
+                                            .left(relative(x0))
+                                            .top(relative(y0))
+                                            .w(relative((x1 - x0).max(0.01)))
+                                            .h(relative((y1 - y0).max(0.01)))
+                                            .border_2()
+                                            .border_color(rgb(border_color))
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_people_target_dialog(
+                                                    PeopleTargetOperation::Assign {
+                                                        face_ids: vec![face_id],
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .bottom(px(-20.0))
+                                                    .px_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(gpui::rgba(ui::FLOATING_BAR))
+                                                    .border_1()
+                                                    .border_color(rgb(border_color))
+                                                    .text_xs()
+                                                    .text_color(rgb(ui::TEXT_EMPHASIS))
+                                                    .whitespace_nowrap()
+                                                    .child(label),
+                                            )
+                                    }))
+                                    .when_some(draw_rect, |this, rect| {
+                                        this.child(
+                                            div()
+                                                .id("viewer-face-draw-rect")
+                                                .debug_selector(|| {
+                                                    "#viewer-face-draw-rect".to_owned()
+                                                })
+                                                .absolute()
+                                                .left(relative(rect[0]))
+                                                .top(relative(rect[1]))
+                                                .w(relative((rect[2] - rect[0]).max(0.005)))
+                                                .h(relative((rect[3] - rect[1]).max(0.005)))
+                                                .border_2()
+                                                .border_color(rgb(ui::ACCENT)),
+                                        )
+                                    })
+                                    .into_any_element()
+                            } else {
+                                img(preview.image.clone())
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .into_any_element()
+                            }
+                        }
                         ZoomLevel::ActualSize => {
                             let (width, height) = preview.metadata.output_dimensions;
                             let (viewport_width, viewport_height) =
@@ -10104,10 +11545,16 @@ impl Render for PictureBrowser {
                         .items_center()
                         .justify_center()
                         .when(zoom == ZoomLevel::FitWindow, |this| this.p_6())
-                        .cursor(match zoom {
-                            ZoomLevel::FitWindow => CursorStyle::Arrow,
-                            ZoomLevel::ActualSize => CursorStyle::OpenHand,
-                        })
+                        .cursor(
+                            if self.viewer_draw_face_mode && zoom == ZoomLevel::FitWindow {
+                                CursorStyle::Crosshair
+                            } else {
+                                match zoom {
+                                    ZoomLevel::FitWindow => CursorStyle::Arrow,
+                                    ZoomLevel::ActualSize => CursorStyle::OpenHand,
+                                }
+                            },
+                        )
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::image_mouse_down))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -10130,39 +11577,44 @@ impl Render for PictureBrowser {
                             }),
                         )
                         .on_scroll(cx.listener(Self::image_scroll_wheel))
-                        .when(zoom == ZoomLevel::ActualSize, |this| {
-                            let entity = cx.entity();
-                            this.child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |_, _, window, _| {
-                                        let entity_move = entity.clone();
-                                        window.on_mouse_event(
-                                            move |event: &MouseMoveEvent, phase, window, cx| {
-                                                if phase == gpui::DispatchPhase::Bubble {
-                                                    entity_move.update(cx, |this, cx| {
-                                                        this.image_mouse_move(event, window, cx);
-                                                    });
-                                                }
-                                            },
-                                        );
-                                        let entity_up = entity.clone();
-                                        window.on_mouse_event(
-                                            move |event: &MouseUpEvent, phase, window, cx| {
-                                                if phase == gpui::DispatchPhase::Bubble
-                                                    && event.button == MouseButton::Left
-                                                {
-                                                    entity_up.update(cx, |this, cx| {
-                                                        this.image_mouse_up(event, window, cx);
-                                                    });
-                                                }
-                                            },
-                                        );
-                                    },
+                        .when(
+                            zoom == ZoomLevel::ActualSize || self.viewer_draw_face_mode,
+                            |this| {
+                                let entity = cx.entity();
+                                this.child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |_, _, window, _| {
+                                            let entity_move = entity.clone();
+                                            window.on_mouse_event(
+                                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                                    if phase == gpui::DispatchPhase::Bubble {
+                                                        entity_move.update(cx, |this, cx| {
+                                                            this.image_mouse_move(
+                                                                event, window, cx,
+                                                            );
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                            let entity_up = entity.clone();
+                                            window.on_mouse_event(
+                                                move |event: &MouseUpEvent, phase, window, cx| {
+                                                    if phase == gpui::DispatchPhase::Bubble
+                                                        && event.button == MouseButton::Left
+                                                    {
+                                                        entity_up.update(cx, |this, cx| {
+                                                            this.image_mouse_up(event, window, cx);
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .size_0(),
                                 )
-                                .size_0(),
-                            )
-                        })
+                            },
+                        )
                         .child(content)
                         .into_any_element(),
                 )
@@ -10174,13 +11626,27 @@ impl Render for PictureBrowser {
                     .as_ref()
                     .filter(|recursive| recursive.root == self.selected);
                 let recursive_active = recursive.is_some();
-                let ordering_pending = !recursive_active
-                    && self.model.loaded(self.selected).is_some_and(|contents| {
+                let ordering_pending = if let Some(recursive) = recursive {
+                    matches!(
+                        &recursive.status,
+                        RecursiveGridStatus::Loaded(images)
+                            if !images.metadata_complete && !images.paths.is_empty()
+                    )
+                } else {
+                    self.model.loaded(self.selected).is_some_and(|contents| {
                         contents.metadata_status != DirectoryMetadataStatus::Complete
                             && !contents.images.is_empty()
-                    });
-                let capture_order_available =
-                    !recursive_active && self.model.has_pending_capture_order(self.selected);
+                    })
+                };
+                let capture_order_available = if let Some(recursive) = recursive {
+                    matches!(
+                        &recursive.status,
+                        RecursiveGridStatus::Loaded(images)
+                            if images.pending_capture_order.is_some()
+                    )
+                } else {
+                    self.model.has_pending_capture_order(self.selected)
+                };
                 // Selection/recursive banners are grid-only features (C3):
                 // Map, People, and Import must never render them. The
                 // person-filtered listing has its own order and shows none.
@@ -10639,9 +12105,12 @@ impl Render for PictureBrowser {
                             ),
                     )
                     .into_any_element();
-                let header_title = if let Some(VirtualGrid::Person { name, .. }) = &self.person_grid
+                let header_title = if let Some(VirtualGrid::Person {
+                    person_id, name, ..
+                }) = &self.person_grid
                 {
                     HeaderTitle::Person {
+                        person_id: *person_id,
                         name: name.clone(),
                         photos: count,
                         selected: selection.indices.len(),
@@ -10675,12 +12144,17 @@ impl Render for PictureBrowser {
                     }
                 };
                 let header_title = match &self.person_grid {
-                    Some(VirtualGrid::Person { name, status, .. }) => {
+                    Some(VirtualGrid::Person {
+                        person_id,
+                        name,
+                        status,
+                    }) => {
                         let photos = match status {
                             VirtualGridStatus::Loaded(images) => images.paths.len(),
                             _ => 0,
                         };
                         HeaderTitle::Person {
+                            person_id: *person_id,
                             name: name.clone(),
                             photos,
                             selected: selection.indices.len(),
@@ -10723,11 +12197,57 @@ impl Render for PictureBrowser {
             });
             header = header.child(match &header_title {
                 HeaderTitle::Image { filename } => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ui::TEXT_EMPHASIS))
-                    .child(filename.clone())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::TEXT_EMPHASIS))
+                            .child(filename.clone()),
+                    )
+                    .child(
+                        ui::button(
+                            "toggle-viewer-faces",
+                            if self.viewer_show_faces {
+                                "Faces: On (F)"
+                            } else {
+                                "Faces (F)"
+                            },
+                            if self.viewer_show_faces {
+                                ui::ButtonVariant::Primary
+                            } else {
+                                ui::ButtonVariant::Default
+                            },
+                        )
+                        .flex_none()
+                        .ml_2()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_viewer_faces(&ToggleViewerFaces, window, cx);
+                        })),
+                    )
+                    .child(
+                        ui::button(
+                            "toggle-viewer-tag-face",
+                            if self.viewer_draw_face_mode {
+                                "Drawing face…"
+                            } else {
+                                "Tag face"
+                            },
+                            if self.viewer_draw_face_mode {
+                                ui::ButtonVariant::Primary
+                            } else {
+                                ui::ButtonVariant::Subtle
+                            },
+                        )
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_viewer_draw_face_mode(cx);
+                        })),
+                    )
                     .into_any_element(),
                 HeaderTitle::Dir {
                     crumbs,
@@ -10804,10 +12324,13 @@ impl Render for PictureBrowser {
                     row.into_any_element()
                 }
                 HeaderTitle::Person {
+                    person_id,
                     name,
                     photos,
                     selected,
                 } => {
+                    let manage_id = *person_id;
+                    let manage_name = name.clone();
                     let mut row = div()
                         .id("header-person")
                         .debug_selector(|| "#header-person".to_owned())
@@ -10837,6 +12360,20 @@ impl Render for PictureBrowser {
                                 .debug_selector(|| "#header-photo-count".to_owned())
                                 .flex_none()
                                 .ml_3(),
+                        )
+                        .child(
+                            ui::button(
+                                "person-grid-manage",
+                                "Manage faces",
+                                ui::ButtonVariant::Subtle,
+                            )
+                            .flex_none()
+                            .ml_2()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_person_manage(manage_id, manage_name.clone(), cx);
+                                },
+                            )),
                         )
                         .child(
                             ui::button(
@@ -10984,6 +12521,7 @@ impl Render for PictureBrowser {
             .on_action(cx.listener(Self::grid_extend_right))
             .on_action(cx.listener(Self::grid_extend_up))
             .on_action(cx.listener(Self::grid_extend_down))
+            .on_action(cx.listener(Self::toggle_viewer_faces))
             .bg(rgb(ui::CANVAS))
             .child(
                 div()
@@ -11232,6 +12770,10 @@ impl Render for PictureBrowser {
             .lightroom_import_dialog
             .clone()
             .map(|dialog| render_lightroom_import_dialog(dialog, cx));
+        let people_op_dialog = self
+            .people_operation_dialog
+            .as_ref()
+            .map(|dialog| people_operation_dialog(self, dialog, cx));
         // Status dock (Stage 6, mockup queue-a): one bottom line always,
         // with the expandable drawer floating above it.
         let dock = div()
@@ -11329,6 +12871,9 @@ impl Render for PictureBrowser {
                                             "Pause faces"
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.settings.face_workers == 0 {
+                                                return;
+                                            }
                                             this.face_analysis_paused = !this.face_analysis_paused;
                                             this.face_analysis
                                                 .set_paused(this.face_analysis_paused);
@@ -11565,6 +13110,7 @@ impl Render for PictureBrowser {
             .when_some(settings_dialog, |this, dialog| this.child(dialog))
             .when_some(cache_statistics_dialog, |this, dialog| this.child(dialog))
             .when_some(lightroom_import_dialog, |this, dialog| this.child(dialog))
+            .when_some(people_op_dialog, |this, dialog| this.child(dialog))
             .when_some(selection_dialog, |this, dialog| this.child(dialog))
             .children(export_dialog)
             .children(album_move_dialog)

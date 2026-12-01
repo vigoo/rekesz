@@ -92,6 +92,18 @@ impl DirectoryScanner {
         pair_preference: RawJpegPreference,
         priority: DirectoryScanPriority,
     ) -> Result<DirectoryScan, io::Error> {
+        self.scan_with_priority(path, pair_preference, priority)
+            .map(|(scan, _)| scan)
+    }
+
+    /// Scans `path` and returns the effective priority at which the scan was
+    /// admitted (reflecting any [`Self::promote`] that occurred while queued).
+    pub fn scan_with_priority(
+        &self,
+        path: &Path,
+        pair_preference: RawJpegPreference,
+        priority: DirectoryScanPriority,
+    ) -> Result<(DirectoryScan, DirectoryScanPriority), io::Error> {
         let (lock, wake) = &*self.permits;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = state.next_sequence;
@@ -104,7 +116,7 @@ impl DirectoryScanner {
                 sequence,
             },
         );
-        loop {
+        let effective_priority = loop {
             let next = state
                 .waiters
                 .iter()
@@ -128,23 +140,26 @@ impl DirectoryScanner {
             if has_capacity && next == Some(sequence) {
                 state.waiters.remove(&sequence);
                 state.available -= 1;
-                break;
+                if state.available > 0 && !state.waiters.is_empty() {
+                    wake.notify_all();
+                }
+                break effective_priority;
             }
             state = wake
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+        };
         drop(state);
         let _permit = DirectoryPermit { scanner: self };
         let cancellation = AtomicBool::new(false);
         let _job_permit = self
             .limiter
             .acquire(
-                priority == DirectoryScanPriority::Interactive,
+                effective_priority == DirectoryScanPriority::Interactive,
                 &cancellation,
             )
             .expect("directory scans use a live cancellation token");
-        scan_directory(path, pair_preference)
+        scan_directory(path, pair_preference).map(|scan| (scan, effective_priority))
     }
 }
 

@@ -59,6 +59,56 @@ pub enum FaceGpuPolicy {
     Off,
 }
 
+/// Controls how strict automatic face-recognition suggestions are.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum FaceRecognitionSensitivity {
+    Conservative,
+    #[default]
+    Balanced,
+    Broad,
+}
+
+impl FaceRecognitionSensitivity {
+    pub const ALL: [Self; 3] = [Self::Conservative, Self::Balanced, Self::Broad];
+
+    pub fn policy(self) -> crate::catalog::recognition::RecognitionPolicy {
+        match self {
+            Self::Conservative => crate::catalog::recognition::RecognitionPolicy {
+                absolute_threshold: 0.56,
+                nearest_exemplar_threshold: 0.50,
+                second_best_margin: 0.12,
+            },
+            Self::Balanced => crate::catalog::recognition::RecognitionPolicy {
+                absolute_threshold: 0.46,
+                nearest_exemplar_threshold: 0.42,
+                second_best_margin: 0.08,
+            },
+            Self::Broad => crate::catalog::recognition::RecognitionPolicy {
+                absolute_threshold: 0.38,
+                nearest_exemplar_threshold: 0.35,
+                second_best_margin: 0.05,
+            },
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conservative => "Conservative",
+            Self::Balanced => "Balanced",
+            Self::Broad => "Broad",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Conservative => "Fewest wrong suggestions; requires a closer match.",
+            Self::Balanced => "Balanced recall and precision for review queues.",
+            Self::Broad => "Finds more matches across angles, lighting, and age.",
+        }
+    }
+}
+
 impl From<PairPreference> for RawJpegPreference {
     fn from(value: PairPreference) -> Self {
         match value {
@@ -101,6 +151,8 @@ pub struct AppSettings {
     pub face_crop_disk_cache: FaceCropDiskCachePolicy,
     #[serde(default)]
     pub face_gpu: FaceGpuPolicy,
+    #[serde(default)]
+    pub face_recognition_sensitivity: FaceRecognitionSensitivity,
     #[serde(default)]
     pub import_recent_sources: Vec<PathBuf>,
     #[serde(default)]
@@ -286,6 +338,7 @@ fn defaults(dirs: &directories::ProjectDirs) -> Result<AppSettings> {
         face_worker_memory_bytes: DEFAULT_FACE_WORKER_MEMORY_BYTES,
         face_crop_disk_cache: FaceCropDiskCachePolicy::MemoryOnly,
         face_gpu: FaceGpuPolicy::Auto,
+        face_recognition_sensitivity: FaceRecognitionSensitivity::default(),
     })
 }
 

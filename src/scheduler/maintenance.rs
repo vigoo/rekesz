@@ -826,6 +826,34 @@ where
         Some(status)
     }
 
+    /// Drops all queued (not yet running) jobs without cancelling running work
+    /// or incrementing the cancellation counter, returning the cleared keys.
+    /// Used when durable priority order changes (for example switching folders)
+    /// so the next refill seeds the queue with freshly ranked jobs.
+    pub fn clear_queued(&self) -> Vec<K> {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.queue.is_empty() {
+            return Vec::new();
+        }
+        let cleared: Vec<K> = state.queue.drain(..).collect();
+        for key in &cleared {
+            if let Some(job) = state.jobs.get(key)
+                && job.status == MaintenanceJobStatus::Queued
+            {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
+        state
+            .jobs
+            .retain(|_, job| job.status == MaintenanceJobStatus::Running);
+        self.shared.queue_revision.fetch_add(1, Ordering::AcqRel);
+        advertise_best(&self.shared, &mut state);
+        drop(state);
+        self.shared.wake.notify_all();
+        self.shared.admission.shared.wake.notify_all();
+        cleared
+    }
+
     pub fn cancel_all(&self) {
         let mut state = self.shared.state.lock().unwrap();
         for job in state.jobs.values_mut() {

@@ -610,30 +610,67 @@ pub(super) fn write_people_import(
             [source_key],
         )?;
         let asset_id = asset_id(transaction, &face.relative_path)?;
-        transaction.execute(
-            "INSERT INTO faces(asset_id, provenance, source_key, left, top, right, bottom, \
-                               origin, ignored, retired, updated_at) \
-             VALUES(?1, 'lightroom', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now')) \
-             ON CONFLICT(provenance, source_key) DO UPDATE SET \
-                 asset_id=excluded.asset_id, left=excluded.left, top=excluded.top, \
-                 right=excluded.right, bottom=excluded.bottom, origin=excluded.origin, \
-                 ignored=excluded.ignored, retired=0, updated_at=excluded.updated_at",
-            params![
-                asset_id,
-                source_key,
-                face.bounds[0],
-                face.bounds[1],
-                face.bounds[2],
-                face.bounds[3],
-                face.origin.as_str(),
-                i64::from(face.ignored),
-            ],
-        )?;
-        let face_id: i64 = transaction.query_row(
-            "SELECT id FROM faces WHERE provenance='lightroom' AND source_key=?1",
-            [source_key],
-            |row| row.get(0),
-        )?;
+        let existing_lightroom_id: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM faces WHERE provenance='lightroom' AND source_key=?1",
+                [source_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let face_id = if let Some(existing_id) = existing_lightroom_id {
+            transaction.execute(
+                "UPDATE faces SET asset_id=?1, left=?2, top=?3, right=?4, bottom=?5, \
+                                  origin=?6, ignored=?7, retired=0, updated_at=datetime('now') \
+                 WHERE id=?8",
+                params![
+                    asset_id,
+                    face.bounds[0],
+                    face.bounds[1],
+                    face.bounds[2],
+                    face.bounds[3],
+                    face.origin.as_str(),
+                    i64::from(face.ignored),
+                    existing_id,
+                ],
+            )?;
+            existing_id
+        } else if let Some(reconciled_id) =
+            find_unique_matching_rekesz_face(transaction, asset_id, face.bounds)?
+        {
+            // Upgrade the matching local face in-place so existing embeddings,
+            // landmarks, and user decisions remain attached without creating
+            // cross-provenance duplicates.
+            transaction.execute(
+                "UPDATE faces SET provenance='lightroom', source_key=?1, origin=?2, \
+                                  ignored=CASE WHEN ignored=1 THEN 1 ELSE ?3 END, \
+                                  retired=0, updated_at=datetime('now') \
+                 WHERE id=?4",
+                params![
+                    source_key,
+                    face.origin.as_str(),
+                    i64::from(face.ignored),
+                    reconciled_id,
+                ],
+            )?;
+            reconciled_id
+        } else {
+            transaction.execute(
+                "INSERT INTO faces(asset_id, provenance, source_key, left, top, right, bottom, \
+                                   origin, ignored, retired, updated_at) \
+                 VALUES(?1, 'lightroom', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, datetime('now'))",
+                params![
+                    asset_id,
+                    source_key,
+                    face.bounds[0],
+                    face.bounds[1],
+                    face.bounds[2],
+                    face.bounds[3],
+                    face.origin.as_str(),
+                    i64::from(face.ignored),
+                ],
+            )?;
+            transaction.last_insert_rowid()
+        };
         transaction.execute(
             "DELETE FROM face_assignments WHERE face_id=?1 AND provenance='lightroom'",
             [face_id],
@@ -714,6 +751,66 @@ pub(super) fn write_people_import(
     }
     transaction.execute("DROP TABLE lightroom_seen_faces", [])?;
     Ok(())
+}
+
+fn find_unique_matching_rekesz_face(
+    connection: &Connection,
+    asset_id: i64,
+    lightroom_bounds: [f32; 4],
+) -> Result<Option<i64>> {
+    let mut query = connection.prepare(
+        "SELECT id, left, top, right, bottom FROM faces
+         WHERE asset_id=?1 AND provenance='rekesz' AND retired=0",
+    )?;
+    let candidates = query
+        .query_map([asset_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                [
+                    row.get::<_, f32>(1)?,
+                    row.get::<_, f32>(2)?,
+                    row.get::<_, f32>(3)?,
+                    row.get::<_, f32>(4)?,
+                ],
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let matches: Vec<i64> = candidates
+        .into_iter()
+        .filter(|(_, bounds)| lightroom_bounds_match_rekesz(lightroom_bounds, *bounds))
+        .map(|(id, _)| id)
+        .collect();
+    if matches.len() == 1 {
+        Ok(Some(matches[0]))
+    } else {
+        Ok(None)
+    }
+}
+
+fn lightroom_bounds_match_rekesz(lightroom: [f32; 4], rekesz: [f32; 4]) -> bool {
+    let lr_center = [
+        (lightroom[0] + lightroom[2]) * 0.5,
+        (lightroom[1] + lightroom[3]) * 0.5,
+    ];
+    let rk_center = [(rekesz[0] + rekesz[2]) * 0.5, (rekesz[1] + rekesz[3]) * 0.5];
+    let lr_diag = (lightroom[2] - lightroom[0])
+        .max(f32::EPSILON)
+        .hypot((lightroom[3] - lightroom[1]).max(f32::EPSILON));
+    let center_dist = (rk_center[0] - lr_center[0]).hypot(rk_center[1] - lr_center[1]) / lr_diag;
+    if center_dist > 0.25 {
+        return false;
+    }
+    let inter_w = (lightroom[2].min(rekesz[2]) - lightroom[0].max(rekesz[0])).max(0.0);
+    let inter_h = (lightroom[3].min(rekesz[3]) - lightroom[1].max(rekesz[1])).max(0.0);
+    let inter = inter_w * inter_h;
+    let lr_area = (lightroom[2] - lightroom[0]).max(0.0) * (lightroom[3] - lightroom[1]).max(0.0);
+    let rk_area = (rekesz[2] - rekesz[0]).max(0.0) * (rekesz[3] - rekesz[1]).max(0.0);
+    let iou = inter / (lr_area + rk_area - inter).max(f32::EPSILON);
+    if iou >= 0.55 {
+        return true;
+    }
+    let io_min = inter / lr_area.min(rk_area).max(f32::EPSILON);
+    iou >= 0.35 && io_min >= 0.65
 }
 
 fn lightroom_confirmed_memberships(
@@ -1064,7 +1161,7 @@ pub fn people_summary_rebuild_status(root: &Path) -> Result<PeopleSummaryRebuild
     if !path.is_file() {
         return Ok(PeopleSummaryRebuildStatus::default());
     }
-    let connection = Connection::open(path)?;
+    let connection = super::open_catalog_reader(&path)?;
     connection
         .query_row(
             "SELECT e.source_epoch,e.published_epoch,q.status,q.requested_epoch,
@@ -1160,7 +1257,10 @@ fn rebuild_people_summary_managed(
                 || query_interrupted.load(Ordering::Acquire);
             let persisted_error = (!yielded).then(|| format!("{error:#}"));
             if !format!("{error:#}").contains("already leased")
-                && let Ok(mut connection) = Connection::open(super::catalog_path(root))
+                && let Ok(mut connection) = super::open_catalog_writer(
+                    &super::catalog_path(root),
+                    super::DEFAULT_CATALOG_BUSY_TIMEOUT,
+                )
             {
                 let requeued = connection.execute(
                     "UPDATE people_summary_rebuild_queue SET status='pending', requested_epoch=(
@@ -1218,9 +1318,8 @@ fn rebuild_people_summary_inner(
         Ok(())
     };
     let path = super::catalog_path(root);
-    let mut connection = Connection::open(path)?;
+    let mut connection = super::open_catalog_writer(&path, super::DEFAULT_CATALOG_BUSY_TIMEOUT)?;
     install_representative_quality_function(&connection)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
     // Shadow generations can exceed RAM at deep 250k catalogs. Keep SQLite's
     // connection-private TEMP tables file-backed so maintenance remains within
     // the release RSS ceiling.
@@ -1316,7 +1415,8 @@ fn rebuild_people_summary_inner(
     #[cfg(test)]
     report_stage!("effective");
     let assets = {
-        let mut statement = connection.prepare("SELECT id, relative_path FROM assets")?;
+        let mut statement = connection
+            .prepare("SELECT id, relative_path FROM assets WHERE missing_since IS NULL")?;
         statement
             .query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -1415,7 +1515,7 @@ fn rebuild_people_summary_inner(
                 asset.relative_path,f.left,f.top,f.right,f.bottom,f.origin
          FROM faces f JOIN assets asset ON asset.id=f.asset_id JOIN temp.build_ancestors a ON a.asset_id=f.asset_id AND a.build_epoch=?1
          WHERE f.retired=0 AND f.ignored=0 AND f.locally_ignored=0 AND NOT EXISTS (
-           SELECT 1 FROM temp.build_effective e WHERE e.face_id=f.id AND e.kind='confirmed')",
+           SELECT 1 FROM temp.build_effective e WHERE e.face_id=f.id AND e.kind IN ('confirmed','suggested'))",
         [epoch],
     )?;
     #[cfg(test)]
@@ -1464,7 +1564,9 @@ fn rebuild_people_summary_inner(
              AND embedding.model_id='sface-2021dec'
            WHERE assignment.kind='confirmed' AND face.retired=0
              AND face.ignored=0 AND face.locally_ignored=0
-             AND ((face.right-face.left)*(face.bottom-face.top))>=0.0025)", [epoch],
+             AND asset.missing_since IS NULL
+             AND ((face.right-face.left)*(face.bottom-face.top))>=0.0025)
+         WHERE rank < 5", [epoch],
     )?;
     #[cfg(test)]
     report_stage!("representatives");
@@ -1744,7 +1846,9 @@ fn list_people_page_with_connection(
     }
 
     let limit = limit.clamp(1, 500);
-    let path_matches = "(?1 IS NULL OR substr(asset.scope_key, 1, length(?1))=?1)";
+    let prefix_upper = prefix.and_then(super::scope_prefix_upper_bound);
+    let path_matches =
+        "(?1 IS NULL OR (asset.scope_key>=?1 AND (?2 IS NULL OR asset.scope_key<?2)))";
     let sql = format!(
         "SELECT assignment.person_id, person.display_name, person.updated_at,
                 person.representative_face_id, person.representative_is_manual,
@@ -1760,10 +1864,11 @@ fn list_people_page_with_connection(
          LEFT JOIN face_embeddings embedding ON embedding.face_id=face.id
            AND embedding.model_id='sface-2021dec'
          WHERE assignment.kind IN ('confirmed', 'suggested')
-           AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0 AND {path_matches}"
+           AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+           AND asset.missing_since IS NULL AND {path_matches}"
     );
     let mut query = connection.prepare(&sql)?;
-    let mut rows = query.query([prefix])?;
+    let mut rows = query.query(params![prefix, prefix_upper.as_deref()])?;
     let mut people = HashMap::<i64, Aggregate>::new();
     let mut confirmed_face_ids = HashSet::<i64>::new();
     let mut review_faces = 0_i64;
@@ -1835,37 +1940,37 @@ fn list_people_page_with_connection(
         }
     }
 
-    let active_faces: i64 = connection.query_row(
+    let unnamed_faces: i64 = connection.query_row(
         &format!(
             "SELECT count(*) FROM faces face JOIN assets asset ON asset.id=face.asset_id
              WHERE face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
-               AND {path_matches}"
+               AND asset.missing_since IS NULL AND {path_matches}
+               AND NOT EXISTS (SELECT 1 FROM effective_face_assignments assignment
+                               WHERE assignment.face_id=face.id
+                                 AND assignment.kind IN ('confirmed', 'suggested'))"
         ),
-        [prefix],
+        params![prefix, prefix_upper.as_deref()],
         |row| row.get(0),
     )?;
-    let unnamed_faces = active_faces.saturating_sub(
-        confirmed_face_ids
-            .len()
-            .try_into()
-            .context("confirmed face count overflow")?,
-    );
+    let _ = &confirmed_face_ids;
     let analysis_pending: i64 = connection.query_row(
         &format!(
             "SELECT count(*) FROM face_analysis_state analysis
              JOIN assets asset ON asset.id=analysis.asset_id
-             WHERE analysis.status IN ('pending', 'running') AND {path_matches}"
+             WHERE analysis.status IN ('pending', 'running')
+               AND asset.missing_since IS NULL AND {path_matches}"
         ),
-        [prefix],
+        params![prefix, prefix_upper.as_deref()],
         |row| row.get(0),
     )?;
     let analysis_errors: i64 = connection.query_row(
         &format!(
             "SELECT count(*) FROM face_analysis_state analysis
              JOIN assets asset ON asset.id=analysis.asset_id
-             WHERE analysis.status='error' AND {path_matches}"
+             WHERE analysis.status='error'
+               AND asset.missing_since IS NULL AND {path_matches}"
         ),
-        [prefix],
+        params![prefix, prefix_upper.as_deref()],
         |row| row.get(0),
     )?;
 
@@ -1975,36 +2080,70 @@ fn list_people_summary_page(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut representative = connection.prepare(
-        "SELECT representative.face_id,representative.relative_path,representative.left,
-                representative.top,representative.right,representative.bottom
-         FROM people_scope_representatives representative
-         JOIN asset_scope_ancestors ancestor ON ancestor.build_epoch=representative.build_epoch
-              AND ancestor.asset_id=representative.asset_id AND ancestor.scope_key=?2
-         WHERE representative.build_epoch=?1 AND representative.scope_key=X''
-           AND representative.person_id=?3
-         ORDER BY representative.rank LIMIT 1 OFFSET ?4",
-    )?;
-    for person in &mut items {
-        let rank = representative_offsets.get(&person.id).copied().unwrap_or(0) as i64;
-        person.representative = representative
-            .query_row(params![epoch, scope, person.id, rank], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?],
-                ))
-            })
-            .optional()?
-            .map(|(face_id, path, bounds)| -> Result<_> {
-                Ok(RepresentativeFace {
+    if !items.is_empty() {
+        // Fetch representatives for the entire page in a single batched query
+        // instead of executing N+1 per-person queries.
+        let person_ids_json =
+            serde_json::to_string(&items.iter().map(|p| p.id).collect::<Vec<_>>())?;
+        let mut batched = connection.prepare(
+            "WITH scoped AS (
+                 SELECT representative.person_id, representative.face_id,
+                        representative.relative_path, representative.left, representative.top,
+                        representative.right, representative.bottom,
+                        row_number() OVER (
+                            PARTITION BY representative.person_id
+                            ORDER BY representative.rank
+                        ) - 1 AS scoped_rank
+                 FROM people_scope_representatives representative
+                 JOIN asset_scope_ancestors ancestor
+                   ON ancestor.build_epoch=representative.build_epoch
+                  AND ancestor.asset_id=representative.asset_id
+                  AND ancestor.scope_key=?2
+                 WHERE representative.build_epoch=?1 AND representative.scope_key=X''
+                   AND representative.person_id IN (SELECT value FROM json_each(?3))
+             )
+             SELECT person_id, scoped_rank, face_id, relative_path, left, top, right, bottom
+             FROM scoped",
+        )?;
+        let mut by_person_rank: HashMap<(i64, i64), RepresentativeFace> = HashMap::new();
+        let rows = batched.query_map(params![epoch, scope, person_ids_json], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                [
+                    row.get::<_, f32>(4)?,
+                    row.get::<_, f32>(5)?,
+                    row.get::<_, f32>(6)?,
+                    row.get::<_, f32>(7)?,
+                ],
+            ))
+        })?;
+        for row in rows {
+            let (person_id, scoped_rank, face_id, path, bounds) = row?;
+            by_person_rank.insert(
+                (person_id, scoped_rank),
+                RepresentativeFace {
                     face_id,
                     path: root.join(decode_relative_path(&path)?),
                     bounds,
-                })
-            })
-            .transpose()?;
-        person.representative_face_id = person.representative.as_ref().map(|face| face.face_id);
+                },
+            );
+        }
+        for person in &mut items {
+            let rank = representative_offsets.get(&person.id).copied().unwrap_or(0) as i64;
+            person.representative = by_person_rank.remove(&(person.id, rank));
+            // `people_scope_representatives` caches the top 5 global ranks for
+            // compact storage; if a caller asks for a deeper fallback rank or a
+            // subfolder scope whose top-5 global faces lie outside the scope,
+            // fall back to a targeted single-person live query.
+            if person.representative.is_none() && (rank >= 5 || !scope.is_empty()) {
+                person.representative =
+                    live_representative_at_rank(connection, root, scope, person.id, rank)?;
+            }
+            person.representative_face_id = person.representative.as_ref().map(|face| face.face_id);
+        }
     }
     let (active, confirmed, review, pending, errors): (i64, i64, i64, i64, i64) = connection
         .query_row(
@@ -2028,15 +2167,82 @@ fn list_people_summary_page(
         params![epoch, scope],
         |row| row.get(0),
     )?;
+    let unnamed_faces: i64 = connection.query_row(
+        "SELECT count(*) FROM people_scope_faces
+         WHERE build_epoch=?1 AND scope_key=?2 AND queue_kind='unnamed'",
+        params![epoch, scope],
+        |row| row.get(0),
+    )?;
+    let _ = (active, confirmed);
     Ok(PersonPage {
         items,
         total: total as u64,
         offset,
-        unnamed_faces: active.saturating_sub(confirmed) as u64,
+        unnamed_faces: unnamed_faces as u64,
         review_faces: review as u64,
         analysis_pending: pending as u64,
         analysis_errors: errors as u64,
     })
+}
+
+fn live_representative_at_rank(
+    connection: &Connection,
+    root: &Path,
+    scope: &[u8],
+    person_id: i64,
+    rank: i64,
+) -> Result<Option<RepresentativeFace>> {
+    install_representative_quality_function(connection)?;
+    let prefix = scope_prefix_lower_bound(scope);
+    let scope_upper = super::scope_prefix_upper_bound(&prefix);
+    let row: Option<(i64, Vec<u8>, [f32; 4])> = connection
+        .query_row(
+            "SELECT face.id, asset.relative_path, face.left, face.top, face.right, face.bottom
+             FROM effective_face_assignments assignment
+             JOIN faces face ON face.id=assignment.face_id
+             JOIN assets asset ON asset.id=face.asset_id
+             JOIN people person ON person.id=assignment.person_id
+             LEFT JOIN face_embeddings embedding ON embedding.face_id=face.id
+               AND embedding.model_id='sface-2021dec'
+             WHERE assignment.person_id=?1
+               AND assignment.kind='confirmed'
+               AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+               AND asset.missing_since IS NULL
+               AND ((face.right-face.left)*(face.bottom-face.top))>=0.0025
+               AND (?2=X'' OR asset.scope_key=?2 OR (asset.scope_key>=?3 AND (?4 IS NULL OR asset.scope_key<?4)))
+             ORDER BY
+               (face.id=person.representative_face_id AND person.representative_is_manual=1) DESC,
+               (assignment.provenance='rekesz') DESC,
+               coalesce(face.detection_confidence,0) DESC,
+               ((face.right-face.left)*(face.bottom-face.top)) DESC,
+               rekesz_frontal_quality(embedding.landmarks,face.left,face.top,face.right,face.bottom) DESC,
+               face.updated_at DESC,
+               face.id
+             LIMIT 1 OFFSET ?5",
+            params![person_id, scope, prefix, scope_upper, rank],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?],
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((face_id, path, bounds)) => Ok(Some(RepresentativeFace {
+            face_id,
+            path: root.join(decode_relative_path(&path)?),
+            bounds,
+        })),
+        None => Ok(None),
+    }
+}
+
+fn scope_prefix_lower_bound(scope: &[u8]) -> Vec<u8> {
+    let mut prefix = scope.to_vec();
+    prefix.push(b'/');
+    prefix
 }
 pub fn list_person_faces_page(
     root: &Path,
@@ -2061,6 +2267,32 @@ pub fn list_person_faces_page_cancellable(
     subtree: Option<&Path>,
     offset: u64,
     limit: usize,
+    cancelled: Arc<AtomicBool>,
+) -> Result<FaceReviewPage> {
+    list_person_faces_page_filtered(root, person_id, subtree, offset, limit, false, cancelled)
+}
+
+/// Lists only `suggested` face assignments for one person, with `total`
+/// matching the suggested count so per-person triage pagination terminates
+/// accurately when all suggestions are exhausted.
+pub fn list_person_suggested_faces_page_cancellable(
+    root: &Path,
+    person_id: i64,
+    subtree: Option<&Path>,
+    offset: u64,
+    limit: usize,
+    cancelled: Arc<AtomicBool>,
+) -> Result<FaceReviewPage> {
+    list_person_faces_page_filtered(root, person_id, subtree, offset, limit, true, cancelled)
+}
+
+fn list_person_faces_page_filtered(
+    root: &Path,
+    person_id: i64,
+    subtree: Option<&Path>,
+    offset: u64,
+    limit: usize,
+    suggested_only: bool,
     cancelled: Arc<AtomicBool>,
 ) -> Result<FaceReviewPage> {
     let path = super::catalog_path(root);
@@ -2094,16 +2326,26 @@ pub fn list_person_faces_page_cancellable(
         })
         .transpose()?;
     let limit = limit.clamp(1, 500);
-    let path_matches = "(?2 IS NULL OR substr(asset.scope_key, 1, length(?2))=?2)";
+    let prefix_upper = prefix.as_deref().and_then(super::scope_prefix_upper_bound);
+    let path_matches =
+        "(?2 IS NULL OR (asset.scope_key>=?2 AND (?3 IS NULL OR asset.scope_key<?3)))";
+    let kind_filter = if suggested_only {
+        " AND assignment.kind='suggested'"
+    } else {
+        ""
+    };
     let count_sql = format!(
         "SELECT count(*) FROM effective_face_assignments assignment
          JOIN faces face ON face.id=assignment.face_id
          JOIN assets asset ON asset.id=face.asset_id
          WHERE assignment.person_id=?1 AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
-           AND {path_matches}"
+           AND asset.missing_since IS NULL{kind_filter} AND {path_matches}"
     );
-    let total: i64 =
-        connection.query_row(&count_sql, params![person_id, prefix], |row| row.get(0))?;
+    let total: i64 = connection.query_row(
+        &count_sql,
+        params![person_id, prefix, prefix_upper.as_deref()],
+        |row| row.get(0),
+    )?;
     let sql = format!(
         "SELECT face.id, assignment.person_id, person.display_name, asset.relative_path,
                 face.left, face.top, face.right, face.bottom, face.origin,
@@ -2113,14 +2355,20 @@ pub fn list_person_faces_page_cancellable(
          JOIN faces face ON face.id=assignment.face_id
          JOIN assets asset ON asset.id=face.asset_id
          WHERE assignment.person_id=?1 AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
-           AND {path_matches}
+           AND asset.missing_since IS NULL{kind_filter} AND {path_matches}
          ORDER BY (assignment.kind='suggested') DESC,
                   coalesce(assignment.confidence, 0) DESC, face.id
-         LIMIT ?3 OFFSET ?4"
+         LIMIT ?4 OFFSET ?5"
     );
     let mut query = connection.prepare(&sql)?;
     let rows = query.query_map(
-        params![person_id, prefix, limit as i64, offset as i64],
+        params![
+            person_id,
+            prefix,
+            prefix_upper.as_deref(),
+            limit as i64,
+            offset as i64
+        ],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -2196,6 +2444,7 @@ pub fn person_confirmed_photos_cancellable(
          JOIN assets asset ON asset.id=face.asset_id
          WHERE assignment.person_id=?1 AND assignment.kind='confirmed'
            AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+           AND asset.missing_since IS NULL
          ORDER BY asset.relative_path",
     )?;
     let mut photos = Vec::new();
@@ -2286,11 +2535,18 @@ pub fn apply_decisions(root: &Path, batch: &DecisionBatch) -> Result<DecisionBat
     for command in &batch.commands {
         let previous = local_face_state(&transaction, command.face_id)?;
         let mut affected_people = face_person_ids(&transaction, command.face_id)?;
-        recognition_people.extend(affected_people.iter().copied());
+        let confirmed_before = confirmed_face_person_ids(&transaction, command.face_id)?;
         recognition_faces.insert(command.face_id);
         apply_decision(&transaction, command)?;
         affected_people.extend(face_person_ids(&transaction, command.face_id)?);
-        recognition_people.extend(affected_people.iter().copied());
+        let confirmed_after = confirmed_face_person_ids(&transaction, command.face_id)?;
+        // Only rebuild person prototypes when a person's confirmed faces actually
+        // changed; rejecting or ignoring a suggestion never alters prototypes.
+        recognition_people.extend(
+            confirmed_before
+                .symmetric_difference(&confirmed_after)
+                .copied(),
+        );
         if let Some(person_id) = command.person_id {
             affected_people.insert(person_id);
         }
@@ -2376,13 +2632,18 @@ pub fn undo_most_recent_decision_batch(root: &Path) -> Result<Option<String>> {
     let mut recognition_faces = BTreeSet::new();
     for (face_id, person_id, encoded) in states {
         let mut affected_people = face_person_ids(&transaction, face_id)?;
-        recognition_people.extend(affected_people.iter().copied());
+        let confirmed_before = confirmed_face_person_ids(&transaction, face_id)?;
         recognition_faces.insert(face_id);
         let state: LocalFaceState = serde_json::from_str(&encoded)
             .with_context(|| format!("decision batch {batch_id} cannot be undone"))?;
         restore_local_face_state(&transaction, face_id, &state)?;
         affected_people.extend(face_person_ids(&transaction, face_id)?);
-        recognition_people.extend(affected_people.iter().copied());
+        let confirmed_after = confirmed_face_person_ids(&transaction, face_id)?;
+        recognition_people.extend(
+            confirmed_before
+                .symmetric_difference(&confirmed_after)
+                .copied(),
+        );
         affected_people.extend(state.representatives.iter().map(|entry| entry.0));
         if let Some(person_id) = person_id {
             affected_people.insert(person_id);
@@ -2494,6 +2755,14 @@ fn face_person_ids(transaction: &Transaction<'_>, face_id: i64) -> Result<BTreeS
         "SELECT person_id FROM face_assignments WHERE face_id=?1
          UNION SELECT id FROM people WHERE representative_face_id=?1",
     )?;
+    Ok(query
+        .query_map([face_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn confirmed_face_person_ids(transaction: &Transaction<'_>, face_id: i64) -> Result<BTreeSet<i64>> {
+    let mut query =
+        transaction.prepare("SELECT person_id FROM effective_confirmations WHERE face_id=?1")?;
     Ok(query
         .query_map([face_id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -2702,7 +2971,15 @@ pub fn create_person_from_faces(root: &Path, name: &str, face_ids: &[i64]) -> Re
         [name],
     )?;
     let person_id = transaction.last_insert_rowid();
+    let batch_id: String = transaction.query_row(
+        "SELECT 'create-' || lower(hex(randomblob(12)))",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut affected_people = BTreeSet::from([person_id]);
     for face_id in &face_ids {
+        let previous = local_face_state(&transaction, *face_id)?;
+        affected_people.extend(confirmed_face_person_ids(&transaction, *face_id)?);
         apply_decision(
             &transaction,
             &DecisionCommand {
@@ -2711,8 +2988,21 @@ pub fn create_person_from_faces(root: &Path, name: &str, face_ids: &[i64]) -> Re
                 action: DecisionAction::Confirm,
             },
         )?;
+        transaction.execute(
+            "INSERT INTO face_decision_journal(batch_id, face_id, person_id, previous_state,
+                                               next_state, created_at)
+             VALUES(?1, ?2, ?3, ?4, 'confirmed', datetime('now'))",
+            params![
+                batch_id,
+                face_id,
+                person_id,
+                serde_json::to_string(&previous)?
+            ],
+        )?;
     }
-    refresh_recognition_models(&transaction, &[person_id], &face_ids)?;
+    touch_people(&transaction, &affected_people)?;
+    let affected_people: Vec<i64> = affected_people.into_iter().collect();
+    refresh_recognition_models(&transaction, &affected_people, &face_ids)?;
     finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
     Ok(person_id)
@@ -2725,7 +3015,15 @@ pub fn assign_faces_to_person(root: &Path, person_id: i64, face_ids: &[i64]) -> 
     validate_people(&transaction, &[person_id])?;
     validate_faces(&transaction, &face_ids)?;
     begin_people_summary_bulk(&transaction)?;
+    let batch_id: String = transaction.query_row(
+        "SELECT 'assign-' || lower(hex(randomblob(12)))",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut affected_people = BTreeSet::from([person_id]);
     for face_id in &face_ids {
+        let previous = local_face_state(&transaction, *face_id)?;
+        affected_people.extend(confirmed_face_person_ids(&transaction, *face_id)?);
         apply_decision(
             &transaction,
             &DecisionCommand {
@@ -2734,8 +3032,21 @@ pub fn assign_faces_to_person(root: &Path, person_id: i64, face_ids: &[i64]) -> 
                 action: DecisionAction::Confirm,
             },
         )?;
+        transaction.execute(
+            "INSERT INTO face_decision_journal(batch_id, face_id, person_id, previous_state,
+                                               next_state, created_at)
+             VALUES(?1, ?2, ?3, ?4, 'confirmed', datetime('now'))",
+            params![
+                batch_id,
+                face_id,
+                person_id,
+                serde_json::to_string(&previous)?
+            ],
+        )?;
     }
-    refresh_recognition_models(&transaction, &[person_id], &face_ids)?;
+    touch_people(&transaction, &affected_people)?;
+    let affected_people: Vec<i64> = affected_people.into_iter().collect();
+    refresh_recognition_models(&transaction, &affected_people, &face_ids)?;
     finish_people_summary_bulk(&transaction)?;
     transaction.commit()?;
     Ok(())
@@ -3227,10 +3538,13 @@ fn list_special_face_page_inner(
         });
     }
     let limit = limit.clamp(1, 500);
-    let path_matches = "(?1 IS NULL OR substr(asset.scope_key, 1, length(?1))=?1)";
+    let prefix_upper = prefix.as_deref().and_then(super::scope_prefix_upper_bound);
+    let path_matches =
+        "(?1 IS NULL OR (asset.scope_key>=?1 AND (?2 IS NULL OR asset.scope_key<?2)))";
     let predicate = if unnamed {
-        "NOT EXISTS (SELECT 1 FROM effective_face_assignments confirmed
-                     WHERE confirmed.face_id=face.id AND confirmed.kind='confirmed')"
+        "NOT EXISTS (SELECT 1 FROM effective_face_assignments assigned
+                     WHERE assigned.face_id=face.id
+                       AND assigned.kind IN ('confirmed', 'suggested'))"
     } else {
         "assignment.kind='suggested'"
     };
@@ -3243,9 +3557,14 @@ fn list_special_face_page_inner(
         "SELECT count(*) FROM faces face {joins}
          JOIN assets asset ON asset.id=face.asset_id
          WHERE face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+           AND asset.missing_since IS NULL
            AND {path_matches} AND {predicate}"
     );
-    let total: i64 = connection.query_row(&count_sql, [prefix.as_deref()], |row| row.get(0))?;
+    let total: i64 = connection.query_row(
+        &count_sql,
+        params![prefix.as_deref(), prefix_upper.as_deref()],
+        |row| row.get(0),
+    )?;
     let assignment_columns = if unnamed {
         "0, NULL, 'unassigned', face.origin, NULL"
     } else {
@@ -3267,23 +3586,27 @@ fn list_special_face_page_inner(
          FROM faces face {joins} {people_join}
          JOIN assets asset ON asset.id=face.asset_id
          WHERE face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+           AND asset.missing_since IS NULL
            AND {path_matches} AND {predicate}
-         ORDER BY {ordering} LIMIT ?2 OFFSET ?3"
+         ORDER BY {ordering} LIMIT ?3 OFFSET ?4"
     );
     let mut query = connection.prepare(&sql)?;
-    let rows = query.query_map(params![prefix, limit as i64, offset as i64], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<f32>>(5)?,
-            row.get::<_, Vec<u8>>(6)?,
-            [row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?],
-            row.get::<_, String>(11)?,
-        ))
-    })?;
+    let rows = query.query_map(
+        params![prefix, prefix_upper.as_deref(), limit as i64, offset as i64],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<f32>>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
+                [row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?],
+                row.get::<_, String>(11)?,
+            ))
+        },
+    )?;
     let mut items = Vec::new();
     for row in rows {
         let (
@@ -3337,7 +3660,12 @@ pub fn list_fresh_special_pages_with_authoritative_reads_denied(root: &Path) -> 
 }
 
 pub fn diagnostics(root: &Path) -> Result<PeopleDiagnostics> {
-    let connection = writable_connection(root)?;
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        bail!("Rekesz catalog does not exist");
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    super::validate_schema(&connection)?;
     let schema_version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let count = |sql: &str| -> Result<u64> {
         let value: i64 = connection.query_row(sql, [], |row| row.get(0))?;
@@ -3520,6 +3848,578 @@ fn valid_bounds(bounds: [f32; 4]) -> bool {
         && bounds[3] <= 1.0
         && bounds[0] < bounds[2]
         && bounds[1] < bounds[3]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnnamedFaceCluster {
+    pub cluster_id: usize,
+    pub faces: Vec<FaceReviewItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetFaceOverlay {
+    pub face_id: i64,
+    pub bounds: [f32; 4],
+    pub origin: FaceOrigin,
+    pub kind: FaceAssignmentKind,
+    pub person_id: Option<i64>,
+    pub person_name: Option<String>,
+    pub confidence: Option<f32>,
+}
+
+/// Returns the number of catalog assets currently marked missing on disk.
+pub fn count_missing_assets(root: &Path) -> Result<u64> {
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    super::validate_schema(&connection)?;
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM assets WHERE missing_since IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
+
+/// Permanently removes catalog assets marked missing on disk, cascading their
+/// faces and assignments and refreshing prototypes for any affected people.
+pub fn purge_missing_assets(root: &Path) -> Result<u64> {
+    let mut connection = writable_connection(root)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    begin_people_summary_bulk(&transaction)?;
+    let affected_people: Vec<i64> = {
+        let mut stmt = transaction.prepare(
+            "SELECT DISTINCT assignment.person_id
+             FROM effective_confirmations assignment
+             JOIN faces face ON face.id=assignment.face_id
+             JOIN assets asset ON asset.id=face.asset_id
+             WHERE asset.missing_since IS NOT NULL",
+        )?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let deleted = transaction.execute("DELETE FROM assets WHERE missing_since IS NOT NULL", [])?;
+    if !affected_people.is_empty() {
+        let people_set: BTreeSet<i64> = affected_people.iter().copied().collect();
+        touch_people(&transaction, &people_set)?;
+        refresh_recognition_models(&transaction, &affected_people, &[])?;
+    }
+    finish_people_summary_bulk(&transaction)?;
+    transaction.commit()?;
+    Ok(deleted as u64)
+}
+
+/// Deletes a person record along with its assignments, prototypes, and
+/// suggestions, returning previously confirmed faces to the unnamed pool.
+pub fn delete_person(root: &Path, person_id: i64) -> Result<()> {
+    let mut connection = writable_connection(root)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    validate_people(&transaction, &[person_id])?;
+    begin_people_summary_bulk(&transaction)?;
+    let affected_faces: Vec<i64> = {
+        let mut stmt = transaction
+            .prepare("SELECT DISTINCT face_id FROM face_assignments WHERE person_id=?1")?;
+        stmt.query_map([person_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    transaction.execute(
+        "DELETE FROM person_prototypes WHERE person_id=?1",
+        [person_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM recognition_suggestions WHERE person_id=?1",
+        [person_id],
+    )?;
+    transaction.execute("DELETE FROM people WHERE id=?1", [person_id])?;
+    refresh_recognition_models(&transaction, &[], &affected_faces)?;
+    finish_people_summary_bulk(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Lists faces that were marked ignored (either locally or imported as ignored)
+/// so the user can review and restore accidentally ignored faces.
+pub fn list_ignored_faces_page_cancellable(
+    root: &Path,
+    subtree: Option<&Path>,
+    offset: u64,
+    limit: usize,
+    cancelled: Arc<AtomicBool>,
+) -> Result<FaceReviewPage> {
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        return Ok(FaceReviewPage {
+            items: Vec::new(),
+            total: 0,
+            offset,
+        });
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    let query_cancelled = cancelled.clone();
+    connection.progress_handler(1_000, Some(move || query_cancelled.load(Ordering::Acquire)))?;
+    super::validate_schema(&connection)?;
+    let prefix = subtree
+        .filter(|path| *path != root)
+        .map(|path| {
+            path.strip_prefix(root)
+                .with_context(|| {
+                    format!(
+                        "scope {} is outside library {}",
+                        path.display(),
+                        root.display()
+                    )
+                })
+                .and_then(scope_key)
+        })
+        .transpose()?;
+    let prefix_upper = prefix.as_deref().and_then(super::scope_prefix_upper_bound);
+    let path_matches =
+        "(?1 IS NULL OR (asset.scope_key>=?1 AND (?2 IS NULL OR asset.scope_key<?2)))";
+    let limit = limit.clamp(1, 500);
+    let total: i64 = connection.query_row(
+        &format!(
+            "SELECT count(*) FROM faces face
+             JOIN assets asset ON asset.id=face.asset_id
+             WHERE face.retired=0 AND (face.ignored=1 OR face.locally_ignored=1)
+               AND asset.missing_since IS NULL AND {path_matches}"
+        ),
+        params![prefix.as_deref(), prefix_upper.as_deref()],
+        |row| row.get(0),
+    )?;
+    let mut query = connection.prepare(&format!(
+        "SELECT face.id, asset.relative_path, face.left, face.top, face.right, face.bottom, face.origin
+         FROM faces face
+         JOIN assets asset ON asset.id=face.asset_id
+         WHERE face.retired=0 AND (face.ignored=1 OR face.locally_ignored=1)
+           AND asset.missing_since IS NULL AND {path_matches}
+         ORDER BY face.updated_at DESC, face.id
+         LIMIT ?3 OFFSET ?4"
+    ))?;
+    let rows = query.query_map(
+        params![
+            prefix.as_deref(),
+            prefix_upper.as_deref(),
+            limit as i64,
+            offset as i64
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                [
+                    row.get::<_, f32>(2)?,
+                    row.get::<_, f32>(3)?,
+                    row.get::<_, f32>(4)?,
+                    row.get::<_, f32>(5)?,
+                ],
+                row.get::<_, String>(6)?,
+            ))
+        },
+    )?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (face_id, rel, bounds, origin) = row?;
+        items.push(FaceReviewItem {
+            face_id,
+            person_id: 0,
+            person_name: None,
+            path: root.join(decode_relative_path(&rel)?),
+            bounds,
+            origin: FaceOrigin::parse(&origin),
+            kind: FaceAssignmentKind::Unassigned,
+            provenance: origin,
+            confidence: None,
+        });
+    }
+    Ok(FaceReviewPage {
+        items,
+        total: total.max(0) as u64,
+        offset,
+    })
+}
+
+/// Restores previously ignored faces back into active People & recognition views.
+pub fn restore_ignored_faces(root: &Path, face_ids: &[i64]) -> Result<u64> {
+    let face_ids = validated_face_selection(face_ids)?;
+    let mut connection = writable_connection(root)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    begin_people_summary_bulk(&transaction)?;
+    let mut restored = 0_u64;
+    for face_id in &face_ids {
+        let changed = transaction.execute(
+            "UPDATE faces SET ignored=0, locally_ignored=0, updated_at=datetime('now')
+             WHERE id=?1 AND retired=0 AND (ignored=1 OR locally_ignored=1)",
+            [face_id],
+        )?;
+        restored += changed as u64;
+    }
+    if restored > 0 {
+        refresh_recognition_models(&transaction, &[], &face_ids)?;
+    }
+    finish_people_summary_bulk(&transaction)?;
+    transaction.commit()?;
+    Ok(restored)
+}
+
+/// Searches people by case-insensitive substring match on `display_name`,
+/// ordered by prefix matches first, then confirmed count, then name.
+pub fn search_people_by_name(root: &Path, query: &str, limit: usize) -> Result<Vec<PersonSummary>> {
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    super::validate_schema(&connection)?;
+    let trimmed = query.trim();
+    let like_pattern = format!("%{}%", trimmed.to_lowercase());
+    let prefix_pattern = format!("{}%", trimmed.to_lowercase());
+    let limit = limit.clamp(1, 500) as i64;
+    let mut stmt = connection.prepare(
+        "SELECT p.id, p.display_name,
+                (SELECT count(*) FROM effective_face_assignments a
+                 JOIN faces f ON f.id=a.face_id
+                 JOIN assets asset ON asset.id=f.asset_id
+                 WHERE a.person_id=p.id AND a.kind='confirmed'
+                   AND f.retired=0 AND f.ignored=0 AND f.locally_ignored=0
+                   AND asset.missing_since IS NULL) AS confirmed_count,
+                (SELECT count(*) FROM effective_face_assignments a
+                 JOIN faces f ON f.id=a.face_id
+                 JOIN assets asset ON asset.id=f.asset_id
+                 WHERE a.person_id=p.id AND a.kind='suggested'
+                   AND f.retired=0 AND f.ignored=0 AND f.locally_ignored=0
+                   AND asset.missing_since IS NULL) AS suggested_count
+         FROM people p
+         WHERE (?1 = '' OR lower(p.display_name) LIKE ?2)
+         ORDER BY (lower(p.display_name) LIKE ?3) DESC,
+                  confirmed_count DESC, lower(p.display_name), p.id
+         LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(
+        params![trimmed, like_pattern, prefix_pattern, limit],
+        |row| {
+            Ok(PersonSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                confirmed_faces: row.get::<_, i64>(2)?.max(0),
+                suggested_faces: row.get::<_, i64>(3)?.max(0),
+                representative_face_id: None,
+                representative: None,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Groups recurring unnamed (unconfirmed & unsuggested) faces in scope into
+/// visual similarity clusters using a cosine k-NN graph and deterministic
+/// Chinese Whispers so users can name a whole cluster in one action.
+pub fn list_unnamed_face_clusters(
+    root: &Path,
+    subtree: Option<&Path>,
+    min_cluster_size: usize,
+    limit: usize,
+) -> Result<Vec<UnnamedFaceCluster>> {
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = super::open_catalog_reader(&path)?;
+    super::validate_schema(&connection)?;
+    let prefix = subtree
+        .filter(|path| *path != root)
+        .map(|path| {
+            path.strip_prefix(root)
+                .with_context(|| {
+                    format!(
+                        "scope {} is outside library {}",
+                        path.display(),
+                        root.display()
+                    )
+                })
+                .and_then(scope_key)
+        })
+        .transpose()?;
+    let prefix_upper = prefix.as_deref().and_then(super::scope_prefix_upper_bound);
+    let path_matches =
+        "(?1 IS NULL OR (asset.scope_key>=?1 AND (?2 IS NULL OR asset.scope_key<?2)))";
+    // Cap input to keep interactive clustering fast (< 50 ms).
+    const MAX_CLUSTER_INPUT: i64 = 2_000;
+    const CLUSTER_COSINE_THRESHOLD: f32 = 0.50;
+    let mut stmt = connection.prepare(&format!(
+        "SELECT face.id, asset.relative_path, face.left, face.top, face.right, face.bottom,
+                face.origin, embedding.dimensions, embedding.vector
+         FROM faces face
+         JOIN assets asset ON asset.id=face.asset_id
+         JOIN face_embeddings embedding ON embedding.face_id=face.id
+           AND embedding.model_id=?3
+         WHERE face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+           AND asset.missing_since IS NULL
+           AND {path_matches}
+           AND NOT EXISTS (SELECT 1 FROM effective_face_assignments assigned
+                           WHERE assigned.face_id=face.id
+                             AND assigned.kind IN ('confirmed', 'suggested'))
+         ORDER BY face.id DESC
+         LIMIT ?4"
+    ))?;
+    let mut items: Vec<FaceReviewItem> = Vec::new();
+    let mut vectors: Vec<Vec<f32>> = Vec::new();
+    let rows = stmt.query_map(
+        params![
+            prefix.as_deref(),
+            prefix_upper.as_deref(),
+            super::recognition::PRODUCTION_SFACE_MODEL_ID,
+            MAX_CLUSTER_INPUT
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                [
+                    row.get::<_, f32>(2)?,
+                    row.get::<_, f32>(3)?,
+                    row.get::<_, f32>(4)?,
+                    row.get::<_, f32>(5)?,
+                ],
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (face_id, rel, bounds, origin, dims, bytes) = row?;
+        let Ok(dims) = usize::try_from(dims) else {
+            continue;
+        };
+        if dims == 0 || bytes.len() != dims * 4 {
+            continue;
+        }
+        let mut vec: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        if super::recognition_policy::normalize(&mut vec).is_err() {
+            continue;
+        }
+        items.push(FaceReviewItem {
+            face_id,
+            person_id: 0,
+            person_name: None,
+            path: root.join(decode_relative_path(&rel)?),
+            bounds,
+            origin: FaceOrigin::parse(&origin),
+            kind: FaceAssignmentKind::Unassigned,
+            provenance: origin,
+            confidence: None,
+        });
+        vectors.push(vec);
+    }
+    let n = vectors.len();
+    let min_size = min_cluster_size.max(2);
+    if n < min_size {
+        return Ok(Vec::new());
+    }
+    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if vectors[i].len() == vectors[j].len() {
+                let sim = super::recognition_policy::dot(&vectors[i], &vectors[j]);
+                if sim >= CLUSTER_COSINE_THRESHOLD {
+                    adj[i].push((j, sim));
+                    adj[j].push((i, sim));
+                }
+            }
+        }
+    }
+    // Deterministic Chinese Whispers label propagation.
+    let mut labels: Vec<usize> = (0..n).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
+    for _ in 0..12 {
+        let mut changed = false;
+        for &node in &order {
+            if adj[node].is_empty() {
+                continue;
+            }
+            let mut weights: BTreeMap<usize, f32> = BTreeMap::new();
+            for &(neighbor, weight) in &adj[node] {
+                *weights.entry(labels[neighbor]).or_insert(0.0) += weight;
+            }
+            if let Some((&best_label, _)) = weights
+                .iter()
+                .max_by(|(la, wa), (lb, wb)| wa.total_cmp(wb).then_with(|| lb.cmp(la)))
+                && best_label != labels[node]
+            {
+                labels[node] = best_label;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, label) in labels.into_iter().enumerate() {
+        groups.entry(label).or_default().push(idx);
+    }
+    let mut clusters: Vec<Vec<usize>> = groups
+        .into_values()
+        .filter(|members| members.len() >= min_size)
+        .collect();
+    clusters.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+    clusters.truncate(limit.clamp(1, 100));
+    Ok(clusters
+        .into_iter()
+        .enumerate()
+        .map(|(cluster_id, members)| UnnamedFaceCluster {
+            cluster_id,
+            faces: members.into_iter().map(|i| items[i].clone()).collect(),
+        })
+        .collect())
+}
+
+/// Lists all active (non-retired, non-ignored) faces on a specific photo for
+/// the Image Viewer face overlay.
+pub fn list_asset_faces(root: &Path, photo_path: &Path) -> Result<Vec<AssetFaceOverlay>> {
+    let path = super::catalog_path(root);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let Ok(relative) = photo_path.strip_prefix(root) else {
+        return Ok(Vec::new());
+    };
+    let encoded = encode_relative_path(relative)?;
+    let connection = super::open_catalog_reader(&path)?;
+    super::validate_schema(&connection)?;
+    let mut stmt = connection.prepare(
+        "SELECT face.id, face.left, face.top, face.right, face.bottom, face.origin,
+                assignment.kind, assignment.person_id, person.display_name, assignment.confidence
+         FROM faces face
+         JOIN assets asset ON asset.id=face.asset_id
+         LEFT JOIN effective_face_assignments assignment ON assignment.face_id=face.id
+         LEFT JOIN people person ON person.id=assignment.person_id
+         WHERE asset.relative_path=?1
+           AND face.retired=0 AND face.ignored=0 AND face.locally_ignored=0
+         ORDER BY face.id, (assignment.kind='confirmed') DESC, coalesce(assignment.confidence, 0) DESC",
+    )?;
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    let rows = stmt.query_map([encoded], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            [
+                row.get::<_, f32>(1)?,
+                row.get::<_, f32>(2)?,
+                row.get::<_, f32>(3)?,
+                row.get::<_, f32>(4)?,
+            ],
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<f32>>(9)?,
+        ))
+    })?;
+    for row in rows {
+        let (face_id, bounds, origin, kind_str, person_id, person_name, confidence) = row?;
+        if !seen.insert(face_id) {
+            continue;
+        }
+        let kind = match kind_str.as_deref() {
+            Some("confirmed") => FaceAssignmentKind::Confirmed,
+            Some("suggested") => FaceAssignmentKind::Suggested,
+            _ => FaceAssignmentKind::Unassigned,
+        };
+        result.push(AssetFaceOverlay {
+            face_id,
+            bounds,
+            origin: FaceOrigin::parse(&origin),
+            kind,
+            person_id,
+            person_name,
+            confidence,
+        });
+    }
+    Ok(result)
+}
+
+/// Manually draws and saves a `RekeszManual` face region on a photo, optionally
+/// confirming it to an existing `person_id` or creating a new person with
+/// `new_person_name`.
+pub fn add_manual_face(
+    root: &Path,
+    photo_path: &Path,
+    bounds: [f32; 4],
+    person_id: Option<i64>,
+    new_person_name: Option<&str>,
+) -> Result<i64> {
+    if !valid_bounds(bounds) {
+        bail!("manual face bounds must be valid normalized coordinates in [0, 1]");
+    }
+    let relative = photo_path.strip_prefix(root).with_context(|| {
+        format!(
+            "photo {} is outside library {}",
+            photo_path.display(),
+            root.display()
+        )
+    })?;
+    let encoded = encode_relative_path(relative)?;
+    let mut connection = writable_connection(root)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    begin_people_summary_bulk(&transaction)?;
+    let aid = asset_id(&transaction, &encoded)?;
+    transaction.execute(
+        "INSERT INTO faces(asset_id, provenance, source_key, left, top, right, bottom,
+                           origin, ignored, locally_ignored, retired, updated_at)
+         VALUES(?1, 'rekesz', 'manual:' || lower(hex(randomblob(16))),
+                ?2, ?3, ?4, ?5, 'rekesz-manual', 0, 0, 0, datetime('now'))",
+        params![aid, bounds[0], bounds[1], bounds[2], bounds[3]],
+    )?;
+    let face_id = transaction.last_insert_rowid();
+    let target_person = if let Some(pid) = person_id {
+        validate_people(&transaction, &[pid])?;
+        Some(pid)
+    } else if let Some(name) = new_person_name {
+        let name = validated_person_name(name)?;
+        transaction.execute(
+            "INSERT INTO people(display_name, locally_renamed, created_at, updated_at)
+             VALUES(?1, 1, datetime('now'), datetime('now'))",
+            [name],
+        )?;
+        Some(transaction.last_insert_rowid())
+    } else {
+        None
+    };
+    if let Some(pid) = target_person {
+        let previous = local_face_state(&transaction, face_id)?;
+        apply_decision(
+            &transaction,
+            &DecisionCommand {
+                face_id,
+                person_id: Some(pid),
+                action: DecisionAction::Confirm,
+            },
+        )?;
+        let batch_id: String = transaction.query_row(
+            "SELECT 'manual-' || lower(hex(randomblob(12)))",
+            [],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO face_decision_journal(batch_id, face_id, person_id, previous_state,
+                                               next_state, created_at)
+             VALUES(?1, ?2, ?3, ?4, 'confirmed', datetime('now'))",
+            params![batch_id, face_id, pid, serde_json::to_string(&previous)?],
+        )?;
+        touch_people(&transaction, &BTreeSet::from([pid]))?;
+    }
+    finish_people_summary_bulk(&transaction)?;
+    transaction.commit()?;
+    Ok(face_id)
 }
 
 #[cfg(test)]

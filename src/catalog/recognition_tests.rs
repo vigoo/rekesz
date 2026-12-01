@@ -37,16 +37,20 @@ fn process(root: &Path, worker: &str) -> Result<usize> {
 
 fn install_test_calibration(connection: &Connection) {
     ensure_recognition_schema(connection).unwrap();
+    let policy = RecognitionPolicy::default();
     connection
         .execute(
             "INSERT INTO recognition_policy_artifacts(model_id, policy_version,
              prototype_algorithm_version, absolute_threshold, nearest_exemplar_threshold,
              second_best_margin, calibration_digest, enabled, installed_at)
-             VALUES(?1, ?2, ?3, .5, .45, .08, zeroblob(32), 1, datetime('now'))",
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, zeroblob(32), 1, datetime('now'))",
             params![
                 MODEL,
                 RECOGNITION_POLICY_VERSION,
-                PROTOTYPE_ALGORITHM_VERSION
+                PROTOTYPE_ALGORITHM_VERSION,
+                policy.absolute_threshold,
+                policy.nearest_exemplar_threshold,
+                policy.second_best_margin
             ],
         )
         .unwrap();
@@ -297,6 +301,7 @@ fn ann_index_retrieves_exact_identity_at_one_hundred_thousand_people() {
                 person_id: index as i64 + 1,
                 generation: 1,
                 exemplars: vec![centroid.clone()],
+                sub_centroids: Vec::new(),
                 centroid,
             }
         })
@@ -341,6 +346,7 @@ fn ann_rebuild_observes_cancellation_before_graph_mutation() {
             person_id,
             generation: 1,
             centroid: vec![1.0, 0.0, 0.0],
+            sub_centroids: Vec::new(),
             exemplars: vec![vec![1.0, 0.0, 0.0]],
         })
         .collect();
@@ -367,6 +373,7 @@ fn ann_construction_yields_to_foreground_and_cancels_after_start() {
                 person_id,
                 generation: 1,
                 exemplars: vec![centroid.clone()],
+                sub_centroids: Vec::new(),
                 centroid,
             }
         })
@@ -425,6 +432,7 @@ fn ann_randomized_rebuilds_match_exact_second_best_ground_truth() {
                         person_id: index + 100,
                         generation,
                         exemplars: vec![centroid.clone()],
+                        sub_centroids: Vec::new(),
                         centroid,
                     }
                 })
@@ -737,6 +745,7 @@ fn five_hundred_twelve_dimension_generation_churn_releases_old_indexes() {
                 person_id,
                 generation: 1,
                 exemplars: vec![centroid.clone()],
+                sub_centroids: Vec::new(),
                 centroid,
             }
         })
@@ -776,6 +785,7 @@ fn real_dimension_multi_query_is_exact_and_metric_prunes_ann_candidates() {
                 person_id: person_id as i64,
                 generation: 1,
                 exemplars: vec![centroid.clone()],
+                sub_centroids: Vec::new(),
                 centroid,
             }
         })
@@ -1089,10 +1099,8 @@ fn ann_release_100k_512d_cached_overlap_throughput_and_resources() {
         elapsed
     };
     let row_cancellation = cancel_at(TestBuildPhase::SqlRows);
-    let metric_cancellation = cancel_at(TestBuildPhase::MetricNodes);
     let hnsw_cancellation = cancel_at(TestBuildPhase::HnswInsertions);
     assert!(row_cancellation <= scaled_budget(std::time::Duration::from_millis(100)));
-    assert!(metric_cancellation <= scaled_budget(std::time::Duration::from_millis(100)));
     assert!(hnsw_cancellation <= scaled_budget(std::time::Duration::from_millis(100)));
     let retry_started = std::time::Instant::now();
     let retried = cached_prototype_index(root.path(), &connection, MODEL, None).unwrap();
@@ -1186,12 +1194,11 @@ fn ann_release_100k_512d_cached_overlap_throughput_and_resources() {
     eprintln!(
         "ANN_RELEASE_RESOURCE dimensions=512 people=100000 active_generations=2 \
              peak_rss_delta={peak_delta} build_ms={} production_query_ms={} validation_ms={} certified_nodes={visited} \
-             unseeded_nodes={unseeded_visited} row_cancel_ms={} metric_cancel_ms={} hnsw_cancel_ms={} retry_ms={}",
+             unseeded_nodes={unseeded_visited} row_cancel_ms={} hnsw_cancel_ms={} retry_ms={}",
         build_elapsed.as_millis(),
         production_query_time.as_millis(),
         query_elapsed.as_millis(),
         row_cancellation.as_millis(),
-        metric_cancellation.as_millis(),
         hnsw_cancellation.as_millis(),
         retry_elapsed.as_millis()
     );
@@ -1213,7 +1220,7 @@ fn durable_refresh_queue_rebuilds_and_retries_without_partial_results() {
                 |row| { row.get::<_, i64>(0) }
             )
             .unwrap(),
-        4
+        3
     );
     drop(connection);
     assert_eq!(process(root.path(), "worker-a").unwrap(), 3);
@@ -1351,12 +1358,13 @@ fn shipped_policy_activates_fresh_catalog_and_confirmation_improves_later_sugges
     assert!(ensure_production_calibration(root.path()).unwrap());
     assert!(!ensure_production_calibration(root.path()).unwrap());
     let status = production_calibration_status(&writable_connection(root.path()).unwrap()).unwrap();
+    let expected_digest = production_policy_digest();
     assert_eq!(
         status,
         CalibrationStatus {
             active: true,
             policy_version: RECOGNITION_POLICY_VERSION,
-            artifact_digest: PRODUCTION_SFACE_POLICY_DIGEST.to_owned(),
+            artifact_digest: expected_digest.clone(),
         }
     );
     let diagnostics = crate::catalog::people::diagnostics(root.path()).unwrap();
@@ -1365,10 +1373,7 @@ fn shipped_policy_activates_fresh_catalog_and_confirmation_improves_later_sugges
         diagnostics.recognition_policy_version,
         RECOGNITION_POLICY_VERSION
     );
-    assert_eq!(
-        diagnostics.recognition_policy_digest,
-        PRODUCTION_SFACE_POLICY_DIGEST
-    );
+    assert_eq!(diagnostics.recognition_policy_digest, expected_digest);
 
     crate::catalog::people::apply_decisions(
         root.path(),
@@ -1413,6 +1418,50 @@ fn shipped_policy_activates_fresh_catalog_and_confirmation_improves_later_sugges
         1,
         "a real decision must feed the shipped policy and affect a later face"
     );
+}
+
+#[test]
+fn ensure_production_calibration_upgrades_legacy_digest_without_rescore() {
+    let root = fixture();
+    assert!(ensure_production_calibration(root.path()).unwrap());
+    let connection = writable_connection(root.path()).unwrap();
+    // Simulate a legacy catalog whose policy thresholds & versions match, but
+    // whose stored calibration_digest was an older file-SHA256.
+    connection
+        .execute(
+            "UPDATE recognition_policy_artifacts SET calibration_digest=?1 WHERE model_id=?2",
+            params![vec![0xAB_u8; 32], PRODUCTION_SFACE_MODEL_ID],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM recognition_refresh_queue", [])
+        .unwrap();
+    connection
+        .execute("DELETE FROM recognition_rescore_state", [])
+        .unwrap();
+    drop(connection);
+
+    assert!(
+        !ensure_production_calibration(root.path()).unwrap(),
+        "matching thresholds & versions must upgrade digest in-place without triggering rescore"
+    );
+    let connection = writable_connection(root.path()).unwrap();
+    assert!(
+        production_calibration_status(&connection).unwrap().active,
+        "upgraded policy must be active"
+    );
+    let queued: i64 = connection
+        .query_row("SELECT count(*) FROM recognition_refresh_queue", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(queued, 0, "no refresh queue work should be enqueued");
+    let rescore_rows: i64 = connection
+        .query_row("SELECT count(*) FROM recognition_rescore_state", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rescore_rows, 0, "no global rescore should be enqueued");
 }
 
 #[test]
@@ -1760,7 +1809,7 @@ fn compare_and_store_discards_snapshot_when_a_new_prototype_appears() {
 }
 
 #[test]
-fn generation_bump_hides_old_rekesz_suggestion_before_rescore() {
+fn generation_bump_keeps_existing_rekesz_suggestion_visible_until_rescored() {
     let root = fixture();
     let (connection, queue_id, calculation) = claimed_face_calculation(root.path());
     assert!(
@@ -1780,6 +1829,8 @@ fn generation_bump_hides_old_rekesz_suggestion_before_rescore() {
         1
     );
     bump_index_generation(&connection, MODEL).unwrap();
+    // Bumping the index generation when another person changes must NOT wipe out
+    // all visible Rekesz suggestions across the library while rescoring catches up.
     assert_eq!(
         connection
             .query_row(
@@ -1789,8 +1840,163 @@ fn generation_bump_hides_old_rekesz_suggestion_before_rescore() {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap(),
-        0
+        1
     );
+}
+
+#[test]
+fn rejecting_lookalike_twin_preserves_margin_guard_against_runner_up() {
+    let root = fixture();
+    let connection = writable_connection(root.path()).unwrap();
+    // Person 1 (Twin A): [1, 0, 0]
+    // Person 2 (Twin B): [0.96, 0.28, 0] (close lookalike)
+    // Candidate face 4: [0.99, 0.14, 0] — dot(Twin A)=0.99, dot(Twin B)=0.9896
+    // Rejecting Twin A must keep Twin A in the runner-up margin denominator so
+    // Twin B is NOT falsely suggested!
+    let mut twin_a = vec![1.0_f32, 0.0, 0.0];
+    let mut twin_b = vec![0.96_f32, 0.28, 0.0];
+    let mut query = vec![0.99_f32, 0.14, 0.0];
+    normalize(&mut twin_a).unwrap();
+    normalize(&mut twin_b).unwrap();
+    normalize(&mut query).unwrap();
+    connection
+        .execute(
+            "UPDATE face_embeddings SET vector=?1 WHERE face_id=4",
+            [encode_embedding(&query)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO face_assignments(face_id, person_id, kind, provenance, updated_at)
+             VALUES(4, 1, 'rejected', 'rekesz', datetime('now'))",
+            [],
+        )
+        .unwrap();
+    let prototypes = vec![
+        Prototype {
+            person_id: 1,
+            generation: 1,
+            centroid: twin_a.clone(),
+            sub_centroids: vec![twin_a.clone()],
+            exemplars: vec![twin_a],
+        },
+        Prototype {
+            person_id: 2,
+            generation: 1,
+            centroid: twin_b.clone(),
+            sub_centroids: vec![twin_b.clone()],
+            exemplars: vec![twin_b],
+        },
+    ];
+    let index = build_prototype_index(prototypes, 1, None).unwrap();
+    let suggestion = calculate_face_suggestion(
+        &connection,
+        4,
+        MODEL,
+        RecognitionPolicy::default(),
+        &index,
+        &MaintenanceAdmission::new(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(
+        suggestion.is_none(),
+        "rejecting Twin A must not drop Twin A from runner-up margin safety and suggest Twin B"
+    );
+}
+
+#[test]
+fn multi_modal_centroids_and_diverse_exemplars_preserve_minority_appearance_modes() {
+    // 8 frontal-like embeddings near [1, 0, 0] and 3 distinct profile/glasses embeddings near [0, 1, 0].
+    let mut exemplars = Vec::new();
+    for i in 0..8 {
+        let mut v = vec![1.0, (i as f32 - 3.5) * 0.02, 0.0];
+        normalize(&mut v).unwrap();
+        exemplars.push(v);
+    }
+    for i in 0..3 {
+        let mut v = vec![(i as f32 - 1.0) * 0.02, 1.0, 0.0];
+        normalize(&mut v).unwrap();
+        exemplars.push(v);
+    }
+    let modes = multi_modal_centroids(&exemplars, MAX_SUB_CENTROIDS_PER_PERSON).unwrap();
+    assert_eq!(modes.len(), 2, "must preserve both appearance modes");
+    let frontal_score = modes
+        .iter()
+        .map(|m| dot(&[1.0, 0.0, 0.0], m))
+        .max_by(f32::total_cmp)
+        .unwrap();
+    let profile_score = modes
+        .iter()
+        .map(|m| dot(&[0.0, 1.0, 0.0], m))
+        .max_by(f32::total_cmp)
+        .unwrap();
+    assert!(frontal_score > 0.99);
+    assert!(profile_score > 0.99);
+
+    let diverse = select_diverse_exemplars(exemplars, 4);
+    assert_eq!(diverse.len(), 4);
+    assert!(
+        diverse.iter().any(|e| dot(e, &[0.0, 1.0, 0.0]) > 0.98),
+        "diverse sampling must retain minority appearance mode"
+    );
+}
+
+#[test]
+fn rejecting_suggestion_does_not_rebuild_person_prototype() {
+    let root = fixture();
+    assert!(ensure_production_calibration(root.path()).unwrap());
+    let connection = writable_connection(root.path()).unwrap();
+    connection
+        .execute("DELETE FROM recognition_refresh_queue", [])
+        .unwrap();
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO face_assignments(face_id, person_id, kind, provenance, updated_at)
+             VALUES(4, 1, 'suggested', 'rekesz', datetime('now'))",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    crate::catalog::people::apply_decisions(
+        root.path(),
+        &crate::catalog::people::DecisionBatch {
+            id: "reject-suggestion-only".to_owned(),
+            commands: vec![crate::catalog::people::DecisionCommand {
+                face_id: 4,
+                person_id: Some(1),
+                action: crate::catalog::people::DecisionAction::Reject,
+            }],
+        },
+    )
+    .unwrap();
+    let connection = writable_connection(root.path()).unwrap();
+    let person_queued: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM recognition_refresh_queue WHERE entity_kind='person' AND entity_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        person_queued, 0,
+        "rejecting a suggestion must not enqueue a person prototype rebuild"
+    );
+}
+
+#[test]
+fn sensitivity_presets_activate_and_validate_cleanly() {
+    let root = fixture();
+    for sensitivity in crate::config::FaceRecognitionSensitivity::ALL {
+        assert!(ensure_production_calibration_with_sensitivity(root.path(), sensitivity).unwrap());
+        assert!(
+            !ensure_production_calibration_with_sensitivity(root.path(), sensitivity).unwrap(),
+            "repeating the same sensitivity must be a no-op"
+        );
+        let connection = writable_connection(root.path()).unwrap();
+        assert!(production_calibration_status(&connection).unwrap().active);
+    }
 }
 
 #[test]

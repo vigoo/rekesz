@@ -755,3 +755,51 @@ fn widened_admission_runs_disjoint_services_concurrently_up_to_the_limit() {
         "widened admission must run two jobs concurrently, but never more"
     );
 }
+
+#[test]
+fn clear_queued_drops_waiting_jobs_without_interrupting_running_work() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let scheduler = MaintenanceScheduler::new(1, {
+        let gate = gate.clone();
+        let order = order.clone();
+        Arc::new(move |key: &u8, cancelled| {
+            if *key == 0 {
+                let (lock, wake) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = wake.wait(open).unwrap();
+                }
+                assert!(
+                    !cancelled.load(Ordering::Acquire),
+                    "running job must not be cancelled by clear_queued"
+                );
+            }
+            order.lock().unwrap().push(*key);
+            Ok(())
+        })
+    });
+    assert!(scheduler.submit(0, 200));
+    while scheduler.stats().running == 0 {
+        thread::yield_now();
+    }
+    assert!(scheduler.submit(1, 200));
+    assert!(scheduler.submit(2, 200));
+    assert_eq!(scheduler.stats().queued, 2);
+
+    assert_eq!(scheduler.clear_queued().len(), 2);
+    assert_eq!(scheduler.stats().queued, 0);
+    assert_eq!(scheduler.stats().running, 1);
+    assert_eq!(scheduler.stats().cancelled, 0);
+
+    assert!(scheduler.submit(3, 200));
+    {
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    assert!(scheduler.wait_until_settled(scaled_budget(Duration::from_secs(2))));
+    assert_eq!(*order.lock().unwrap(), vec![0, 3]);
+    assert_eq!(scheduler.stats().completed, 2);
+    assert_eq!(scheduler.stats().cancelled, 0);
+}
