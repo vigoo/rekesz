@@ -51,11 +51,11 @@ pub fn paint_activity_drawer(
     let badge_font = ui::canvas_font(10.5, FontWeight::SemiBold);
     let w = (viewport.width - 24.0).max(40.0);
 
-    // Header separator below the native title + Pause/Cancel buttons (0..42px)
+    // Header separator below the native title + Pause/Cancel buttons (0..38px)
     ctx.draw_line(
         BrushPen::new(SolidColorBrush::new(palette.system.separator), 1.0),
-        Point::new(1.0, 42.0),
-        Point::new((viewport.width - 1.0).max(1.0), 42.0),
+        Point::new(1.0, 38.0),
+        Point::new((viewport.width - 1.0).max(1.0), 38.0),
     )?;
 
     // Compact resource-pool chips (matching master's Activity popup).
@@ -89,7 +89,7 @@ pub fn paint_activity_drawer(
         }
         draw_badge(
             ctx,
-            Rect::new(Point::new(cx, 50.0), Size::new(cw, 22.0)),
+            Rect::new(Point::new(cx, 46.0), Size::new(cw, 22.0)),
             palette.system.control_background,
             palette.system.border,
             palette.dim_text(),
@@ -101,7 +101,7 @@ pub fn paint_activity_drawer(
     if snapshot.maintenance_paused && cx + 76.0 <= viewport.width - 12.0 {
         draw_badge(
             ctx,
-            Rect::new(Point::new(cx, 50.0), Size::new(76.0, 22.0)),
+            Rect::new(Point::new(cx, 46.0), Size::new(76.0, 22.0)),
             palette.accent(),
             palette.accent(),
             palette.system.selection_text,
@@ -113,11 +113,11 @@ pub fn paint_activity_drawer(
     // Divider separating pool chips from task list
     ctx.draw_line(
         BrushPen::new(SolidColorBrush::new(palette.system.separator), 1.0),
-        Point::new(1.0, 80.0),
-        Point::new((viewport.width - 1.0).max(1.0), 80.0),
+        Point::new(1.0, 76.0),
+        Point::new((viewport.width - 1.0).max(1.0), 76.0),
     )?;
 
-    let mut y = 88.0;
+    let mut y = 84.0;
     let footer_h = 28.0;
     let list_bottom = (viewport.height - footer_h - 4.0).max(y);
     let mut rows_drawn = 0usize;

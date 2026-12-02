@@ -28,7 +28,7 @@ const TILE_W: f64 = 172.0;
 const TILE_GAP: f64 = 12.0;
 const PAD: f64 = 16.0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportSourceItem {
     Volume {
         label: String,
@@ -150,6 +150,8 @@ pub struct ImportViewState {
     pub scroll_y: f64,
     pub hit_regions: Vec<(Rect, String)>,
     pub platen: ScannerPlatenState,
+    pub source_poll_scheduled: bool,
+    pub push_poll_scheduled: bool,
 }
 
 impl ImportViewState {
@@ -158,6 +160,7 @@ impl ImportViewState {
         preset: DestinationPreset,
         include_duplicates: bool,
     ) -> Self {
+        #[allow(unused_mut)]
         let mut sources: Vec<ImportSourceItem> = recent_sources
             .iter()
             .filter(|p| p.is_dir())
@@ -168,6 +171,7 @@ impl ImportViewState {
                 total: None,
             })
             .collect();
+        #[cfg(test)]
         sources.push(ImportSourceItem::Scanner {
             label: "Flatbed Scanner (eSCL)".to_owned(),
             model: "Network eSCL scanner".to_owned(),
@@ -190,6 +194,8 @@ impl ImportViewState {
             scroll_y: 0.0,
             hit_regions: Vec::new(),
             platen: ScannerPlatenState::default(),
+            source_poll_scheduled: false,
+            push_poll_scheduled: false,
         }
     }
 

@@ -105,7 +105,9 @@ use super::{
 };
 
 const HOVER_TOOLTIP_DELAY: Duration = Duration::from_millis(450);
-const SCROLL_WHEEL_STEP: f64 = 48.0;
+const SCROLL_WHEEL_STEP: f64 = 56.0;
+const GRID_WHEEL_PIXEL_SCALE: f64 = 5.0;
+const VIEWER_WHEEL_THRESHOLD_PX: f64 = 14.0;
 const VISIBLE_SELECTION_CHIPS: usize = 3;
 const DEVELOP_INSPECTOR_WIDTH: f64 = 280.0;
 const IMPORT_INSPECTOR_WIDTH: f64 = 264.0;
@@ -226,6 +228,7 @@ pub struct AppWindow {
     viewer_faces: Vec<AssetFaceOverlay>,
     viewer_rendered_rect: Option<Rect>,
     viewer_pan_drag: Option<(Point, (f32, f32), bool)>,
+    viewer_wheel_delta_y: f64,
     viewer_draw_face_start: Option<[f32; 2]>,
     viewer_draw_face_rect: Option<[f32; 4]>,
     maintenance_pause_guard: Option<ForegroundActivity>,
@@ -509,8 +512,10 @@ pub enum AppMessage {
     // Full-window Import & Scanner Platen actions
     ImportBack,
     ImportRefreshSources,
+    ImportSourcesPollTick,
     ImportSourcesRefreshed(Vec<SourceEntry>),
     ImportLibraryIndexCount(usize),
+    ScannerPushPollTick,
     ImportSourceSelected,
     ImportBrowseFolder,
     ImportSelectAll,
@@ -1543,9 +1548,11 @@ impl AppWindow {
 
     fn open_image_in_viewer(&mut self, path: PathBuf) -> Result<()> {
         let _ = self.tooltip_popover.hide();
+        self.active_grid_tooltip = None;
         self.viewer_faces.clear();
         self.viewer_rendered_rect = None;
         self.viewer_pan_drag = None;
+        self.viewer_wheel_delta_y = 0.0;
         self.viewer_draw_face_start = None;
         self.viewer_draw_face_rect = None;
         let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
@@ -1561,6 +1568,7 @@ impl AppWindow {
 
     fn close_image_viewer(&mut self) -> Result<()> {
         self.viewer_pan_drag = None;
+        self.viewer_wheel_delta_y = 0.0;
         self.viewer_draw_face_start = None;
         self.viewer_draw_face_rect = None;
         let _ = self.workspace_canvas.set_mouse_capture(false);
@@ -2441,6 +2449,134 @@ impl AppWindow {
         });
     }
 
+    fn schedule_import_source_poll(&mut self, delay: Duration) {
+        if self.import_state.source_poll_scheduled
+            || self.directory_view_mode != DirectoryViewMode::Import
+            || self.import_state.importing
+        {
+            return;
+        }
+        self.import_state.source_poll_scheduled = true;
+        let tx = self.async_bridge.sender();
+        compio::runtime::spawn(async move {
+            compio::time::sleep(delay).await;
+            let _ = tx.unbounded_send(AppMessage::ImportSourcesPollTick);
+        })
+        .detach();
+    }
+
+    fn schedule_scanner_push_poll(&mut self) {
+        if self.import_state.push_poll_scheduled
+            || self.directory_view_mode != DirectoryViewMode::Import
+            || !self.import_state.is_scanner_active()
+        {
+            return;
+        }
+        self.import_state.push_poll_scheduled = true;
+        let tx = self.async_bridge.sender();
+        compio::runtime::spawn(async move {
+            compio::time::sleep(Duration::from_millis(500)).await;
+            let _ = tx.unbounded_send(AppMessage::ScannerPushPollTick);
+        })
+        .detach();
+    }
+
+    fn disarm_push_engine(&self) {
+        scanner_src::push::engine::push_engine().publish_input(|input| {
+            input.armed = false;
+            input.busy = false;
+            input.scanner_ips.clear();
+            input.scan = None;
+            input.scan_dir = None;
+        });
+    }
+
+    fn sync_push_engine(&mut self) -> Result<bool> {
+        let key = self
+            .import_state
+            .active_source
+            .and_then(|idx| self.import_state.sources.get(idx))
+            .and_then(ImportSourceItem::scanner_key)
+            .map(str::to_owned);
+        let engine = scanner_src::push::engine::push_engine();
+        let scan_dir = key
+            .as_deref()
+            .map(|k| scanner_src::session_scan_dir(&self.settings.cache_root, k));
+        let scanner_ips: Vec<std::net::IpAddr> = key
+            .as_deref()
+            .and_then(|k| {
+                scanner_src::discover::SCANNERS.lock().ok().and_then(|map| {
+                    map.get(k)
+                        .map(|d| d.endpoints.iter().map(|e| e.ip).collect())
+                })
+            })
+            .unwrap_or_default();
+        let reg = self.import_state.platen.active_region();
+        let dpi = self.import_state.platen.dpi;
+        let color = match self.import_state.platen.color {
+            rekesz::config::ScanColorMode::Rgb => scanner_src::push::dialect::ParaColorMode::Color,
+            rekesz::config::ScanColorMode::Gray | rekesz::config::ScanColorMode::BlackAndWhite => {
+                scanner_src::push::dialect::ParaColorMode::Grayscale
+            }
+        };
+        let armed = key.is_some()
+            && !scanner_ips.is_empty()
+            && self.import_state.platen.caps.is_some()
+            && self.import_state.platen.endpoint.is_some();
+        let busy = self.import_state.platen.job_running || self.import_state.importing;
+
+        engine.publish_input(|input| {
+            input.armed = armed;
+            input.busy = busy;
+            input.scanner_ips = scanner_ips;
+            input.scan = armed.then_some(scanner_src::push::engine::PushScanSettings {
+                dpi,
+                region: (reg.x0, reg.y0, reg.x1, reg.y1),
+                color,
+            });
+            input.scan_dir = scan_dir;
+            input.ticked_at = Some(std::time::Instant::now());
+        });
+
+        let mut changed = false;
+        if let Some(result) = engine.take_scan_done() {
+            match result {
+                Ok(path) => {
+                    let meta = std::fs::metadata(&path).ok();
+                    let name = path_display_name(&path);
+                    let photo = ScannedPhoto {
+                        directory: String::new(),
+                        primary: ScannedFile {
+                            backing: SourceBacking::Path(path),
+                            name,
+                            size: meta.as_ref().map_or(0, |m| m.len()),
+                            modified: meta.and_then(|m| m.modified().ok()),
+                        },
+                        companion: None,
+                    };
+                    let pkey = photo.key();
+                    self.import_state.photos.push(photo);
+                    self.import_state.selected_keys.insert(pkey);
+                    self.import_state.platen.status = "Scanner panel: scan added".to_owned();
+                    self.sync_import_thumbnail_demand();
+                }
+                Err(err) => {
+                    self.import_state.platen.status = format!("Scanner panel: push failed ({err})");
+                }
+            }
+            self.sync_import_chrome()?;
+            changed = true;
+        } else if engine.output_snapshot().scan_active && !self.import_state.platen.job_running {
+            let next = "Scanner panel: scanning…";
+            if self.import_state.platen.status != next {
+                self.import_state.platen.status = next.to_owned();
+                self.sync_import_chrome()?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     fn enter_import_mode(&mut self) -> Result<()> {
         if matches!(self.main_view, MainView::Image(_)) {
             let dir = self.selected_dir_path();
@@ -2460,6 +2596,9 @@ impl AppWindow {
         self.sync_import_chrome()?;
         self.update_header()?;
         self.refresh_import_sources_async();
+        // Match master's IMPORT_SOURCE_POLL: poll quickly once (1.5 s) so a
+        // fresh mDNS scanner sweep surfaces promptly, then every 3 s.
+        self.schedule_import_source_poll(Duration::from_millis(1500));
 
         // Count library index files asynchronously for the right inspector summary
         let root = self.settings.root.clone();
@@ -2493,6 +2632,7 @@ impl AppWindow {
         }
         self.import_state.platen.job_running = false;
         self.import_state.importing = false;
+        self.disarm_push_engine();
         self.scheduler.clear_scope(IMPORT_SCOPE);
         self.directory_view_mode = DirectoryViewMode::Grid;
         let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
@@ -2647,7 +2787,13 @@ impl AppWindow {
         if self.import_state.platen.job_running {
             return Ok(());
         }
-        let Some(key) = self.import_state.platen.scanner_key.clone() else {
+        let Some(key) = self.import_state.platen.scanner_key.clone().or_else(|| {
+            self.import_state
+                .active_source
+                .and_then(|idx| self.import_state.sources.get(idx))
+                .and_then(ImportSourceItem::scanner_key)
+                .map(str::to_owned)
+        }) else {
             self.import_state.platen.status = "No network scanner connected".to_owned();
             self.sync_import_chrome()?;
             return Ok(());
@@ -2738,7 +2884,13 @@ impl AppWindow {
             self.sync_import_chrome()?;
             return Ok(());
         }
-        let Some(key) = self.import_state.platen.scanner_key.clone() else {
+        let Some(key) = self.import_state.platen.scanner_key.clone().or_else(|| {
+            self.import_state
+                .active_source
+                .and_then(|idx| self.import_state.sources.get(idx))
+                .and_then(ImportSourceItem::scanner_key)
+                .map(str::to_owned)
+        }) else {
             self.import_state.platen.status = "No network scanner connected".to_owned();
             self.sync_import_chrome()?;
             return Ok(());
@@ -2965,8 +3117,13 @@ impl AppWindow {
             self.import_state.selected_keys.clear();
             self.import_state.listing = ImportListing::Loaded;
             if let Some(device_key) = key {
+                let session_dir =
+                    scanner_src::session_scan_dir(&self.settings.cache_root, &device_key);
+                let _ = scanner_src::prepare_session_dir(&session_dir);
                 self.start_scanner_caps_fetch(device_key);
+                self.schedule_scanner_push_poll();
             } else {
+                self.disarm_push_engine();
                 self.import_state.platen.scanner_key = None;
                 self.import_state.platen.endpoint = None;
                 self.import_state.platen.caps = None;
@@ -2975,6 +3132,7 @@ impl AppWindow {
             }
             return;
         }
+        self.disarm_push_engine();
         let Some(folder) = self
             .import_state
             .sources
@@ -3917,6 +4075,45 @@ impl Component for AppWindow {
         }
 
         let _ = map_pop_title.set_font(ui::canvas_font(12.5, FontWeight::SemiBold));
+        let _ = map_pop_prev_btn.set_style(ButtonStyle::Tool);
+        let _ = map_pop_next_btn.set_style(ButtonStyle::Tool);
+        let _ = map_pop_close_btn.set_style(ButtonStyle::Tool);
+        let _ = map_pop_zoom_btn.set_style(ButtonStyle::Tool);
+
+        // Native toolbar & segmented control styling (compact 24px height, flat
+        // auto-raise KDE Breeze QToolButton appearance on toolbars/status bar,
+        // connected segmented control for Grid | Map | People).
+        let _ = mode_switcher[0].set_style(ButtonStyle::SegmentLeft);
+        let _ = mode_switcher[1].set_style(ButtonStyle::SegmentMiddle);
+        let _ = mode_switcher[2].set_style(ButtonStyle::SegmentRight);
+        let _ = viewer_back_btn.set_style(ButtonStyle::Tool);
+        let _ = viewer_faces_btn.set_style(ButtonStyle::Tool);
+        let _ = viewer_zoom_btn.set_style(ButtonStyle::Tool);
+        let _ = sel_new_btn.set_style(ButtonStyle::Tool);
+        let _ = sel_quick_btn.set_style(ButtonStyle::Tool);
+        let _ = developed_btn.set_style(ButtonStyle::Compact);
+        let _ = grid_banner_action_btn.set_style(ButtonStyle::Compact);
+        let _ = sel_all_btn.set_style(ButtonStyle::Compact);
+        let _ = sel_chip_0.set_style(ButtonStyle::Compact);
+        let _ = sel_chip_1.set_style(ButtonStyle::Compact);
+        let _ = sel_chip_2.set_style(ButtonStyle::Compact);
+        let _ = sel_more_btn.set_style(ButtonStyle::Tool);
+        let _ = sel_edit_btn.set_style(ButtonStyle::Compact);
+        let _ = job_queue_btn.set_style(ButtonStyle::Tool);
+        let _ = activity_pause_btn.set_style(ButtonStyle::Tool);
+        let _ = activity_cancel_btn.set_style(ButtonStyle::Tool);
+        let _ = people_back_btn.set_style(ButtonStyle::Tool);
+        let _ = people_triage_btn.set_style(ButtonStyle::Tool);
+        let _ = people_rename_btn.set_style(ButtonStyle::Tool);
+        let _ = people_merge_btn.set_style(ButtonStyle::Tool);
+        let _ = people_delete_btn.set_style(ButtonStyle::Tool);
+        let _ = import_back_btn.set_style(ButtonStyle::Compact);
+        let _ = import_refresh_btn.set_style(ButtonStyle::Tool);
+        let _ = import_sel_all_btn.set_style(ButtonStyle::Tool);
+        let _ = import_sel_new_btn.set_style(ButtonStyle::Tool);
+        let _ = import_sel_none_btn.set_style(ButtonStyle::Tool);
+        let _ = scan_full_btn.set_style(ButtonStyle::Tool);
+
         let _ = breadcrumbs_label.set_trimming(TextTrimming::EndEllipsis);
         let _ = breadcrumbs_label.set_font(ui::canvas_font(13.0, FontWeight::SemiBold));
         let _ = count_label.set_text_color(Some(palette.dim_text()));
@@ -3960,6 +4157,11 @@ impl Component for AppWindow {
         let _ = scan_region_label.set_font(ui::canvas_font(11.0, FontWeight::Normal));
         let _ = scan_batch_label.set_text_color(Some(palette.dim_text()));
         let _ = scan_batch_label.set_font(ui::canvas_font(11.5, FontWeight::Medium));
+        #[cfg(not(test))]
+        if scanner_src::daemon_enabled() {
+            scanner_src::discover::ensure_daemon();
+        }
+
         let import_state = ImportViewState::new(
             &settings.import_recent_sources,
             settings.import_destination_preset,
@@ -4029,6 +4231,7 @@ impl Component for AppWindow {
             viewer_faces: Vec::new(),
             viewer_rendered_rect: None,
             viewer_pan_drag: None,
+            viewer_wheel_delta_y: 0.0,
             viewer_draw_face_start: None,
             viewer_draw_face_rect: None,
             maintenance_pause_guard: None,
@@ -5512,7 +5715,7 @@ impl Component for AppWindow {
                         .import_state
                         .total_content_height(self.grid_last_viewport);
                     let delta_px = match ev.mode {
-                        WheelDeltaMode::Pixels => -ev.delta.y,
+                        WheelDeltaMode::Pixels => -ev.delta.y * GRID_WHEEL_PIXEL_SCALE,
                         _ => -ev.delta.y * SCROLL_WHEEL_STEP,
                     };
                     let max_scroll = (total_h - self.grid_last_viewport.height).max(0.0);
@@ -5548,6 +5751,79 @@ impl Component for AppWindow {
                     }
                     return Ok(false);
                 }
+                if matches!(self.main_view, MainView::Image(_)) {
+                    let (step_x, step_y) = match ev.mode {
+                        WheelDeltaMode::Pixels => (ev.delta.x, ev.delta.y),
+                        _ => (ev.delta.x * 20.0, ev.delta.y * 20.0),
+                    };
+                    let zoom = match &self.main_view {
+                        MainView::Image(state) => state.zoom,
+                        MainView::Dir(_, _) => ZoomLevel::FitWindow,
+                    };
+                    match zoom {
+                        ZoomLevel::FitWindow => {
+                            self.viewer_wheel_delta_y += step_y;
+                            let dir = if self.viewer_wheel_delta_y <= -VIEWER_WHEEL_THRESHOLD_PX {
+                                Some(1)
+                            } else if self.viewer_wheel_delta_y >= VIEWER_WHEEL_THRESHOLD_PX {
+                                Some(-1)
+                            } else {
+                                None
+                            };
+                            if let Some(direction) = dir {
+                                self.viewer_wheel_delta_y = 0.0;
+                                return self.navigate_viewer(direction);
+                            }
+                            return Ok(false);
+                        }
+                        ZoomLevel::ActualSize => {
+                            let (dx, dy) =
+                                if ev.modifiers.contains(Modifiers::SHIFT) && step_x.abs() < 1e-3 {
+                                    (step_y * GRID_WHEEL_PIXEL_SCALE, 0.0)
+                                } else {
+                                    (
+                                        -step_x * GRID_WHEEL_PIXEL_SCALE,
+                                        step_y * GRID_WHEEL_PIXEL_SCALE,
+                                    )
+                                };
+                            if let MainView::Image(state) = &mut self.main_view {
+                                let id = render_identity_for_path(
+                                    &state.path,
+                                    self.developed,
+                                    self.recipes.as_ref(),
+                                );
+                                let dims = match self.previews.state_for_variant(
+                                    &state.path,
+                                    id,
+                                    RenderVariant::Full,
+                                ) {
+                                    PreviewState::Loaded(p) => p.metadata.output_dimensions,
+                                    _ => (1, 1),
+                                };
+                                let sf = self.scale_factor.max(1.0);
+                                let logical_dims = (
+                                    (f64::from(dims.0) / sf).round() as u32,
+                                    (f64::from(dims.1) / sf).round() as u32,
+                                );
+                                let next = ImageViewState::clamped_pan(
+                                    (state.pan.0 + dx as f32, state.pan.1 + dy as f32),
+                                    logical_dims,
+                                    (
+                                        self.grid_last_viewport.width as f32,
+                                        self.grid_last_viewport.height as f32,
+                                    ),
+                                );
+                                if (next.0 - state.pan.0).abs() > 0.5
+                                    || (next.1 - state.pan.1).abs() > 0.5
+                                {
+                                    state.pan = next;
+                                    return Ok(true);
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
                 if !self.is_grid_dir_view() {
                     return Ok(false);
                 }
@@ -5560,13 +5836,14 @@ impl Component for AppWindow {
                     )
                 });
                 let delta_px = match ev.mode {
-                    WheelDeltaMode::Pixels => -ev.delta.y,
+                    WheelDeltaMode::Pixels => -ev.delta.y * GRID_WHEEL_PIXEL_SCALE,
                     _ => -ev.delta.y * SCROLL_WHEEL_STEP,
                 };
                 let max_scroll = (metrics.total_height - self.grid_last_viewport.height).max(0.0);
                 let next = (self.grid_scroll_y + delta_px).clamp(0.0, max_scroll);
                 if (next - self.grid_scroll_y).abs() > 0.5 {
                     self.grid_scroll_y = next;
+                    self.active_grid_tooltip = None;
                     let _ = self.tooltip_popover.hide();
                     return Ok(true);
                 }
@@ -5849,7 +6126,6 @@ impl Component for AppWindow {
                     return Ok(false);
                 };
                 let lines = self.format_tooltip_lines(&path);
-                let _ = self.workspace_canvas.set_tooltip(lines.join("\n"));
                 self.active_grid_tooltip = Some((anchor, lines));
                 Ok(true)
             }
@@ -6296,6 +6572,27 @@ impl Component for AppWindow {
                 self.refresh_import_sources_async();
                 Ok(false)
             }
+            AppMessage::ImportSourcesPollTick => {
+                self.import_state.source_poll_scheduled = false;
+                if self.directory_view_mode == DirectoryViewMode::Import
+                    && !self.import_state.importing
+                {
+                    self.refresh_import_sources_async();
+                }
+                Ok(false)
+            }
+            AppMessage::ScannerPushPollTick => {
+                self.import_state.push_poll_scheduled = false;
+                if self.directory_view_mode == DirectoryViewMode::Import
+                    && self.import_state.is_scanner_active()
+                {
+                    let changed = self.sync_push_engine()?;
+                    self.schedule_scanner_push_poll();
+                    return Ok(changed);
+                }
+                self.disarm_push_engine();
+                Ok(false)
+            }
             AppMessage::ImportLibraryIndexCount(count) => {
                 self.import_state.library_index_count = count;
                 self.sync_import_chrome()?;
@@ -6386,7 +6683,21 @@ impl Component for AppWindow {
                         });
                     }
                 }
-                if scanners.is_empty() {
+                let inject_tour_placeholder = {
+                    #[cfg(test)]
+                    {
+                        true
+                    }
+                    #[cfg(all(not(test), feature = "screenshot-tour"))]
+                    {
+                        super::screenshot_tour::tour_enabled()
+                    }
+                    #[cfg(all(not(test), not(feature = "screenshot-tour")))]
+                    {
+                        false
+                    }
+                };
+                if scanners.is_empty() && inject_tour_placeholder {
                     items.push(ImportSourceItem::Scanner {
                         label: "Flatbed Scanner (eSCL)".to_owned(),
                         model: "Network eSCL scanner".to_owned(),
@@ -6396,33 +6707,62 @@ impl Component for AppWindow {
                     items.extend(scanners);
                 }
 
-                self.import_state.sources = items;
-                self.import_state.active_source = if prev_was_scanner {
-                    prev_scanner_key
-                        .as_deref()
-                        .and_then(|k| {
-                            self.import_state
-                                .sources
-                                .iter()
-                                .position(|s| s.scanner_key() == Some(k))
-                        })
-                        .or_else(|| {
-                            self.import_state
-                                .sources
-                                .iter()
-                                .position(|s| matches!(s, ImportSourceItem::Scanner { .. }))
-                        })
-                } else if let Some(path) = prev_active_path {
-                    self.import_state
-                        .sources
-                        .iter()
-                        .position(|s| s.folder_path() == Some(&path))
-                } else {
-                    None
-                };
-                self.refresh_import_sources_list()?;
-                self.sync_import_chrome()?;
-                Ok(true)
+                let list_changed = items != self.import_state.sources;
+                if list_changed {
+                    self.import_state.sources = items;
+                    self.import_state.active_source = if prev_was_scanner {
+                        prev_scanner_key
+                            .as_deref()
+                            .and_then(|k| {
+                                self.import_state
+                                    .sources
+                                    .iter()
+                                    .position(|s| s.scanner_key() == Some(k))
+                            })
+                            .or_else(|| {
+                                self.import_state
+                                    .sources
+                                    .iter()
+                                    .position(|s| matches!(s, ImportSourceItem::Scanner { .. }))
+                            })
+                    } else if let Some(path) = prev_active_path {
+                        self.import_state
+                            .sources
+                            .iter()
+                            .position(|s| s.folder_path() == Some(&path))
+                    } else {
+                        None
+                    };
+                    self.refresh_import_sources_list()?;
+                }
+
+                // If a real scanner is active and hasn't fetched capabilities yet
+                // (or its key changed after reconnect), initiate capabilities fetch now.
+                let active_scanner_key = self
+                    .import_state
+                    .active_source
+                    .and_then(|idx| self.import_state.sources.get(idx))
+                    .and_then(ImportSourceItem::scanner_key)
+                    .map(str::to_owned);
+                if let Some(key) = active_scanner_key {
+                    let needs_caps = self.import_state.platen.scanner_key.as_deref()
+                        != Some(key.as_str())
+                        || (self.import_state.platen.endpoint.is_none()
+                            && !self.import_state.platen.caps_loading);
+                    if needs_caps {
+                        let session_dir =
+                            scanner_src::session_scan_dir(&self.settings.cache_root, &key);
+                        let _ = scanner_src::prepare_session_dir(&session_dir);
+                        self.start_scanner_caps_fetch(key);
+                    }
+                    self.schedule_scanner_push_poll();
+                }
+
+                if list_changed {
+                    self.sync_import_chrome()?;
+                }
+                self.schedule_import_source_poll(Duration::from_secs(3));
+                Ok(list_changed)
             }
             AppMessage::ImportSourceSelected => {
                 let selected = self.import_state.row_to_source.iter().enumerate().find_map(
@@ -6673,6 +7013,8 @@ impl Component for AppWindow {
                 }
                 self.sync_scanner_combos()?;
                 self.sync_import_chrome()?;
+                let _ = self.sync_push_engine();
+                self.schedule_scanner_push_poll();
                 Ok(true)
             }
             AppMessage::ScanFullArea => {
@@ -7109,28 +7451,27 @@ impl Component for AppWindow {
         for btn in &mut self.mode_switcher[..] {
             mode_row
                 .push(btn)
-                .width(60.0)
-                .height(26.0)
+                .width(58.0)
+                .height(24.0)
                 .valign(VAlign::Center)
-                .margin(ui::margin_ltrb(0.0, 0.0, 2.0, 0.0))
                 .finish();
         }
         let mut left_info = StackPanel::new(Orient::Horizontal);
         let mut right_actions = StackPanel::new(Orient::Horizontal);
         let mut header = if in_viewer {
             layout! {
-                Grid::from_str("auto,1*,auto,auto,auto", "34").unwrap(),
-                self.viewer_back_btn => { column: 0, row: 0, width: 74.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(10.0, 3.0, 8.0, 3.0) },
-                self.breadcrumbs_label => { column: 1, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 3.0, 8.0, 3.0) },
-                self.viewer_faces_btn => { column: 2, row: 0, width: 80.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 3.0, 4.0, 3.0) },
-                self.viewer_zoom_btn => { column: 3, row: 0, width: 80.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 3.0, 4.0, 3.0) },
-                self.developed_btn => { column: 4, row: 0, width: 86.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 3.0, 10.0, 3.0) },
+                Grid::from_str("auto,1*,auto,auto,auto", "32").unwrap(),
+                self.viewer_back_btn => { column: 0, row: 0, width: 68.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(8.0, 4.0, 6.0, 4.0) },
+                self.breadcrumbs_label => { column: 1, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 8.0, 4.0) },
+                self.viewer_faces_btn => { column: 2, row: 0, width: 74.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 4.0, 2.0, 4.0) },
+                self.viewer_zoom_btn => { column: 3, row: 0, width: 76.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 4.0, 6.0, 4.0) },
+                self.developed_btn => { column: 4, row: 0, width: 82.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 10.0, 4.0) },
             }
         } else if in_import {
             layout! {
-                Grid::from_str("1*,auto", "34").unwrap(),
-                self.breadcrumbs_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(10.0, 3.0, 8.0, 3.0) },
-                mode_row => { column: 1, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 3.0, 10.0, 3.0) },
+                Grid::from_str("1*,auto", "32").unwrap(),
+                self.breadcrumbs_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(10.0, 4.0, 8.0, 4.0) },
+                mode_row => { column: 1, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 10.0, 4.0) },
             }
         } else {
             left_info
@@ -7154,13 +7495,13 @@ impl Component for AppWindow {
             right_actions
                 .push(&mut mode_row)
                 .valign(VAlign::Center)
-                .margin(ui::margin_ltrb(0.0, 0.0, 8.0, 0.0))
+                .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
                 .finish();
             if self.sel_new_btn.is_visible()? {
                 right_actions
                     .push(&mut self.sel_new_btn)
-                    .width(28.0)
-                    .height(26.0)
+                    .width(26.0)
+                    .height(24.0)
                     .valign(VAlign::Center)
                     .margin(ui::margin_ltrb(0.0, 0.0, 2.0, 0.0))
                     .finish();
@@ -7168,30 +7509,30 @@ impl Component for AppWindow {
             if self.sel_quick_btn.is_visible()? {
                 right_actions
                     .push(&mut self.sel_quick_btn)
-                    .width(68.0)
-                    .height(26.0)
+                    .width(64.0)
+                    .height(24.0)
                     .valign(VAlign::Center)
-                    .margin(ui::margin_ltrb(0.0, 0.0, 8.0, 0.0))
+                    .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
                     .finish();
             }
             right_actions
                 .push(&mut self.developed_btn)
-                .width(86.0)
-                .height(26.0)
+                .width(82.0)
+                .height(24.0)
                 .valign(VAlign::Center)
                 .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
                 .finish();
 
             layout! {
-                Grid::from_str("1*,auto", "34").unwrap(),
+                Grid::from_str("1*,auto", "32").unwrap(),
                 left_info => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center },
                 right_actions => { column: 1, row: 0, valign: VAlign::Center },
             }
         };
         let mut footer = layout! {
-            Grid::from_str("1*,auto", "34").unwrap(),
+            Grid::from_str("1*,auto", "28").unwrap(),
             self.status_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(10.0, 2.0, 8.0, 2.0) },
-            self.job_queue_btn => { column: 1, row: 0, width: 82.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 3.0, 10.0, 3.0) },
+            self.job_queue_btn => { column: 1, row: 0, width: 68.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 2.0, 8.0, 2.0) },
         };
 
         let mut root = layout! {
@@ -7208,17 +7549,17 @@ impl Component for AppWindow {
             let pop_w = ACTIVITY_POPUP_WIDTH.min((csize.width - 24.0).max(260.0));
             let pop_h = ACTIVITY_POPUP_HEIGHT.min((csize.height - 96.0).max(160.0));
             let pop_x = (csize.width - pop_w - 12.0).max(12.0);
-            let pop_y = (csize.height - 38.0 - pop_h - 4.0).max(40.0);
+            let pop_y = (csize.height - 32.0 - pop_h - 4.0).max(40.0);
             self.activity_canvas.set_loc(Point::new(pop_x, pop_y))?;
             self.activity_canvas.set_size(Size::new(pop_w, pop_h))?;
             let mut activity_bar = layout! {
-                Grid::from_str("1*,auto,auto", "42").unwrap(),
+                Grid::from_str("1*,auto,auto", "38").unwrap(),
                 self.activity_title_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 4.0, 8.0, 4.0) },
-                self.activity_pause_btn => { column: 1, row: 0, width: 78.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 6.0, 4.0) },
-                self.activity_cancel_btn => { column: 2, row: 0, width: 100.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 10.0, 4.0) },
+                self.activity_pause_btn => { column: 1, row: 0, width: 62.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 4.0, 4.0) },
+                self.activity_cancel_btn => { column: 2, row: 0, width: 92.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 8.0, 4.0) },
             };
             activity_bar.set_loc(Point::new(pop_x, pop_y))?;
-            activity_bar.set_size(Size::new(pop_w, 42.0))?;
+            activity_bar.set_size(Size::new(pop_w, 38.0))?;
         }
 
         // Layout inside splitter panes
@@ -7417,9 +7758,9 @@ impl Component for AppWindow {
                 let mut top_row = layout! {
                     Grid::from_str("1*,auto,auto,auto", "34").unwrap(),
                     self.import_source_title => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 4.0, 8.0, 2.0) },
-                    self.import_sel_all_btn => { column: 1, row: 0, width: 80.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 4.0, 4.0, 2.0) },
-                    self.import_sel_new_btn => { column: 2, row: 0, width: 84.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 4.0, 2.0) },
-                    self.import_sel_none_btn => { column: 3, row: 0, width: 58.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 12.0, 2.0) },
+                    self.import_sel_all_btn => { column: 1, row: 0, width: 72.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 4.0, 2.0, 2.0) },
+                    self.import_sel_new_btn => { column: 2, row: 0, width: 78.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 2.0, 2.0) },
+                    self.import_sel_none_btn => { column: 3, row: 0, width: 52.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 12.0, 2.0) },
                 };
                 let mut action_row = layout! {
                     Grid::from_str("auto,1*", "34").unwrap(),
@@ -7483,13 +7824,13 @@ impl Component for AppWindow {
             cy += 30.0;
 
             self.scan_region_label
-                .set_loc(Point::new(inner_x, cy + 4.0))?;
+                .set_loc(Point::new(inner_x, cy + 2.0))?;
             self.scan_region_label
-                .set_size(Size::new(region_lbl_w, 22.0))?;
+                .set_size(Size::new(region_lbl_w, 20.0))?;
             self.scan_full_btn
                 .set_loc(Point::new(inner_x + inner_w - full_btn_w, cy))?;
-            self.scan_full_btn.set_size(Size::new(full_btn_w, 28.0))?;
-            cy += 38.0;
+            self.scan_full_btn.set_size(Size::new(full_btn_w, 24.0))?;
+            cy += 34.0;
 
             self.scan_dpi_combo.set_loc(Point::new(inner_x, cy))?;
             self.scan_dpi_combo.set_size(Size::new(half_w, 30.0))?;
@@ -7950,6 +8291,39 @@ mod stub_tests {
                 })
                 .await;
             assert!(opened_a, "viewer must open a.png");
+
+            // Mouse wheel down in Fit mode navigates to b.png; wheel up returns to a.png.
+            assert!(test_driver::canvas_mouse_wheel(
+                workspace_canvas,
+                MouseWheelEvent::new(
+                    Vector::new(0.0, -15.0),
+                    WheelDeltaMode::Pixels,
+                    Point::new(200.0, 200.0),
+                    Modifiers::empty(),
+                )
+            ));
+            let wheel_to_b =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_text(window_id).as_deref() == Some("Rekesz — b.png")
+                })
+                .await;
+            assert!(wheel_to_b, "mouse wheel down in Fit viewer must advance to b.png");
+
+            assert!(test_driver::canvas_mouse_wheel(
+                workspace_canvas,
+                MouseWheelEvent::new(
+                    Vector::new(0.0, 15.0),
+                    WheelDeltaMode::Pixels,
+                    Point::new(200.0, 200.0),
+                    Modifiers::empty(),
+                )
+            ));
+            let wheel_back_a =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_text(window_id).as_deref() == Some("Rekesz — a.png")
+                })
+                .await;
+            assert!(wheel_back_a, "mouse wheel up in Fit viewer must return to a.png");
 
             // Press Z to toggle 1:1 zoom -> cursor switches to OpenHand.
             assert!(test_driver::canvas_key_down(
