@@ -67,7 +67,7 @@ fn main() {
     embed_windows_icon();
 }
 
-/// Embeds the app icon into Windows executables. gpui's Windows platform loads
+/// Embeds the app icon into Windows executables. The Windows executable loads
 /// the window and taskbar icon from icon resource 1, the id `set_icon`
 /// assigns. Regenerate the .ico with scripts/generate-app-icon.py.
 fn embed_windows_icon() {

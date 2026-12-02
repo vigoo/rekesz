@@ -47,7 +47,7 @@ pub enum PeopleAccessibilityAction {
     RetryPage,
     SelectTarget(i64),
     BulkDecision {
-        decision: crate::PeopleDecision,
+        decision: crate::controller::PeopleDecision,
         faces: Vec<(i64, i64)>,
     },
     CreatePerson,
@@ -359,59 +359,21 @@ struct QueuedRequest {
     request: ActionRequest,
 }
 
-// The accesskit_unix adapter is Linux-only; these handlers are only
-// constructed from the adapter setup inside the Linux-gated blocks below.
-#[cfg(target_os = "linux")]
-struct Activation(Arc<Mutex<PeopleAccessibilitySnapshot>>);
-#[cfg(target_os = "linux")]
-impl accesskit::ActivationHandler for Activation {
-    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        Some(
-            self.0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .update
-                .clone(),
-        )
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct Actions {
-    latest: Arc<Mutex<PeopleAccessibilitySnapshot>>,
-    requests: Arc<Mutex<Vec<QueuedRequest>>>,
-}
-#[cfg(target_os = "linux")]
-impl accesskit::ActionHandler for Actions {
-    fn do_action(&mut self, request: ActionRequest) {
-        let generation = self
-            .latest
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation;
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(QueuedRequest {
-                generation,
-                request,
-            });
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct Deactivation;
-#[cfg(target_os = "linux")]
-impl accesskit::DeactivationHandler for Deactivation {
-    fn deactivate_accessibility(&mut self) {}
-}
+// Action & snapshot tracking for People accessibility trees. Platform adapters
+// (Windows UIA, macOS VoiceOver, Linux AT-SPI) are managed by `winio`'s
+// `Canvas::enable_accessibility` / `update_accessibility` API.
 
 pub struct PeopleAccessibilityBridge {
     latest: Arc<Mutex<PeopleAccessibilitySnapshot>>,
     recent: Mutex<std::collections::VecDeque<PeopleAccessibilitySnapshot>>,
     requests: Arc<Mutex<Vec<QueuedRequest>>>,
-    #[cfg(target_os = "linux")]
-    adapter: Mutex<Option<accesskit_unix::Adapter>>,
+    active: Mutex<bool>,
+}
+
+impl Default for PeopleAccessibilityBridge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PeopleAccessibilityBridge {
@@ -425,12 +387,11 @@ impl PeopleAccessibilityBridge {
             latest,
             recent: Mutex::new(recent),
             requests,
-            #[cfg(target_os = "linux")]
-            adapter: Mutex::new(None),
+            active: Mutex::new(false),
         }
     }
 
-    pub fn update(&self, snapshot: PeopleAccessibilitySnapshot, window_focused: bool) {
+    pub fn update(&self, snapshot: PeopleAccessibilitySnapshot, _window_focused: bool) {
         *self
             .latest
             .lock()
@@ -443,34 +404,32 @@ impl PeopleAccessibilityBridge {
             if recent.back().map(|s| s.generation) == Some(snapshot.generation) {
                 recent.pop_back();
             }
-            recent.push_back(snapshot.clone());
+            recent.push_back(snapshot);
             while recent.len() > 4 {
                 recent.pop_front();
             }
         }
-        // The focus state only feeds the Linux adapter; keep the parameter
-        // "used" on other platforms.
-        #[cfg(not(target_os = "linux"))]
-        let _ = window_focused;
-        #[cfg(target_os = "linux")]
-        {
-            let mut adapter = self
-                .adapter
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let adapter = adapter.get_or_insert_with(|| {
-                accesskit_unix::Adapter::new(
-                    Activation(Arc::clone(&self.latest)),
-                    Actions {
-                        latest: Arc::clone(&self.latest),
-                        requests: Arc::clone(&self.requests),
-                    },
-                    Deactivation,
-                )
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    }
+
+    /// Records an incoming `accesskit::ActionRequest` delivered by `winio`'s
+    /// `CanvasEvent::AccessibilityAction`.
+    pub fn push_request(&self, request: ActionRequest) {
+        let generation = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation;
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(QueuedRequest {
+                generation,
+                request,
             });
-            adapter.update_window_focus_state(window_focused);
-            adapter.update_if_active(|| snapshot.update);
-        }
     }
 
     pub fn take_actions(&self) -> Vec<(u64, PeopleAccessibilityAction)> {
@@ -508,13 +467,10 @@ impl PeopleAccessibilityBridge {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        #[cfg(target_os = "linux")]
-        {
-            self.adapter
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-        }
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
     }
 
     #[cfg(test)]
@@ -551,10 +507,10 @@ impl PeopleAccessibilityBridge {
 
     #[cfg(all(test, target_os = "linux"))]
     pub fn adapter_active(&self) -> bool {
-        self.adapter
+        *self
+            .active
             .lock()
-            .expect("accessibility adapter poisoned")
-            .is_some()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

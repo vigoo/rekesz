@@ -2,11 +2,11 @@
 // unused-import allowances to the library under test.
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
-extern crate gpui_kit as gpui;
-
+pub mod accessibility;
 pub mod album_move;
 pub mod catalog;
 pub mod config;
+pub mod controller;
 pub mod discovery;
 pub mod export;
 pub mod face_engine;

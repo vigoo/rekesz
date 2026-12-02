@@ -920,7 +920,6 @@ fn thread_and_pool_spawns_stay_within_audited_allowlist() {
         "src/bin/people_resource_supervisor.rs",
         "src/catalog/mod.rs",
         "src/main.rs",
-        "src/main/screenshot_tour.rs",
         "src/map/renderer.rs",
         "src/metadata/mod.rs",
         "src/rendering/pipeline/mod.rs",

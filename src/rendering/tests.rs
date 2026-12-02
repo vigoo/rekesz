@@ -109,6 +109,11 @@ fn rendering_sources_preserve_dependency_direction() {
             path.display()
         );
         assert!(!source.contains("gpui"), "{} imports GPUI", path.display());
+        assert!(
+            !source.contains("winio"),
+            "{} imports winio",
+            path.display()
+        );
         if path != root.join("mod.rs")
             && !path.components().any(|part| part.as_os_str() == "pipeline")
         {
