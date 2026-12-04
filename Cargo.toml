@@ -55,7 +55,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
-winio = { path = "../winio/winio", default-features = false, features = ["accessibility", "compio-compat"] }
+winio = { git = "https://github.com/vigoo/winio.git", rev = "deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0", default-features = false, features = ["accessibility", "compio-compat"] }
 # Driverless eSCL scanner discovery (mDNS) and device-XML parsing.
 # Exactly pinned: the discovery daemon API and the event-reader API are
 # hand-matched to these releases (see src/sources/scanner/).

@@ -379,6 +379,15 @@ impl DirectoryModel {
                         (relocated_path(&image, from, to).unwrap_or(image), metadata)
                     })
                     .collect();
+                // Cancel any in-flight metadata load that was scanning the old
+                // paths so its stale completion is ignored and callers can
+                // restart enrichment against the new paths.
+                if matches!(
+                    contents.metadata_status,
+                    DirectoryMetadataStatus::Loading(_)
+                ) {
+                    contents.metadata_status = DirectoryMetadataStatus::Pending;
+                }
             }
             self.by_path.remove(previous.as_ref());
             self.by_path.insert(node.path.clone(), *id);
@@ -389,6 +398,39 @@ impl DirectoryModel {
             .map(|(image, metadata)| (relocated_path(&image, from, to).unwrap_or(image), metadata))
             .collect();
         moved.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Update already-loaded source and destination parent listings after
+    /// [`Self::relocate_subtree`] so the moved folder disappears from its old
+    /// parent and appears in sorted order under its new parent immediately,
+    /// without discarding loaded state or collapsing the tree.
+    pub fn apply_moved_in_loaded_parents(&mut self, from: &Path, to: &Path) {
+        let Some(moved_node) = self.node_id(to) else {
+            return;
+        };
+        let old_parent = from.parent().and_then(|p| self.node_id(p));
+        let new_parent = to.parent().and_then(|p| self.node_id(p));
+        if old_parent != new_parent
+            && let Some(op) = old_parent
+            && let DirectoryContents::Loaded(loaded) = &mut self.nodes[op.0].contents
+        {
+            loaded.children.retain(|&child| child != moved_node);
+        }
+        if let Some(np) = new_parent
+            && let DirectoryContents::Loaded(loaded) = &self.nodes[np.0].contents
+        {
+            let mut children = loaded.children.clone();
+            // Drop any stale zombie node whose path collided with `to` (e.g.
+            // externally deleted before the move) so we never show duplicates.
+            children.retain(|&id| id == moved_node || self.nodes[id.0].path.as_ref() != to);
+            if !children.contains(&moved_node) {
+                children.push(moved_node);
+            }
+            children.sort_by_cached_key(|&id| sort_key(&self.nodes[id.0].path));
+            if let DirectoryContents::Loaded(loaded) = &mut self.nodes[np.0].contents {
+                loaded.children = children;
+            }
+        }
     }
 
     pub fn begin_load(&mut self, id: NodeId) -> Option<(RequestId, Arc<Path>)> {

@@ -41,7 +41,8 @@ use rekesz::{
         photo_count_label, thumbnail_display_path_for, zoom_map_camera,
     },
     discovery::{
-        DirectoryModel, DirectoryScan, DirectoryScanPriority, DirectoryScanner, NodeId, RequestId,
+        DirectoryContents, DirectoryModel, DirectoryScan, DirectoryScanPriority, DirectoryScanner,
+        NodeId, RequestId,
     },
     export::{self, ExportJobItem, ExportJobState, ExportSettings},
     import::{
@@ -183,6 +184,12 @@ impl TreeLookup {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingTreeTarget {
+    path: PathBuf,
+    select: bool,
+}
+
 pub struct AppWindow {
     // Domain & async state
     settings: AppSettings,
@@ -203,6 +210,8 @@ pub struct AppWindow {
     tree_lookup: Rc<RefCell<TreeLookup>>,
     context_target_node: Option<NodeId>,
     album_move_in_flight: bool,
+    pending_expand_paths: HashSet<PathBuf>,
+    pending_target: Option<PendingTreeTarget>,
 
     // Grid, metadata, recipes & persistent selections state
     recipes: Option<HashMap<PathBuf, catalog::RecipeEntry>>,
@@ -552,12 +561,14 @@ pub enum AppMessage {
         work_id: u64,
         album_name: String,
         new_parent: PathBuf,
+        recovered: Vec<(PathBuf, PathBuf)>,
         result: Result<MoveOutcome, MoveProblem>,
     },
     AlbumRenameCompleted {
         work_id: u64,
         album_name: String,
         new_name: String,
+        recovered: Vec<(PathBuf, PathBuf)>,
         result: Result<MoveOutcome, MoveProblem>,
     },
 }
@@ -1294,10 +1305,8 @@ impl AppWindow {
         }
 
         let root = self.model.root();
-        let root_tree_id = self.insert_tree_branch(None, 0, root, true)?;
-        if self.expanded.contains(&root) {
-            self.album_tree.expand(root_tree_id)?;
-        }
+        let _ = self.insert_tree_branch(None, 0, root, true)?;
+        self.expand_loaded_branch(root, true)?;
 
         if !self.hidden_subtrees.is_empty() {
             let hidden_id = self.album_tree.insert_node(None, 1, "Hidden", true)?;
@@ -1311,6 +1320,16 @@ impl AppWindow {
             for (idx, path) in hidden_paths.into_iter().enumerate() {
                 if let Some(node) = self.model.node_id(&path) {
                     let _ = self.insert_tree_branch(Some(hidden_id), idx, node, false)?;
+                }
+            }
+            if self.expanded.contains(&HIDDEN_NODE) {
+                self.album_tree.expand(hidden_id)?;
+                let mut hidden_paths: Vec<PathBuf> = self.hidden_subtrees.iter().cloned().collect();
+                hidden_paths.sort();
+                for path in hidden_paths {
+                    if let Some(node) = self.model.node_id(&path) {
+                        self.expand_loaded_branch(node, false)?;
+                    }
                 }
             }
         }
@@ -1365,13 +1384,271 @@ impl AppWindow {
             lookup.tree_to_path.insert(tree_id, path);
         }
         for (child_idx, child) in children.into_iter().enumerate() {
-            let child_tree_id =
-                self.insert_tree_branch(Some(tree_id), child_idx, child, skip_hidden)?;
-            if self.expanded.contains(&child) {
-                self.album_tree.expand(child_tree_id)?;
-            }
+            let _ = self.insert_tree_branch(Some(tree_id), child_idx, child, skip_hidden)?;
         }
         Ok(tree_id)
+    }
+
+    fn expand_loaded_branch(&mut self, node: NodeId, skip_hidden: bool) -> Result<()> {
+        if !self.expanded.contains(&node) {
+            return Ok(());
+        }
+        if let Some(tree_id) = self.tree_lookup.borrow().node_to_tree.get(&node).copied() {
+            self.album_tree.expand(tree_id)?;
+        }
+        let children: Vec<NodeId> = self
+            .model
+            .loaded(node)
+            .map(|contents| {
+                contents
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|child| {
+                        !skip_hidden
+                            || !self
+                                .hidden_subtrees
+                                .iter()
+                                .any(|hidden| self.model.node(*child).path.starts_with(hidden))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for child in children {
+            self.expand_loaded_branch(child, skip_hidden)?;
+        }
+        Ok(())
+    }
+
+    fn ancestors_expanded(&self, target_path: &Path) -> bool {
+        let Some(parent) = target_path.parent() else {
+            return true;
+        };
+        let Ok(rel) = parent.strip_prefix(&self.settings.root) else {
+            return false;
+        };
+        let mut cur = self.settings.root.clone();
+        if !self.expanded.contains(&self.model.root()) {
+            return false;
+        }
+        for comp in rel.components() {
+            cur.push(comp);
+            let Some(node) = self.model.node_id(&cur) else {
+                return false;
+            };
+            if !self.expanded.contains(&node) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn queue_expand_ancestors(&mut self, target_dir: &Path, to_reload: &mut Vec<NodeId>) {
+        let Ok(rel) = target_dir.strip_prefix(&self.settings.root) else {
+            return;
+        };
+        let mut cur = self.settings.root.clone();
+        let mut ancestors = vec![cur.clone()];
+        for comp in rel.components() {
+            cur.push(comp);
+            ancestors.push(cur.clone());
+        }
+        for ancestor in ancestors {
+            if let Some(node) = self.model.node_id(&ancestor) {
+                self.expanded.insert(node);
+                if matches!(self.model.node(node).contents, DirectoryContents::Error(_)) {
+                    self.model.invalidate(node);
+                }
+                if matches!(self.model.node(node).contents, DirectoryContents::Unloaded)
+                    && !to_reload.contains(&node)
+                {
+                    to_reload.push(node);
+                }
+            } else {
+                self.pending_expand_paths.insert(ancestor);
+            }
+        }
+    }
+
+    fn refresh_people_subview(&mut self) {
+        self.people_state.face_context_overrides.clear();
+        self.people_state.face_selection.clear();
+        match self.people_state.subview.clone() {
+            PeopleSubView::Overview => self.load_people_overview(),
+            PeopleSubView::PersonDetail {
+                person_id,
+                person_name,
+            } => self.load_people_faces(1, Some(person_id), Some(person_name), false),
+            PeopleSubView::ReviewQueue => self.load_people_faces(2, None, None, false),
+            PeopleSubView::UnnamedFaces => self.load_people_faces(0, None, None, false),
+            PeopleSubView::Triage(triage) => match triage.source {
+                TriageQueueSource::ReviewQueue => self.load_people_faces(2, None, None, true),
+                TriageQueueSource::Person => {
+                    self.load_people_faces(1, triage.person_id, triage.person_name, true)
+                }
+            },
+        }
+        self.sync_people_accessibility();
+    }
+
+    fn apply_album_moves(
+        &mut self,
+        moved: &[(PathBuf, PathBuf)],
+        primary_dest: Option<PathBuf>,
+    ) -> Result<()> {
+        if moved.is_empty() {
+            return Ok(());
+        }
+
+        let selected_path_before = self.selected_dir_path();
+        let selected_inside = moved
+            .iter()
+            .any(|(from, _)| selected_path_before.starts_with(from));
+        let recursive_affected = self.recursive_images.is_some()
+            && !selected_inside
+            && moved.iter().any(|(from, to)| {
+                from.starts_with(&selected_path_before) || to.starts_with(&selected_path_before)
+            });
+
+        self.hidden_subtrees = controller::relocate_set(&self.hidden_subtrees, moved);
+        self.selections_by_dir = controller::relocate_selections(&self.selections_by_dir, moved);
+        if let Some(recipes) = &self.recipes {
+            self.recipes = Some(controller::relocate_recipes(recipes, moved));
+        }
+        self.companions = std::mem::take(&mut self.companions)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    controller::relocated_by(&k, moved),
+                    controller::relocated_by(&v, moved),
+                )
+            })
+            .collect();
+        self.capture_times = std::mem::take(&mut self.capture_times)
+            .into_iter()
+            .map(|(k, v)| (controller::relocated_by(&k, moved), v))
+            .collect();
+        self.photo_coordinates = std::mem::take(&mut self.photo_coordinates)
+            .into_iter()
+            .map(|(k, v)| (controller::relocated_by(&k, moved), v))
+            .collect();
+        if let Some((_, paths)) = &mut self.person_filter {
+            *paths = controller::relocate_set(paths, moved);
+        }
+        if let Some(images) = &mut self.recursive_images {
+            for img in images.iter_mut() {
+                *img = controller::relocated_by(img, moved);
+            }
+        }
+        if let Some(target) = &mut self.grid_context_target {
+            *target = controller::relocated_by(target, moved);
+        }
+        self.pending_expand_paths = controller::relocate_set(&self.pending_expand_paths, moved);
+        if let Some(target) = &mut self.pending_target {
+            target.path = controller::relocated_by(&target.path, moved);
+        }
+        match &mut self.main_view {
+            MainView::Dir(path, _) => *path = controller::relocated_by(path, moved),
+            MainView::Image(state) => state.path = controller::relocated_by(&state.path, moved),
+        }
+
+        let mut to_reload = Vec::new();
+        for (from_abs, to_abs) in moved {
+            for node in self.model.relocate_subtree(from_abs, to_abs) {
+                if matches!(
+                    self.model.node(node).contents,
+                    DirectoryContents::Loading(_)
+                ) {
+                    self.model.invalidate(node);
+                    if !to_reload.contains(&node) {
+                        to_reload.push(node);
+                    }
+                }
+            }
+            self.model.apply_moved_in_loaded_parents(from_abs, to_abs);
+
+            // If either parent had an in-flight scan started before the move,
+            // restart it so stale results cannot re-introduce the old layout.
+            for parent in [from_abs.parent(), to_abs.parent()].into_iter().flatten() {
+                if let Some(parent_node) = self.model.node_id(parent)
+                    && matches!(
+                        self.model.node(parent_node).contents,
+                        DirectoryContents::Loading(_)
+                    )
+                {
+                    self.model.invalidate(parent_node);
+                    if !to_reload.contains(&parent_node) {
+                        to_reload.push(parent_node);
+                    }
+                }
+            }
+        }
+
+        // Preserve all currently expanded branches and ensure the primary
+        // destination parent (and its ancestors) are expanded so the moved
+        // album is immediately visible where it was dropped.
+        if let Some(ref dest) = primary_dest
+            && let Some(dest_parent) = dest.parent()
+        {
+            self.queue_expand_ancestors(dest_parent, &mut to_reload);
+        }
+
+        self.rebuild_tree()?;
+        if let Some(dest) = primary_dest {
+            if let Some(moved_node) = self.model.node_id(&dest)
+                && let Some(moved_tree_id) = self
+                    .tree_lookup
+                    .borrow()
+                    .node_to_tree
+                    .get(&moved_node)
+                    .copied()
+                && self.ancestors_expanded(&dest)
+            {
+                self.album_tree.scroll_to(moved_tree_id)?;
+                self.pending_target = None;
+            } else {
+                self.pending_target = Some(PendingTreeTarget {
+                    path: dest,
+                    select: false,
+                });
+            }
+        }
+
+        for node in to_reload {
+            self.request_directory_load(node);
+        }
+        // If `relocate_subtree` cancelled an in-flight metadata load on the
+        // selected album, restart enrichment against its relocated paths.
+        if selected_inside {
+            self.request_metadata_load(self.selected);
+        }
+        if recursive_affected {
+            self.start_recursive_grid();
+        }
+        self.map_state.active_card = None;
+        let _ = self.map_popover.hide();
+        if self.directory_view_mode == DirectoryViewMode::Map {
+            self.sync_map_photos();
+            self.schedule_map_render();
+        }
+        if self.directory_view_mode == DirectoryViewMode::People {
+            self.refresh_people_subview();
+        }
+        self.update_header()?;
+        let status = self.status_text();
+        self.status_label.set_text(status)?;
+        Ok(())
+    }
+
+    fn apply_album_move_outcome(&mut self, outcome: MoveOutcome) -> Result<()> {
+        let mut moved: Vec<(PathBuf, PathBuf)> = outcome
+            .also_moved
+            .into_iter()
+            .map(|(from, to)| (self.settings.root.join(from), self.settings.root.join(to)))
+            .collect();
+        let to_abs = self.settings.root.join(&outcome.to);
+        moved.push((self.settings.root.join(&outcome.from), to_abs.clone()));
+        self.apply_album_moves(&moved, Some(to_abs))
     }
 
     fn reload_library_tree(&mut self, select_path: Option<PathBuf>) -> Result<()> {
@@ -1380,9 +1657,23 @@ impl AppWindow {
         let root = self.model.root();
         self.selected = root;
         self.expanded = HashSet::from([root]);
+        self.pending_expand_paths.clear();
+        self.pending_target = select_path.as_ref().and_then(|target| {
+            (*target != root_path).then(|| PendingTreeTarget {
+                path: target.clone(),
+                select: true,
+            })
+        });
         self.selection_mode = GridSelectionMode::Default;
         self.grid_scroll_y = 0.0;
-        self.main_view = MainView::Dir(select_path.unwrap_or(root_path), ImageSelection::default());
+        let mut unused_reloads = Vec::new();
+        if let Some(ref target) = select_path
+            && *target != root_path
+        {
+            let expand_target = target.parent().unwrap_or(target);
+            self.queue_expand_ancestors(expand_target, &mut unused_reloads);
+        }
+        self.main_view = MainView::Dir(root_path, ImageSelection::default());
         self.rebuild_tree()?;
         self.request_directory_load(root);
         self.update_header()?;
@@ -1458,6 +1749,7 @@ impl AppWindow {
                 work_id,
                 album_name,
                 new_parent: target_parent,
+                recovered,
                 result,
             }
         });
@@ -1494,6 +1786,7 @@ impl AppWindow {
                     work_id,
                     album_name,
                     new_name,
+                    recovered,
                     result,
                 }
             });
@@ -4210,6 +4503,8 @@ impl Component for AppWindow {
             tree_lookup,
             context_target_node: None,
             album_move_in_flight: false,
+            pending_expand_paths: HashSet::new(),
+            pending_target: None,
             recipes: None,
             companions: HashMap::new(),
             capture_times: HashMap::new(),
@@ -4351,6 +4646,14 @@ impl Component for AppWindow {
             job_queue_btn,
             window,
         };
+
+        // Raise the floating Activity overlay above the workspace splitter on
+        // Win32 without reversing Tab order for the rest of the window. Raise
+        // Cancel before Pause so keyboard Tab traverses Pause -> Cancel.
+        App::raise_widget(&*app.activity_canvas);
+        App::raise_widget(&*app.activity_cancel_btn);
+        App::raise_widget(&*app.activity_pause_btn);
+        App::raise_widget(&*app.activity_title_label);
 
         app.rebuild_tree()?;
         app.request_directory_load(root_node);
@@ -4957,6 +5260,7 @@ impl Component for AppWindow {
                     .and_then(|id| self.tree_lookup.borrow().tree_to_node.get(&id).copied())
                     .filter(|n| *n != HIDDEN_NODE);
                 if let Some(node) = node {
+                    self.pending_target = None;
                     self.selected = node;
                     let path = self.model.node(node).path.to_path_buf();
                     self.selection_mode = GridSelectionMode::Default;
@@ -4978,11 +5282,10 @@ impl Component for AppWindow {
                     .borrow()
                     .tree_to_node
                     .get(&tree_id)
-                    .copied()
-                    .filter(|n| *n != HIDDEN_NODE);
+                    .copied();
                 if let Some(node) = node {
                     self.expanded.insert(node);
-                    if self.model.loaded(node).is_none() {
+                    if node != HIDDEN_NODE && self.model.loaded(node).is_none() {
                         self.request_directory_load(node);
                     }
                 }
@@ -4997,6 +5300,18 @@ impl Component for AppWindow {
                     .copied();
                 if let Some(node) = node {
                     self.expanded.remove(&node);
+                    if node != HIDDEN_NODE {
+                        let collapsed_path = self.model.node(node).path.to_path_buf();
+                        self.pending_expand_paths
+                            .retain(|p| !p.starts_with(&collapsed_path));
+                        if self
+                            .pending_target
+                            .as_ref()
+                            .is_some_and(|t| t.path.starts_with(&collapsed_path))
+                        {
+                            self.pending_target = None;
+                        }
+                    }
                 }
                 Ok(false)
             }
@@ -6142,10 +6457,87 @@ impl Component for AppWindow {
                     .as_ref()
                     .map(|scan| scan.companions.clone())
                     .unwrap_or_default();
+                let load_failed = result.is_err();
                 let io_result = result.map_err(std::io::Error::other);
                 if self.model.finish_load(node, request, io_result) {
                     self.companions.extend(companions);
+                    if load_failed {
+                        let failed_path = self.model.node(node).path.to_path_buf();
+                        self.pending_expand_paths
+                            .retain(|p| !p.starts_with(&failed_path));
+                        if self
+                            .pending_target
+                            .as_ref()
+                            .is_some_and(|t| t.path.starts_with(&failed_path))
+                        {
+                            self.pending_target = None;
+                        }
+                    }
+                    let mut follow_up_loads = Vec::new();
+                    if !self.pending_expand_paths.is_empty()
+                        && let Some(loaded) = self.model.loaded(node)
+                    {
+                        let children = loaded.children.clone();
+                        for child in children {
+                            let child_path = self.model.node(child).path.to_path_buf();
+                            if self.pending_expand_paths.remove(&child_path) {
+                                self.expanded.insert(child);
+                                if matches!(
+                                    self.model.node(child).contents,
+                                    DirectoryContents::Error(_)
+                                ) {
+                                    self.model.invalidate(child);
+                                }
+                                if matches!(
+                                    self.model.node(child).contents,
+                                    DirectoryContents::Unloaded
+                                ) {
+                                    follow_up_loads.push(child);
+                                }
+                            }
+                        }
+                    }
                     self.rebuild_tree()?;
+                    let pending_match = self.pending_target.clone().and_then(|target| {
+                        let target_node = self.model.node_id(&target.path)?;
+                        let target_tree_id = self
+                            .tree_lookup
+                            .borrow()
+                            .node_to_tree
+                            .get(&target_node)
+                            .copied()?;
+                        Some((target, target_node, target_tree_id))
+                    });
+                    if let Some((target, target_node, target_tree_id)) = pending_match {
+                        self.pending_target = None;
+                        if target.select {
+                            self.selected = target_node;
+                            self.main_view =
+                                MainView::Dir(target.path.clone(), ImageSelection::default());
+                            self.album_tree.select(Some(target_tree_id))?;
+                            if matches!(
+                                self.model.node(target_node).contents,
+                                DirectoryContents::Error(_)
+                            ) {
+                                self.model.invalidate(target_node);
+                            }
+                            if matches!(
+                                self.model.node(target_node).contents,
+                                DirectoryContents::Unloaded
+                            ) && !follow_up_loads.contains(&target_node)
+                            {
+                                follow_up_loads.push(target_node);
+                            } else if self.model.loaded(target_node).is_some() {
+                                self.request_metadata_load(target_node);
+                            }
+                        }
+                        if self.ancestors_expanded(&target.path) {
+                            self.album_tree.scroll_to(target_tree_id)?;
+                        }
+                    }
+                    for child in follow_up_loads {
+                        self.request_directory_load(child);
+                    }
                     if node == self.selected {
                         self.request_metadata_load(node);
                     }
@@ -6161,21 +6553,32 @@ impl Component for AppWindow {
                 request,
                 metadata,
             } => {
-                for entry in &metadata {
-                    if let Some(time) = entry.capture_time.or(entry.fallback_time) {
-                        self.capture_times.insert(entry.path.clone(), time);
+                let snapshot: Vec<_> = metadata
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.path.clone(),
+                            entry.capture_time.or(entry.fallback_time),
+                            entry.coordinate,
+                        )
+                    })
+                    .collect();
+                if self.model.finish_metadata_load(node, request, metadata) {
+                    for (path, time, coord) in snapshot {
+                        if let Some(time) = time {
+                            self.capture_times.insert(path.clone(), time);
+                        }
+                        if let Some(coord) = coord {
+                            self.photo_coordinates.insert(path, coord);
+                        }
                     }
-                    if let Some(coord) = entry.coordinate {
-                        self.photo_coordinates.insert(entry.path.clone(), coord);
+                    if node == self.selected {
+                        if self.directory_view_mode == DirectoryViewMode::Map {
+                            self.sync_map_photos();
+                            self.schedule_map_render();
+                        }
+                        self.update_header()?;
                     }
-                }
-                if self.model.finish_metadata_load(node, request, metadata) && node == self.selected
-                {
-                    if self.directory_view_mode == DirectoryViewMode::Map {
-                        self.sync_map_photos();
-                        self.schedule_map_render();
-                    }
-                    self.update_header()?;
                 }
                 Ok(true)
             }
@@ -7352,6 +7755,7 @@ impl Component for AppWindow {
                 work_id,
                 album_name,
                 new_parent,
+                recovered,
                 result,
             } => {
                 self.work.finish(work_id);
@@ -7359,20 +7763,18 @@ impl Component for AppWindow {
                 self.tree_lookup.borrow_mut().move_in_flight = false;
                 match result {
                     Ok(outcome) => {
-                        let moved = vec![(
-                            self.settings.root.join(&outcome.from),
-                            self.settings.root.join(&outcome.to),
-                        )];
-                        self.hidden_subtrees =
-                            controller::relocate_set(&self.hidden_subtrees, &moved);
-                        self.selections_by_dir =
-                            controller::relocate_selections(&self.selections_by_dir, &moved);
-                        if let Some(recipes) = &self.recipes {
-                            self.recipes = Some(controller::relocate_recipes(recipes, &moved));
-                        }
-                        self.reload_library_tree(Some(self.settings.root.join(&outcome.to)))?;
+                        self.apply_album_move_outcome(outcome)?;
                     }
                     Err(problem) => {
+                        if !recovered.is_empty() {
+                            let moves: Vec<(PathBuf, PathBuf)> = recovered
+                                .into_iter()
+                                .map(|(from, to)| {
+                                    (self.settings.root.join(from), self.settings.root.join(to))
+                                })
+                                .collect();
+                            self.apply_album_moves(&moves, None)?;
+                        }
                         let body = format_move_problem(
                             &self.settings.root,
                             &album_name,
@@ -7397,6 +7799,7 @@ impl Component for AppWindow {
                 work_id,
                 album_name,
                 new_name,
+                recovered,
                 result,
             } => {
                 self.work.finish(work_id);
@@ -7404,20 +7807,18 @@ impl Component for AppWindow {
                 self.tree_lookup.borrow_mut().move_in_flight = false;
                 match result {
                     Ok(outcome) => {
-                        let moved = vec![(
-                            self.settings.root.join(&outcome.from),
-                            self.settings.root.join(&outcome.to),
-                        )];
-                        self.hidden_subtrees =
-                            controller::relocate_set(&self.hidden_subtrees, &moved);
-                        self.selections_by_dir =
-                            controller::relocate_selections(&self.selections_by_dir, &moved);
-                        if let Some(recipes) = &self.recipes {
-                            self.recipes = Some(controller::relocate_recipes(recipes, &moved));
-                        }
-                        self.reload_library_tree(Some(self.settings.root.join(&outcome.to)))?;
+                        self.apply_album_move_outcome(outcome)?;
                     }
                     Err(problem) => {
+                        if !recovered.is_empty() {
+                            let moves: Vec<(PathBuf, PathBuf)> = recovered
+                                .into_iter()
+                                .map(|(from, to)| {
+                                    (self.settings.root.join(from), self.settings.root.join(to))
+                                })
+                                .collect();
+                            self.apply_album_moves(&moves, None)?;
+                        }
                         let body = format_move_problem(
                             &self.settings.root,
                             &album_name,
@@ -7913,6 +8314,11 @@ impl Component for AppWindow {
             )?;
         }
 
+        self.paint_workspace_canvas(sender)?;
+        self.paint_map_card_canvas(sender)?;
+
+        // Paint the floating Activity popup AFTER the workspace canvas so on
+        // Win32 Direct2D the foreground popup presents after the underlying grid.
         if self.show_job_queue {
             let act_size = self.activity_canvas.size()?;
             let snapshot = ActivitySnapshot {
@@ -7926,9 +8332,6 @@ impl Component for AppWindow {
             let mut ctx = self.activity_canvas.context()?;
             paint_activity_drawer(&mut ctx, act_size, &snapshot, self.palette)?;
         }
-
-        self.paint_workspace_canvas(sender)?;
-        self.paint_map_card_canvas(sender)?;
         Ok(())
     }
 }
@@ -8892,6 +9295,203 @@ mod stub_tests {
                 _ => None,
             };
             assert_eq!(rres, Some(ImportReportEvent::Closed));
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_album_drag_drop_preserves_tree_expansion_and_moves_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let walk_dir = root.path().join("2012").join("03").join("21").join("Walk");
+        let picnic_dir = root
+            .path()
+            .join("2012")
+            .join("03")
+            .join("21")
+            .join("Picnic");
+        let summer_dir = root.path().join("2011").join("Summer");
+        let archive_dir = root.path().join("Archive");
+        std::fs::create_dir_all(&walk_dir).unwrap();
+        std::fs::create_dir_all(&picnic_dir).unwrap();
+        std::fs::create_dir_all(&summer_dir).unwrap();
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        write_tiny_png(&walk_dir.join("a.png"));
+        write_tiny_png(&picnic_dir.join("b.png"));
+        write_tiny_png(&summer_dir.join("c.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder().name("rekesz-dnd-tree-test").build().unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node = |name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.text == name)
+            };
+
+            // Wait for root children to load.
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("2012").is_some()
+                        && find_node("2011").is_some()
+                        && find_node("Archive").is_some()
+                })
+                .await
+            );
+
+            // Expand 2011, 2012 -> 03 -> 21, keeping Archive collapsed & unloaded.
+            let y2011 = find_node("2011").unwrap().id;
+            assert!(test_driver::tree_expand(tree, y2011));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("Summer").is_some()
+                })
+                .await
+            );
+
+            let y2012 = find_node("2012").unwrap().id;
+            assert!(test_driver::tree_expand(tree, y2012));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("03").is_some()
+                })
+                .await
+            );
+
+            let m03 = find_node("03").unwrap().id;
+            assert!(test_driver::tree_expand(tree, m03));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("21").is_some()
+                })
+                .await
+            );
+
+            let d21 = find_node("21").unwrap().id;
+            assert!(test_driver::tree_expand(tree, d21));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("Walk").is_some() && find_node("Picnic").is_some()
+                })
+                .await
+            );
+
+            // First drag-and-drop: select Walk, let it load, then move 2012/03/21/Walk into 2012.
+            let walk_id = find_node("Walk").unwrap().id;
+            assert!(test_driver::tree_select(tree, Some(walk_id)));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "1 photo").is_some()
+                })
+                .await
+            );
+            let walk_id = find_node("Walk").unwrap().id;
+            let y2012_id = find_node("2012").unwrap().id;
+            assert!(test_driver::tree_drop(
+                tree,
+                TreeDropProposal::new(walk_id, Some(y2012_id), DropPosition::Into)
+            ));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move").is_some()
+                })
+                .await,
+                "Move confirmation dialog must open"
+            );
+            let move_btn = test_driver::find_widget(WidgetKind::Button, "Move").unwrap();
+            assert!(test_driver::click_button(move_btn));
+
+            // Wait until Walk appears directly under 2012.
+            let moved_first =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(y2012) = find_node("2012") else {
+                        return false;
+                    };
+                    find_node("Walk").is_some_and(|w| w.parent == Some(y2012.id))
+                })
+                .await;
+            assert!(moved_first, "Walk must move directly under 2012");
+
+            // All previously expanded branches must remain expanded!
+            let y2012_after = find_node("2012").unwrap();
+            let m03_after = find_node("03").unwrap();
+            let d21_after = find_node("21").unwrap();
+            let y2011_after = find_node("2011").unwrap();
+            let walk_after = find_node("Walk").unwrap();
+            let picnic_after = find_node("Picnic").unwrap();
+            let summer_after = find_node("Summer").unwrap();
+            assert!(y2012_after.expanded, "2012 must stay expanded");
+            assert!(m03_after.expanded, "03 must stay expanded");
+            assert!(d21_after.expanded, "21 must stay expanded");
+            assert!(y2011_after.expanded, "2011 must stay expanded");
+            assert_eq!(picnic_after.parent, Some(d21_after.id));
+            assert_eq!(summer_after.parent, Some(y2011_after.id));
+            assert_eq!(test_driver::tree_selected(tree), Some(walk_after.id));
+            assert_eq!(
+                test_driver::tree_last_scrolled_to(tree),
+                Some(walk_after.id)
+            );
+            assert!(root.path().join("2012").join("Walk").join("a.png").exists());
+            assert!(!walk_dir.exists());
+
+            // Second drag-and-drop: move 2012/Walk into collapsed/unloaded Archive.
+            let archive_id = find_node("Archive").unwrap().id;
+            assert!(!find_node("Archive").unwrap().expanded);
+            assert!(test_driver::tree_drop(
+                tree,
+                TreeDropProposal::new(walk_after.id, Some(archive_id), DropPosition::Into)
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move").is_some()
+                })
+                .await,
+                "Second Move confirmation dialog must open"
+            );
+            let move_btn = test_driver::find_widget(WidgetKind::Button, "Move").unwrap();
+            assert!(test_driver::click_button(move_btn));
+
+            let moved_second =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(archive) = find_node("Archive") else {
+                        return false;
+                    };
+                    archive.expanded
+                        && find_node("Walk").is_some_and(|w| w.parent == Some(archive.id))
+                })
+                .await;
+            assert!(
+                moved_second,
+                "Archive must expand and contain Walk after second drop"
+            );
+
+            // Earlier expanded branches must still be expanded after the second move too,
+            // and Walk must remain selected and scrolled into view.
+            let walk_final = find_node("Walk").unwrap();
+            assert_eq!(test_driver::tree_selected(tree), Some(walk_final.id));
+            assert_eq!(
+                test_driver::tree_last_scrolled_to(tree),
+                Some(walk_final.id)
+            );
+            assert!(find_node("2012").unwrap().expanded);
+            assert!(find_node("03").unwrap().expanded);
+            assert!(find_node("21").unwrap().expanded);
+            assert!(find_node("2011").unwrap().expanded);
+            assert!(
+                root.path()
+                    .join("Archive")
+                    .join("Walk")
+                    .join("a.png")
+                    .exists()
+            );
 
             Ok::<(), anyhow::Error>(())
         })

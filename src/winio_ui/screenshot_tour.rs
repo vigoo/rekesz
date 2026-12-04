@@ -106,6 +106,9 @@ pub struct TourRunner {
 impl TourRunner {
     pub fn new() -> Self {
         let capture_dir = self_capture_dir();
+        if capture_dir.is_some() {
+            winio::prelude::App::enable_window_capture();
+        }
         let steps = if capture_dir.is_some() {
             self_capture_steps()
         } else {

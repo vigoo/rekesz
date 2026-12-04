@@ -697,6 +697,83 @@ fn relocating_what_the_model_does_not_know_is_a_no_op() {
 }
 
 #[test]
+fn apply_moved_in_loaded_parents_moves_and_resorts_loaded_children() {
+    let (mut model, trips, italy, prefix_sibling) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+    let root = model.root();
+    let archive = model.node_id(&pictures.join("archive")).unwrap();
+    // Load archive so both source and destination parents are loaded.
+    let (req, _) = model.begin_load(archive).unwrap();
+    assert!(model.finish_load(
+        archive,
+        req,
+        Ok(DirectoryScan {
+            directories: vec![pictures.join("archive/zeta")],
+            images: Vec::new(),
+            companions: HashMap::new(),
+        }),
+    ));
+    let zeta = model.node_id(&pictures.join("archive/zeta")).unwrap();
+
+    // Move trips into archive: removed from root, inserted sorted before zeta.
+    model.relocate_subtree(&pictures.join("trips"), &pictures.join("archive/trips"));
+    model.apply_moved_in_loaded_parents(&pictures.join("trips"), &pictures.join("archive/trips"));
+
+    assert_eq!(
+        model.loaded(root).unwrap().children,
+        vec![archive, prefix_sibling]
+    );
+    assert_eq!(model.loaded(archive).unwrap().children, vec![trips, zeta]);
+    // Child listing of trips stays intact.
+    assert_eq!(model.loaded(trips).unwrap().children, vec![italy]);
+
+    // Rename archive/trips -> archive/zz-trips: stays in archive, re-sorted after zeta.
+    model.relocate_subtree(
+        &pictures.join("archive/trips"),
+        &pictures.join("archive/zz-trips"),
+    );
+    model.apply_moved_in_loaded_parents(
+        &pictures.join("archive/trips"),
+        &pictures.join("archive/zz-trips"),
+    );
+    assert_eq!(model.loaded(archive).unwrap().children, vec![zeta, trips]);
+}
+
+#[test]
+fn relocating_cancels_in_flight_metadata_load_and_deduplicates_zombie_destination() {
+    let (mut model, trips, italy, _prefix_sibling) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+    let archive = model.node_id(&pictures.join("archive")).unwrap();
+
+    // Start a metadata load on `italy` (still Pending inside `trips`) and
+    // verify relocate_subtree resets it to Pending so stale results are
+    // rejected.
+    let (meta_req, _) = model.begin_metadata_load(italy).unwrap();
+    // Pre-populate archive with a zombie node at archive/trips (simulating an
+    // external delete before moving trips into archive).
+    let (dir_req, _) = model.begin_load(archive).unwrap();
+    assert!(model.finish_load(
+        archive,
+        dir_req,
+        Ok(DirectoryScan {
+            directories: vec![pictures.join("archive/trips")],
+            images: Vec::new(),
+            companions: HashMap::new(),
+        }),
+    ));
+
+    model.relocate_subtree(&pictures.join("trips"), &pictures.join("archive/trips"));
+    model.apply_moved_in_loaded_parents(&pictures.join("trips"), &pictures.join("archive/trips"));
+
+    assert_eq!(
+        model.loaded(italy).unwrap().metadata_status,
+        DirectoryMetadataStatus::Pending
+    );
+    assert!(!model.finish_metadata_load(italy, meta_req, Vec::new()));
+    assert_eq!(model.loaded(archive).unwrap().children, vec![trips]);
+}
+
+#[test]
 fn concurrent_scans_of_same_directory_do_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();

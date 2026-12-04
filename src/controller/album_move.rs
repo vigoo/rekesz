@@ -12,7 +12,11 @@ use crate::catalog;
 pub fn relocated_by(path: &Path, moves: &[(PathBuf, PathBuf)]) -> PathBuf {
     for (source, destination) in moves {
         if let Ok(rest) = path.strip_prefix(source) {
-            return destination.join(rest);
+            return if rest.as_os_str().is_empty() {
+                destination.clone()
+            } else {
+                destination.join(rest)
+            };
         }
     }
     path.to_path_buf()
@@ -41,7 +45,19 @@ pub fn relocate_selections(
 ) -> BTreeMap<PathBuf, Vec<catalog::selections::AlbumSelection>> {
     selections
         .iter()
-        .map(|(directory, selections)| (relocated_by(directory, moved), selections.clone()))
+        .map(|(directory, selections)| {
+            let relocated_list = selections
+                .iter()
+                .map(|sel| {
+                    let mut cloned = sel.clone();
+                    for member in &mut cloned.members {
+                        *member = relocated_by(member, moved);
+                    }
+                    cloned
+                })
+                .collect();
+            (relocated_by(directory, moved), relocated_list)
+        })
         .collect()
 }
 
@@ -62,4 +78,36 @@ pub fn read_subfolders(directory: &Path) -> anyhow::Result<Vec<String>> {
     }
     entries.sort_by_key(|name| name.to_lowercase());
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn relocated_by_exact_match_has_no_trailing_separator() {
+        let from = PathBuf::from("lib").join("2012").join("Walk");
+        let to = PathBuf::from("lib").join("Archive").join("Walk");
+        let got = relocated_by(&from, &[(from.clone(), to.clone())]);
+        assert_eq!(got.as_os_str(), to.as_os_str());
+    }
+
+    #[test]
+    fn relocate_selections_rewrites_directory_keys_and_member_paths() {
+        let from = PathBuf::from("lib").join("2012").join("Walk");
+        let to = PathBuf::from("lib").join("Archive").join("Walk");
+        let mut map = BTreeMap::new();
+        map.insert(
+            from.clone(),
+            vec![catalog::selections::AlbumSelection {
+                name: "Picks".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                members: vec![from.join("a.jpg"), from.join("b.jpg")],
+            }],
+        );
+        let relocated = relocate_selections(&map, &[(from, to.clone())]);
+        let list = relocated.get(&to).expect("relocated directory key");
+        assert_eq!(list[0].members, vec![to.join("a.jpg"), to.join("b.jpg")]);
+    }
 }

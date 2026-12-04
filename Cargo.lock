@@ -7307,6 +7307,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winio"
 version = "0.13.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "android-activity",
@@ -7335,10 +7336,12 @@ dependencies = [
 [[package]]
 name = "winio-callback"
 version = "0.2.0-beta.2"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 
 [[package]]
 name = "winio-elm"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "async-stream",
  "futures-util",
@@ -7354,6 +7357,7 @@ dependencies = [
 [[package]]
 name = "winio-handle"
 version = "0.8.0-beta.2"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "cfg-if",
  "gtk4",
@@ -7369,6 +7373,7 @@ dependencies = [
 [[package]]
 name = "winio-layout"
 version = "0.4.0-beta.2"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "paste",
  "taffy",
@@ -7379,6 +7384,7 @@ dependencies = [
 [[package]]
 name = "winio-pollable"
 version = "0.6.0-beta.3"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "futures-util",
  "scoped-tls",
@@ -7388,6 +7394,7 @@ dependencies = [
 [[package]]
 name = "winio-primitive"
 version = "0.3.0-beta.3"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -7398,6 +7405,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-android"
 version = "0.2.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "android-activity",
@@ -7423,6 +7431,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-app-kit"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7453,6 +7462,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-apple-common"
 version = "0.2.0-beta.3"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "block2 0.6.2",
  "compio-log",
@@ -7472,6 +7482,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-gtk"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7498,6 +7509,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-qt"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7525,6 +7537,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-stub"
 version = "0.2.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "compio",
@@ -7540,6 +7553,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-ui-kit"
 version = "0.2.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "block2 0.6.2",
@@ -7570,6 +7584,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-win32"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -7597,6 +7612,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-windows-common"
 version = "0.8.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -7626,6 +7642,7 @@ dependencies = [
 [[package]]
 name = "winio-ui-winui"
 version = "0.7.0-beta.4"
+source = "git+https://github.com/vigoo/winio.git?rev=deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0#deaf0580c885e6c1cee8e3e2a6cf1c86b28077c0"
 dependencies = [
  "accesskit",
  "async-stream",
