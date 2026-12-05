@@ -202,15 +202,17 @@ fn decode_raw(
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
     // Rawler's dummy decode parses the container and reports sensor geometry
-    // without allocating/decompressing the pixel plane. Admit the real decode
-    // only after proving its worst-case u16 RGB footprint is bounded.
-    let probe = decoder
-        .raw_image(&source, &params, true)
-        .map_err(|error| error.to_string())?;
-    if !raw_decode_admitted(probe.width, probe.height, probe.cpp, analysis_memory_budget) {
-        return Err("RAW dimensions exceed the decoder allocation budget".into());
+    // without allocating/decompressing the pixel plane. Only pay for that extra
+    // pass when an allocation budget is actually enforced.
+    if let Some(budget) = analysis_memory_budget {
+        let probe = decoder
+            .raw_image(&source, &params, true)
+            .map_err(|error| error.to_string())?;
+        if !raw_allocation_within_budget(probe.width, probe.height, probe.cpp, budget) {
+            return Err("RAW dimensions exceed the decoder allocation budget".into());
+        }
+        check_cancelled(cancelled)?;
     }
-    check_cancelled(cancelled)?;
     let raw = decoder
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
