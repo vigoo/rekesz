@@ -123,12 +123,58 @@ struct TreeLookup {
     tree_to_node: HashMap<TreeNodeId, NodeId>,
     node_to_tree: HashMap<NodeId, TreeNodeId>,
     tree_to_path: HashMap<TreeNodeId, PathBuf>,
+    tree_parent: HashMap<TreeNodeId, Option<TreeNodeId>>,
+    tree_children: HashMap<Option<TreeNodeId>, Vec<TreeNodeId>>,
+    tree_expandable: HashMap<TreeNodeId, bool>,
     hidden_container: Option<TreeNodeId>,
     hidden_subtrees: HashSet<PathBuf>,
     move_in_flight: bool,
 }
 
 impl TreeLookup {
+    fn register_node(
+        &mut self,
+        parent: Option<TreeNodeId>,
+        index: usize,
+        tree_id: TreeNodeId,
+        node: NodeId,
+        path: Option<PathBuf>,
+        expandable: bool,
+    ) {
+        self.tree_to_node.insert(tree_id, node);
+        if node != HIDDEN_NODE {
+            self.node_to_tree.insert(node, tree_id);
+        }
+        if let Some(path) = path {
+            self.tree_to_path.insert(tree_id, path);
+        }
+        self.tree_parent.insert(tree_id, parent);
+        self.tree_expandable.insert(tree_id, expandable);
+        let siblings = self.tree_children.entry(parent).or_default();
+        let idx = index.min(siblings.len());
+        siblings.insert(idx, tree_id);
+    }
+
+    fn remove_subtree_entries(&mut self, tree_id: TreeNodeId) {
+        if let Some(children) = self.tree_children.remove(&Some(tree_id)) {
+            for child in children {
+                self.remove_subtree_entries(child);
+            }
+        }
+        if let Some(node) = self.tree_to_node.remove(&tree_id)
+            && self.node_to_tree.get(&node) == Some(&tree_id)
+        {
+            self.node_to_tree.remove(&node);
+        }
+        self.tree_to_path.remove(&tree_id);
+        self.tree_expandable.remove(&tree_id);
+        if let Some(parent) = self.tree_parent.remove(&tree_id)
+            && let Some(siblings) = self.tree_children.get_mut(&parent)
+        {
+            siblings.retain(|&id| id != tree_id);
+        }
+    }
+
     fn is_hidden_path(&self, path: &Path) -> bool {
         self.hidden_subtrees
             .iter()
@@ -227,6 +273,8 @@ pub struct AppWindow {
     hovered_tile_index: Option<usize>,
     hover_tooltip_gen: u64,
     active_grid_tooltip: Option<(Rect, Vec<String>)>,
+    last_banner_state: Option<(String, Option<String>)>,
+    last_banner_layout: Option<(u64, u64, u64)>,
     grid_context_target: Option<PathBuf>,
     grid_empty_action_rect: Option<Rect>,
     recursive_images: Option<Vec<PathBuf>>,
@@ -884,18 +932,25 @@ impl AppWindow {
 
     fn sync_grid_chrome(&mut self) -> Result<()> {
         let show_grid_chrome = self.show_grid_selections_bar();
-        if let Some((banner_text, action)) = self.grid_banner_state() {
-            self.grid_banner_label.set_text(banner_text)?;
-            self.grid_banner_label.set_visible(true)?;
-            if let Some(action_label) = action {
-                self.grid_banner_action_btn.set_text(action_label)?;
-                self.grid_banner_action_btn.set_visible(true)?;
+        let next_banner = self
+            .grid_banner_state()
+            .map(|(text, action)| (text, action.map(str::to_owned)));
+        if next_banner != self.last_banner_state {
+            if let Some((banner_text, action)) = &next_banner {
+                self.grid_banner_label.set_text(banner_text)?;
+                self.grid_banner_label.set_visible(true)?;
+                if let Some(action_label) = action {
+                    self.grid_banner_action_btn.set_text(action_label)?;
+                    self.grid_banner_action_btn.set_visible(true)?;
+                } else {
+                    self.grid_banner_action_btn.set_visible(false)?;
+                }
             } else {
+                self.grid_banner_label.set_visible(false)?;
                 self.grid_banner_action_btn.set_visible(false)?;
             }
-        } else {
-            self.grid_banner_label.set_visible(false)?;
-            self.grid_banner_action_btn.set_visible(false)?;
+            self.last_banner_state = next_banner;
+            self.last_banner_layout = None;
         }
 
         let selections: Vec<AlbumSelection> = self.current_dir_selections().to_vec();
@@ -1299,6 +1354,9 @@ impl AppWindow {
             lookup.tree_to_node.clear();
             lookup.node_to_tree.clear();
             lookup.tree_to_path.clear();
+            lookup.tree_parent.clear();
+            lookup.tree_children.clear();
+            lookup.tree_expandable.clear();
             lookup.hidden_container = None;
             lookup.hidden_subtrees = self.hidden_subtrees.clone();
             lookup.move_in_flight = self.album_move_in_flight;
@@ -1313,7 +1371,7 @@ impl AppWindow {
             {
                 let mut lookup = self.tree_lookup.borrow_mut();
                 lookup.hidden_container = Some(hidden_id);
-                lookup.tree_to_node.insert(hidden_id, HIDDEN_NODE);
+                lookup.register_node(None, 1, hidden_id, HIDDEN_NODE, None, true);
             }
             let mut hidden_paths: Vec<PathBuf> = self.hidden_subtrees.iter().cloned().collect();
             hidden_paths.sort();
@@ -1379,14 +1437,161 @@ impl AppWindow {
             .insert_node(parent, index, label, expandable)?;
         {
             let mut lookup = self.tree_lookup.borrow_mut();
-            lookup.tree_to_node.insert(tree_id, node);
-            lookup.node_to_tree.insert(node, tree_id);
-            lookup.tree_to_path.insert(tree_id, path);
+            lookup.register_node(parent, index, tree_id, node, Some(path), expandable);
         }
         for (child_idx, child) in children.into_iter().enumerate() {
             let _ = self.insert_tree_branch(Some(tree_id), child_idx, child, skip_hidden)?;
         }
         Ok(tree_id)
+    }
+
+    /// Incrementally updates a single loaded node in `album_tree` without
+    /// calling `album_tree.clear()`, avoiding whole-tree refill flicker and
+    /// preserving scroll/expansion state when selecting or expanding an album
+    /// for the first time.
+    fn sync_loaded_tree_node(&mut self, node: NodeId) -> Result<()> {
+        let Some(old_tree_id) = self.tree_lookup.borrow().node_to_tree.get(&node).copied() else {
+            return self.rebuild_tree();
+        };
+        let node_path = self.model.node(node).path.to_path_buf();
+        let skip_hidden = !self
+            .hidden_subtrees
+            .iter()
+            .any(|hidden| node_path.starts_with(hidden));
+        let desired_children: Vec<NodeId> = self
+            .model
+            .loaded(node)
+            .map(|contents| {
+                contents
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|child| {
+                        !skip_hidden
+                            || !self
+                                .hidden_subtrees
+                                .iter()
+                                .any(|hidden| self.model.node(*child).path.starts_with(hidden))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let desired_expandable = self.model.loaded(node).is_none() || !desired_children.is_empty();
+
+        let (
+            parent_tree_id,
+            sibling_index,
+            existing_children,
+            existing_child_nodes,
+            was_expandable,
+        ) = {
+            let lookup = self.tree_lookup.borrow();
+            let parent_tree_id = lookup.tree_parent.get(&old_tree_id).copied().flatten();
+            let sibling_index = lookup
+                .tree_children
+                .get(&parent_tree_id)
+                .and_then(|siblings| siblings.iter().position(|&id| id == old_tree_id))
+                .unwrap_or(0);
+            let existing_children = lookup
+                .tree_children
+                .get(&Some(old_tree_id))
+                .cloned()
+                .unwrap_or_default();
+            let existing_child_nodes: Vec<NodeId> = existing_children
+                .iter()
+                .filter_map(|tid| lookup.tree_to_node.get(tid).copied())
+                .collect();
+            let was_expandable = lookup
+                .tree_expandable
+                .get(&old_tree_id)
+                .copied()
+                .unwrap_or(false);
+            (
+                parent_tree_id,
+                sibling_index,
+                existing_children,
+                existing_child_nodes,
+                was_expandable,
+            )
+        };
+
+        if existing_child_nodes == desired_children && was_expandable == desired_expandable {
+            self.expand_loaded_branch(node, skip_hidden)?;
+            return Ok(());
+        }
+
+        if desired_children.is_empty() {
+            if was_expandable != desired_expandable {
+                // Insert the non-expandable replacement node BEFORE removing
+                // the old node so the parent never temporarily drops to 0
+                // children (which auto-collapses on Win32) and selection stays
+                // pinned without jumping to a sibling.
+                let label = path_display_name(&node_path);
+                let new_tree_id = self.album_tree.insert_node(
+                    parent_tree_id,
+                    sibling_index,
+                    label,
+                    desired_expandable,
+                )?;
+                {
+                    let mut lookup = self.tree_lookup.borrow_mut();
+                    lookup.register_node(
+                        parent_tree_id,
+                        sibling_index,
+                        new_tree_id,
+                        node,
+                        Some(node_path),
+                        desired_expandable,
+                    );
+                }
+                if self.selected == node {
+                    self.album_tree.select(Some(new_tree_id))?;
+                }
+                self.album_tree.remove_node(old_tree_id)?;
+                self.tree_lookup
+                    .borrow_mut()
+                    .remove_subtree_entries(old_tree_id);
+            } else {
+                for stale_tid in existing_children {
+                    self.album_tree.remove_node(stale_tid)?;
+                    self.tree_lookup
+                        .borrow_mut()
+                        .remove_subtree_entries(stale_tid);
+                }
+            }
+            return Ok(());
+        }
+
+        // Insert updated children before removing any stale ones so `old_tree_id`
+        // never temporarily reaches 0 children and never collapses on Win32.
+        for (child_idx, child) in desired_children.into_iter().enumerate() {
+            let _ = self.insert_tree_branch(Some(old_tree_id), child_idx, child, skip_hidden)?;
+        }
+        self.tree_lookup
+            .borrow_mut()
+            .tree_expandable
+            .insert(old_tree_id, true);
+
+        if !existing_children.is_empty() {
+            if let Some(new_sel_tid) = self
+                .tree_lookup
+                .borrow()
+                .node_to_tree
+                .get(&self.selected)
+                .copied()
+            {
+                self.album_tree.select(Some(new_sel_tid))?;
+            }
+            for stale_tid in existing_children {
+                self.album_tree.remove_node(stale_tid)?;
+                self.tree_lookup
+                    .borrow_mut()
+                    .remove_subtree_entries(stale_tid);
+            }
+        }
+
+        self.expand_loaded_branch(node, skip_hidden)?;
+        Ok(())
     }
 
     fn expand_loaded_branch(&mut self, node: NodeId, skip_hidden: bool) -> Result<()> {
@@ -2302,6 +2507,31 @@ impl AppWindow {
             sender.post(AppMessage::Redraw);
         }
         Ok(())
+    }
+
+    fn paint_activity_overlay(&mut self) -> Result<()> {
+        if self.show_job_queue {
+            let act_size = self.activity_canvas.size()?;
+            let snapshot = ActivitySnapshot {
+                broker: self.broker.snapshot(),
+                tracked_tasks: self.broker.tracked_tasks(),
+                scheduler_stats: self.scheduler.stats(),
+                scheduler: self.scheduler.snapshot(),
+                maintenance_paused: self.maintenance_pause_guard.is_some(),
+                active_export: self.active_export_status.clone(),
+            };
+            let mut ctx = self.activity_canvas.context()?;
+            paint_activity_drawer(&mut ctx, act_size, &snapshot, self.palette)?;
+        }
+        Ok(())
+    }
+
+    /// Repaints only `workspace_canvas` (and the floating Activity popup if
+    /// visible) without re-running native widget layout. Used for pointer hover
+    /// and tooltip updates so banner labels and buttons never flicker.
+    fn repaint_workspace_overlay(&mut self, sender: &ComponentSender<Self>) -> Result<()> {
+        self.paint_workspace_canvas(sender)?;
+        self.paint_activity_overlay()
     }
 
     fn show_map_card_popover(&mut self, anchor: Point) -> Result<()> {
@@ -4024,56 +4254,58 @@ impl Component for AppWindow {
             },
             menu_bar: RekeszMenuBar = (window.as_window()),
 
-            viewer_back_btn: Button = (&window) => {
+            splitter: Splitter = ((&window, Orient::Horizontal)),
+
+            // Right-pane header bar (aligned to the right of the album tree)
+            viewer_back_btn: Button = (splitter.second()) => {
                 text: "← Back",
                 visible: false,
             },
-            viewer_faces_btn: ToggleButton = (&window) => {
+            viewer_faces_btn: ToggleButton = (splitter.second()) => {
                 text: "Faces (F)",
                 checked: false,
                 visible: false,
             },
-            viewer_zoom_btn: Button = (&window) => {
+            viewer_zoom_btn: Button = (splitter.second()) => {
                 text: "Zoom 1:1",
                 visible: false,
             },
-            breadcrumbs_label: Label = (&window) => {
+            breadcrumbs_label: Label = (splitter.second()) => {
                 text: path_display_name(&root_path),
             },
-            count_label: Label = (&window) => {
+            count_label: Label = (splitter.second()) => {
                 text: "0 photos",
             },
-            sel_count_label: Label = (&window) => {
+            sel_count_label: Label = (splitter.second()) => {
                 text: "",
                 visible: false,
             },
-            mode_grid: ToggleButton = (&window) => {
+            mode_grid: ToggleButton = (splitter.second()) => {
                 text: "Grid",
                 checked: true,
             },
-            mode_map: ToggleButton = (&window) => {
+            mode_map: ToggleButton = (splitter.second()) => {
                 text: "Map",
                 checked: false,
             },
-            mode_people: ToggleButton = (&window) => {
+            mode_people: ToggleButton = (splitter.second()) => {
                 text: "People",
                 checked: false,
             },
             mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people]),
-            sel_new_btn: Button = (&window) => {
+            sel_new_btn: Button = (splitter.second()) => {
                 text: "+",
                 visible: true,
             },
-            sel_quick_btn: Button = (&window) => {
+            sel_quick_btn: Button = (splitter.second()) => {
                 text: "Quick +",
                 visible: true,
             },
-            developed_btn: ToggleButton = (&window) => {
+            developed_btn: ToggleButton = (splitter.second()) => {
                 text: "Developed",
                 checked: true,
             },
 
-            splitter: Splitter = ((&window, Orient::Horizontal)),
             album_tree: TreeView = (splitter.first()),
             import_back_btn: Button = (splitter.first()) => {
                 text: "← Back to library",
@@ -4518,6 +4750,8 @@ impl Component for AppWindow {
             hovered_tile_index: None,
             hover_tooltip_gen: 0,
             active_grid_tooltip: None,
+            last_banner_state: None,
+            last_banner_layout: None,
             grid_context_target: None,
             grid_empty_action_rect: None,
             recursive_images: None,
@@ -5953,7 +6187,8 @@ impl Component for AppWindow {
                             },
                         );
                     }
-                    return Ok(true);
+                    self.repaint_workspace_overlay(sender)?;
+                    return Ok(false);
                 }
                 Ok(false)
             }
@@ -6010,11 +6245,14 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasMouseLeave => {
-                self.hovered_tile_index = None;
+                let had_hover = self.hovered_tile_index.take().is_some();
+                let had_tooltip = self.active_grid_tooltip.take().is_some();
                 self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
-                self.active_grid_tooltip = None;
                 let _ = self.tooltip_popover.hide();
-                Ok(true)
+                if had_hover || had_tooltip {
+                    self.repaint_workspace_overlay(sender)?;
+                }
+                Ok(false)
             }
             AppMessage::CanvasMouseWheel(ev) => {
                 if self.directory_view_mode == DirectoryViewMode::Import {
@@ -6442,7 +6680,8 @@ impl Component for AppWindow {
                 };
                 let lines = self.format_tooltip_lines(&path);
                 self.active_grid_tooltip = Some((anchor, lines));
-                Ok(true)
+                self.repaint_workspace_overlay(sender)?;
+                Ok(false)
             }
 
             // Background completions
@@ -6497,7 +6736,7 @@ impl Component for AppWindow {
                             }
                         }
                     }
-                    self.rebuild_tree()?;
+                    self.sync_loaded_tree_node(node)?;
                     let pending_match = self.pending_target.clone().and_then(|target| {
                         let target_node = self.model.node_id(&target.path)?;
                         let target_tree_id = self
@@ -6592,9 +6831,12 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::HiddenSubtreesLoaded(hidden) => {
-                self.hidden_subtrees = hidden;
-                self.rebuild_tree()?;
-                Ok(true)
+                if hidden != self.hidden_subtrees {
+                    self.hidden_subtrees = hidden;
+                    self.rebuild_tree()?;
+                    return Ok(true);
+                }
+                Ok(false)
             }
             AppMessage::ThumbnailRendered {
                 path,
@@ -7937,10 +8179,9 @@ impl Component for AppWindow {
         };
 
         let mut root = layout! {
-            Grid::from_str("1*", "auto,1*,auto").unwrap(),
-            header => { column: 0, row: 0 },
-            self.splitter => { column: 0, row: 1, min_height: 0.0, halign: HAlign::Stretch, valign: VAlign::Stretch },
-            footer => { column: 0, row: 2 },
+            Grid::from_str("1*", "1*,auto").unwrap(),
+            self.splitter => { column: 0, row: 0, min_height: 0.0, halign: HAlign::Stretch, valign: VAlign::Stretch },
+            footer => { column: 0, row: 1 },
         };
         root.set_size(csize)?;
 
@@ -7959,8 +8200,7 @@ impl Component for AppWindow {
                 self.activity_pause_btn => { column: 1, row: 0, width: 62.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 4.0, 4.0) },
                 self.activity_cancel_btn => { column: 2, row: 0, width: 92.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 8.0, 4.0) },
             };
-            activity_bar.set_loc(Point::new(pop_x, pop_y))?;
-            activity_bar.set_size(Size::new(pop_w, 38.0))?;
+            activity_bar.set_rect(Rect::new(Point::new(pop_x, pop_y), Size::new(pop_w, 38.0)))?;
         }
 
         // Layout inside splitter panes
@@ -7978,16 +8218,21 @@ impl Component for AppWindow {
                 self.import_sources_list => { column: 0, row: 2, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(8.0, 0.0, 8.0, 6.0) },
                 self.import_browse_btn => { column: 0, row: 3, height: 28.0, halign: HAlign::Stretch, margin: ui::margin_ltrb(8.0, 0.0, 8.0, 8.0) },
             };
-            sources_rail.set_loc(Point::zero())?;
-            sources_rail.set_size(left_size)?;
+            sources_rail.set_rect(Rect::new(Point::zero(), left_size))?;
         } else {
             self.album_tree.set_loc(Point::zero())?;
             self.album_tree.set_size(left_size)?;
         }
 
         let right_size = self.splitter.second_size()?;
+        let header_h: f64 = 32.0;
+        header.set_rect(Rect::new(
+            Point::zero(),
+            Size::new(right_size.width, header_h),
+        ))?;
+
         // C4 invariant: Develop Inspector lives strictly inside `splitter.second()`
-        // below the full-width HeaderBar.
+        // below the right-pane HeaderBar.
         let inspector_w = if !in_import && self.show_develop_inspector && right_size.width > 420.0 {
             DEVELOP_INSPECTOR_WIDTH
         } else {
@@ -8006,7 +8251,8 @@ impl Component for AppWindow {
             && !matches!(self.main_view, MainView::Image(_));
         let has_banner = self.grid_banner_state().is_some();
 
-        let banner_h = if has_banner { 34.0 } else { 0.0 };
+        let banner_h: f64 = if has_banner { 34.0 } else { 0.0 };
+        let content_top = header_h + banner_h;
         let in_scanner = in_import && self.import_state.is_scanner_active();
         let sel_bar_h = if in_scanner {
             38.0
@@ -8019,13 +8265,25 @@ impl Component for AppWindow {
         };
 
         if has_banner {
-            let mut banner_grid = layout! {
-                Grid::from_str("auto,auto,1*", "1*").unwrap(),
-                self.grid_banner_label => { column: 0, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
-                self.grid_banner_action_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
-            };
-            banner_grid.set_loc(Point::zero())?;
-            banner_grid.set_size(Size::new(main_w, banner_h))?;
+            let banner_layout_key = Some((
+                main_w.to_bits(),
+                banner_h.to_bits(),
+                self.scale_factor.to_bits(),
+            ));
+            if self.last_banner_layout != banner_layout_key {
+                let mut banner_grid = layout! {
+                    Grid::from_str("auto,auto,1*", "1*").unwrap(),
+                    self.grid_banner_label => { column: 0, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
+                    self.grid_banner_action_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
+                };
+                banner_grid.set_rect(Rect::new(
+                    Point::new(0.0, header_h),
+                    Size::new(main_w, banner_h),
+                ))?;
+                self.last_banner_layout = banner_layout_key;
+            }
+        } else {
+            self.last_banner_layout = None;
         }
 
         if show_people {
@@ -8094,8 +8352,10 @@ impl Component for AppWindow {
                     .margin(ui::margin_ltrb(4.0, 4.0, 4.0, 4.0))
                     .finish();
             }
-            people_bar.set_loc(Point::new(0.0, banner_h))?;
-            people_bar.set_size(Size::new(main_w, sel_bar_h))?;
+            people_bar.set_rect(Rect::new(
+                Point::new(0.0, content_top),
+                Size::new(main_w, sel_bar_h),
+            ))?;
         }
 
         if show_sel_bar {
@@ -8142,8 +8402,10 @@ impl Component for AppWindow {
                     .margin(ui::margin_ltrb(4.0, 4.0, 10.0, 4.0))
                     .finish();
             }
-            sel_bar.set_loc(Point::new(0.0, banner_h))?;
-            sel_bar.set_size(Size::new(main_w, sel_bar_h))?;
+            sel_bar.set_rect(Rect::new(
+                Point::new(0.0, content_top),
+                Size::new(main_w, sel_bar_h),
+            ))?;
         }
 
         if in_import {
@@ -8153,8 +8415,10 @@ impl Component for AppWindow {
                     self.import_source_title => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 4.0, 8.0, 4.0) },
                     self.import_run_btn => { column: 1, row: 0, width: 148.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 4.0, 12.0, 4.0) },
                 };
-                scan_hdr.set_loc(Point::new(0.0, banner_h))?;
-                scan_hdr.set_size(Size::new(main_w, sel_bar_h))?;
+                scan_hdr.set_rect(Rect::new(
+                    Point::new(0.0, content_top),
+                    Size::new(main_w, sel_bar_h),
+                ))?;
             } else {
                 let mut top_row = layout! {
                     Grid::from_str("1*,auto,auto,auto", "34").unwrap(),
@@ -8172,8 +8436,10 @@ impl Component for AppWindow {
                     top_row => { column: 0, row: 0 },
                     action_row => { column: 0, row: 1 },
                 };
-                imp_hdr.set_loc(Point::new(0.0, banner_h))?;
-                imp_hdr.set_size(Size::new(main_w, sel_bar_h))?;
+                imp_hdr.set_rect(Rect::new(
+                    Point::new(0.0, content_top),
+                    Size::new(main_w, sel_bar_h),
+                ))?;
             }
 
             if import_inspector_w > 0.0 {
@@ -8188,12 +8454,14 @@ impl Component for AppWindow {
                     self.import_index_label => { column: 0, row: 6, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 8.0) },
                     self.import_ready_label => { column: 0, row: 8, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 8.0, 14.0, 12.0) },
                 };
-                insp.set_loc(Point::new(main_w, 0.0))?;
-                insp.set_size(Size::new(import_inspector_w, right_size.height))?;
+                insp.set_rect(Rect::new(
+                    Point::new(main_w, header_h),
+                    Size::new(import_inspector_w, (right_size.height - header_h).max(0.0)),
+                ))?;
             }
         }
 
-        let canvas_y = banner_h + sel_bar_h;
+        let canvas_y = content_top + sel_bar_h;
         let progress_h = if in_import && self.import_state.importing {
             24.0
         } else {
@@ -8293,9 +8561,11 @@ impl Component for AppWindow {
 
         if inspector_w > 0.0 {
             self.develop_inspector_canvas
-                .set_loc(Point::new(main_w, 0.0))?;
-            self.develop_inspector_canvas
-                .set_size(Size::new(inspector_w, right_size.height))?;
+                .set_loc(Point::new(main_w, header_h))?;
+            self.develop_inspector_canvas.set_size(Size::new(
+                inspector_w,
+                (right_size.height - header_h).max(0.0),
+            ))?;
             let active_path = self.active_inspector_path();
             let active_name = active_path.as_deref().map(path_display_name);
             let active_recipe = active_path
@@ -8319,19 +8589,7 @@ impl Component for AppWindow {
 
         // Paint the floating Activity popup AFTER the workspace canvas so on
         // Win32 Direct2D the foreground popup presents after the underlying grid.
-        if self.show_job_queue {
-            let act_size = self.activity_canvas.size()?;
-            let snapshot = ActivitySnapshot {
-                broker: self.broker.snapshot(),
-                tracked_tasks: self.broker.tracked_tasks(),
-                scheduler_stats: self.scheduler.stats(),
-                scheduler: self.scheduler.snapshot(),
-                maintenance_paused: self.maintenance_pause_guard.is_some(),
-                active_export: self.active_export_status.clone(),
-            };
-            let mut ctx = self.activity_canvas.context()?;
-            paint_activity_drawer(&mut ctx, act_size, &snapshot, self.palette)?;
-        }
+        self.paint_activity_overlay()?;
         Ok(())
     }
 }
@@ -8767,6 +9025,17 @@ mod stub_tests {
             assert!(
                 insp_rect.size.width >= 200.0,
                 "inspector must have non-zero width"
+            );
+            assert!(
+                insp_rect.origin.y >= 32.0,
+                "C4 invariant: Develop Inspector must sit strictly below the right-pane header (y={})",
+                insp_rect.origin.y
+            );
+            let splitter_rect = test_driver::widget_rect(splitter_id).unwrap();
+            assert!(
+                splitter_rect.origin.y.abs() < 1.0,
+                "album tree splitter must start at the top of the window (y={})",
+                splitter_rect.origin.y
             );
 
             // Toggle Activity popup: must open as a compact right-anchored floating
@@ -9492,6 +9761,234 @@ mod stub_tests {
                     .join("a.png")
                     .exists()
             );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_first_album_open_updates_tree_incrementally() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let leaf_dir = root.path().join("2015").join("LeafAlbum");
+        let child_dir = root
+            .path()
+            .join("2015")
+            .join("ParentAlbum")
+            .join("SubAlbum");
+        let only_child_dir = root.path().join("2014").join("OnlyAlbum");
+        std::fs::create_dir_all(&leaf_dir).unwrap();
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::create_dir_all(&only_child_dir).unwrap();
+        write_tiny_png(&leaf_dir.join("a.png"));
+        write_tiny_png(&child_dir.join("b.png"));
+        write_tiny_png(&only_child_dir.join("c.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-incremental-tree-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node = |name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.text == name)
+            };
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("2014").is_some() && find_node("2015").is_some()
+                })
+                .await
+            );
+
+            // Snapshot TreeNodeIds of existing nodes before expanding/opening anything.
+            let root_id = test_driver::tree_nodes(tree)
+                .into_iter()
+                .find(|n| n.parent.is_none())
+                .unwrap()
+                .id;
+            let y2014_id = find_node("2014").unwrap().id;
+            let y2015_id = find_node("2015").unwrap().id;
+
+            // 1. Expand unloaded branch 2015: children must attach incrementally
+            //    without rebuilding/replacing existing TreeNodeIds.
+            assert!(test_driver::tree_expand(tree, y2015_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("LeafAlbum").is_some() && find_node("ParentAlbum").is_some()
+                })
+                .await
+            );
+            assert_eq!(find_node("2014").unwrap().id, y2014_id);
+            assert_eq!(find_node("2015").unwrap().id, y2015_id);
+            let parent_album_id = find_node("ParentAlbum").unwrap().id;
+            assert_eq!(
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.parent.is_none())
+                    .unwrap()
+                    .id,
+                root_id
+            );
+
+            // 2. Select unloaded leaf album `LeafAlbum` for the first time:
+            //    only that leaf node is replaced in place to clear its
+            //    disclosure arrow, while unrelated nodes keep their exact
+            //    TreeNodeIds and expansion state.
+            let leaf_before = find_node("LeafAlbum").unwrap();
+            assert!(test_driver::tree_select(tree, Some(leaf_before.id)));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "1 photo").is_some()
+                        && find_node("LeafAlbum").is_some_and(|n| n.id != leaf_before.id)
+                })
+                .await
+            );
+            let leaf_after = find_node("LeafAlbum").unwrap();
+            assert_eq!(leaf_after.parent, Some(y2015_id));
+            assert_eq!(test_driver::tree_selected(tree), Some(leaf_after.id));
+            assert!(find_node("2015").unwrap().expanded);
+            assert_eq!(find_node("2014").unwrap().id, y2014_id);
+            assert_eq!(find_node("2015").unwrap().id, y2015_id);
+            assert_eq!(find_node("ParentAlbum").unwrap().id, parent_album_id);
+
+            // 3. Only-child leaf album under 2014 (`OnlyAlbum`): loading it must
+            //    not collapse 2014 or disturb any other TreeNodeIds.
+            assert!(test_driver::tree_expand(tree, y2014_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("OnlyAlbum").is_some()
+                })
+                .await
+            );
+            let only_before = find_node("OnlyAlbum").unwrap();
+            assert!(test_driver::tree_select(tree, Some(only_before.id)));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("OnlyAlbum").is_some_and(|n| n.id != only_before.id)
+                })
+                .await
+            );
+            let only_after = find_node("OnlyAlbum").unwrap();
+            assert_eq!(only_after.parent, Some(y2014_id));
+            assert_eq!(test_driver::tree_selected(tree), Some(only_after.id));
+            assert!(
+                find_node("2014").unwrap().expanded,
+                "parent of an only-child leaf album must remain expanded"
+            );
+            assert_eq!(find_node("2014").unwrap().id, y2014_id);
+            assert_eq!(find_node("2015").unwrap().id, y2015_id);
+            assert_eq!(find_node("ParentAlbum").unwrap().id, parent_album_id);
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_grid_hover_keeps_capture_order_banner_stable() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let a_path = root.path().join("a.png");
+        let b_path = root.path().join("b.png");
+        write_tiny_png(&a_path);
+        write_tiny_png(&b_path);
+        // Initial `scan_directory` orders by mtime (`a.png` older -> `a, b`),
+        // while XMP `exif:DateTimeOriginal` puts `b.png` earlier -> `b, a`,
+        // surfacing the "Capture-time order differs" banner and button.
+        let older =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let newer =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&a_path)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&b_path)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+        std::fs::write(
+            root.path().join("a.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2022-05-01T12:00:00"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("b.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2020-05-01T12:00:00"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-banner-hover-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+
+            let banner_shown =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Order by capture time")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                banner_shown,
+                "capture-time mismatch banner button must appear"
+            );
+
+            let banner_btn =
+                test_driver::find_widget(WidgetKind::Button, "Order by capture time").unwrap();
+            let banner_lbl = test_driver::find_widgets_by_kind(WidgetKind::Label)
+                .into_iter()
+                .find(|&id| {
+                    test_driver::widget_text(id)
+                        .is_some_and(|t| t.contains("Capture-time order differs"))
+                })
+                .expect("capture time mismatch label");
+            let btn_rect_before = test_driver::widget_rect(banner_btn).unwrap();
+            let lbl_rect_before = test_driver::widget_rect(banner_lbl).unwrap();
+            assert!(btn_rect_before.size.width > 0.0 && btn_rect_before.size.height > 0.0);
+            assert!(lbl_rect_before.size.width > 0.0 && lbl_rect_before.size.height > 0.0);
+
+            // Move mouse across grid tiles and out of the canvas; hover-only
+            // repaints must keep banner visibility and geometry completely stable.
+            let canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)[0];
+            for pos in [
+                Point::new(80.0, 80.0),
+                Point::new(340.0, 80.0),
+                Point::new(80.0, 80.0),
+            ] {
+                assert!(test_driver::canvas_mouse_move(
+                    canvas,
+                    MouseMoveEvent::new(pos, Modifiers::empty())
+                ));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                assert_eq!(test_driver::widget_visible(banner_btn), Some(true));
+                assert_eq!(test_driver::widget_visible(banner_lbl), Some(true));
+                assert_eq!(test_driver::widget_rect(banner_btn), Some(btn_rect_before));
+                assert_eq!(test_driver::widget_rect(banner_lbl), Some(lbl_rect_before));
+            }
+            assert!(test_driver::canvas_mouse_leave(canvas));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert_eq!(test_driver::widget_rect(banner_btn), Some(btn_rect_before));
+            assert_eq!(test_driver::widget_rect(banner_lbl), Some(lbl_rect_before));
 
             Ok::<(), anyhow::Error>(())
         })
