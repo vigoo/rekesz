@@ -115,6 +115,129 @@ const IMPORT_INSPECTOR_WIDTH: f64 = 264.0;
 const ACTIVITY_POPUP_WIDTH: f64 = 456.0;
 const ACTIVITY_POPUP_HEIGHT: f64 = 304.0;
 
+/// Renders a crisp 32×32 (2× HiDPI) "Collapse All" icon: two overlapping
+/// squares with a centered minus bar in the foreground `color`, matching
+/// standard tree-toolbar conventions across Windows, Linux, and macOS.
+fn collapse_all_icon(color: Color) -> Option<winio::ui::Image> {
+    let mut img = image::RgbaImage::new(32, 32);
+    let fg = image::Rgba([color.r, color.g, color.b, color.a]);
+    let mut fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, fg);
+            }
+        }
+    };
+    // Back overlapping square (offset up-right): visible L-frame
+    fill_rect(10, 5, 27, 7); // top edge
+    fill_rect(25, 5, 27, 22); // right edge
+    fill_rect(10, 5, 12, 10); // left stub down to front square
+    fill_rect(22, 20, 27, 22); // bottom stub left to front square
+
+    // Front square (5..22, 10..27) with 2px stroke
+    fill_rect(5, 10, 22, 12); // top
+    fill_rect(5, 25, 22, 27); // bottom
+    fill_rect(5, 10, 7, 27); // left
+    fill_rect(20, 10, 22, 27); // right
+
+    // Minus bar centered inside front square
+    fill_rect(9, 18, 18, 20);
+
+    winio::ui::Image::try_from(&image::DynamicImage::ImageRgba8(img)).ok()
+}
+
+/// Renders a crisp 32×32 (2× HiDPI) "Scroll to selected" crosshair/target icon.
+fn scroll_to_icon(color: Color) -> Option<winio::ui::Image> {
+    let mut img = image::RgbaImage::new(32, 32);
+    let fg = image::Rgba([color.r, color.g, color.b, color.a]);
+    let mut fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, fg);
+            }
+        }
+    };
+    // Outer ring (8..24, 2px stroke)
+    fill_rect(10, 8, 22, 10); // top
+    fill_rect(10, 22, 22, 24); // bottom
+    fill_rect(8, 10, 10, 22); // left
+    fill_rect(22, 10, 24, 22); // right
+    // Corner bevel pixels for a smooth circular feel at 16px
+    fill_rect(9, 9, 11, 11);
+    fill_rect(21, 9, 23, 11);
+    fill_rect(9, 21, 11, 23);
+    fill_rect(21, 21, 23, 23);
+    // Four cardinal crosshair ticks
+    fill_rect(15, 4, 17, 9); // north
+    fill_rect(15, 23, 17, 28); // south
+    fill_rect(4, 15, 9, 17); // west
+    fill_rect(23, 15, 28, 17); // east
+    // Center target dot
+    fill_rect(14, 14, 18, 18);
+
+    winio::ui::Image::try_from(&image::DynamicImage::ImageRgba8(img)).ok()
+}
+
+/// Renders a crisp 32×32 (2× HiDPI) "Import" tray-with-down-arrow icon.
+fn import_icon(color: Color) -> Option<winio::ui::Image> {
+    let mut img = image::RgbaImage::new(32, 32);
+    let fg = image::Rgba([color.r, color.g, color.b, color.a]);
+    let mut fill_rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.put_pixel(x, y, fg);
+            }
+        }
+    };
+    // Downward arrow shaft
+    fill_rect(15, 5, 17, 19);
+    // Downward arrow head (symmetric stepped chevron)
+    fill_rect(10, 14, 13, 16);
+    fill_rect(19, 14, 22, 16);
+    fill_rect(12, 16, 15, 18);
+    fill_rect(17, 16, 20, 18);
+    fill_rect(14, 18, 18, 20);
+    // Open tray along the bottom
+    fill_rect(6, 19, 8, 26); // left wall
+    fill_rect(24, 19, 26, 26); // right wall
+    fill_rect(6, 24, 26, 26); // bottom floor
+
+    winio::ui::Image::try_from(&image::DynamicImage::ImageRgba8(img)).ok()
+}
+
+/// Walks subdirectories under `root` (skipping `.rekesz`), returning sorted
+/// directory paths for instant tree filtering.
+fn collect_subdirectories(root: &Path, cancelled: &AtomicBool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0_usize;
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited.is_multiple_of(32) && cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            if entry.file_name() == rekesz::catalog::CATALOG_DIR {
+                continue;
+            }
+            let path = entry.path();
+            dirs.push(path.clone());
+            stack.push(path);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
 /// Shared lookup table read synchronously by `TreeView`'s `can_drag` / `can_drop`
 /// callbacks on Win32, AppKit, and Qt 6.
 #[derive(Default)]
@@ -129,6 +252,7 @@ struct TreeLookup {
     hidden_container: Option<TreeNodeId>,
     hidden_subtrees: HashSet<PathBuf>,
     move_in_flight: bool,
+    filter_active: bool,
 }
 
 impl TreeLookup {
@@ -182,7 +306,7 @@ impl TreeLookup {
     }
 
     fn can_drag(&self, id: TreeNodeId) -> bool {
-        if self.move_in_flight || self.hidden_container == Some(id) {
+        if self.move_in_flight || self.filter_active || self.hidden_container == Some(id) {
             return false;
         }
         let Some(path) = self.tree_to_path.get(&id) else {
@@ -192,7 +316,7 @@ impl TreeLookup {
     }
 
     fn can_drop(&self, proposal: TreeDropProposal) -> bool {
-        if self.move_in_flight {
+        if self.move_in_flight || self.filter_active {
             return false;
         }
         let Some(source_path) = self.tree_to_path.get(&proposal.source) else {
@@ -258,6 +382,11 @@ pub struct AppWindow {
     album_move_in_flight: bool,
     pending_expand_paths: HashSet<PathBuf>,
     pending_target: Option<PendingTreeTarget>,
+    tree_filter_query: String,
+    tree_dir_index: Option<Vec<PathBuf>>,
+    tree_dir_index_loading: bool,
+    tree_dir_index_gen: u64,
+    tree_dir_index_cancel: Arc<AtomicBool>,
 
     // Grid, metadata, recipes & persistent selections state
     recipes: Option<HashMap<PathBuf, catalog::RecipeEntry>>,
@@ -316,6 +445,10 @@ pub struct AppWindow {
     menu_bar: Child<RekeszMenuBar>,
 
     // Header bar controls
+    tree_filter_edit: Child<Edit>,
+    tree_scroll_to_btn: Child<Button>,
+    tree_collapse_all_btn: Child<Button>,
+    tree_import_btn: Child<Button>,
     viewer_back_btn: Child<Button>,
     viewer_faces_btn: Child<ToggleButton>,
     viewer_zoom_btn: Child<Button>,
@@ -453,6 +586,14 @@ pub enum AppMessage {
 
     // Splitter & tree events
     SplitterMoved(f64),
+    TreeFilterChanged,
+    TreeDirIndexLoaded {
+        generation: u64,
+        dirs: Vec<PathBuf>,
+    },
+    TreeScrollToSelected,
+    TreeCollapseAll,
+    TreeImportClicked,
     TreeSelect(Option<TreeNodeId>),
     TreeExpand(TreeNodeId),
     TreeCollapse(TreeNodeId),
@@ -1347,6 +1488,13 @@ impl AppWindow {
     }
 
     fn rebuild_tree(&mut self) -> Result<()> {
+        let filter_tokens: Vec<String> = self
+            .tree_filter_query
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
+        let filter_active = !filter_tokens.is_empty();
+
         self.album_tree.clear()?;
         {
             let mut lookup = self.tree_lookup.borrow_mut();
@@ -1360,6 +1508,11 @@ impl AppWindow {
             lookup.hidden_container = None;
             lookup.hidden_subtrees = self.hidden_subtrees.clone();
             lookup.move_in_flight = self.album_move_in_flight;
+            lookup.filter_active = filter_active;
+        }
+
+        if filter_active {
+            return self.populate_filtered_tree(&filter_tokens);
         }
 
         let root = self.model.root();
@@ -1400,6 +1553,235 @@ impl AppWindow {
             .copied()
         {
             self.album_tree.select(Some(selected_tree_id))?;
+        }
+        Ok(())
+    }
+
+    fn collect_loaded_model_dirs(&self, node: NodeId, out: &mut Vec<PathBuf>) {
+        if let Some(loaded) = self.model.loaded(node) {
+            for &child in &loaded.children {
+                let path = self.model.node(child).path.to_path_buf();
+                out.push(path);
+                self.collect_loaded_model_dirs(child, out);
+            }
+        }
+    }
+
+    fn populate_filtered_tree(&mut self, tokens: &[String]) -> Result<()> {
+        let root_path = self.settings.root.clone();
+        let mut candidates: Vec<PathBuf> = if let Some(ref indexed) = self.tree_dir_index {
+            indexed.clone()
+        } else {
+            let mut loaded = Vec::new();
+            self.collect_loaded_model_dirs(self.model.root(), &mut loaded);
+            loaded
+        };
+        candidates.retain(|p| !self.hidden_subtrees.iter().any(|h| p.starts_with(h)));
+
+        let mut children_by_parent: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+        let mut seen: HashSet<PathBuf> = HashSet::from([root_path.clone()]);
+        for path in candidates {
+            let Ok(rel) = path.strip_prefix(&root_path) else {
+                continue;
+            };
+            let rel_norm = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !tokens.iter().all(|tok| rel_norm.contains(tok.as_str())) {
+                continue;
+            }
+            // Add the matched folder and every ancestor up to `root_path`.
+            let mut cur = path.clone();
+            while cur != root_path {
+                let Some(parent) = cur.parent().map(Path::to_path_buf) else {
+                    break;
+                };
+                if seen.insert(cur.clone()) {
+                    children_by_parent
+                        .entry(parent.clone())
+                        .or_default()
+                        .push(cur.clone());
+                }
+                cur = parent;
+            }
+        }
+        for children in children_by_parent.values_mut() {
+            children.sort_by_cached_key(|p| path_display_name(p).to_lowercase());
+        }
+
+        let mut to_expand = Vec::new();
+        self.insert_filtered_branch(None, 0, &root_path, &children_by_parent, &mut to_expand)?;
+        for tid in to_expand {
+            self.album_tree.expand(tid)?;
+        }
+        if let Some(selected_tree_id) = self
+            .tree_lookup
+            .borrow()
+            .node_to_tree
+            .get(&self.selected)
+            .copied()
+        {
+            self.album_tree.select(Some(selected_tree_id))?;
+        }
+        Ok(())
+    }
+
+    fn insert_filtered_branch(
+        &mut self,
+        parent: Option<TreeNodeId>,
+        index: usize,
+        path: &Path,
+        children_by_parent: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        to_expand: &mut Vec<TreeNodeId>,
+    ) -> Result<TreeNodeId> {
+        let node = self.model.ensure_node(path.to_path_buf());
+        let children = children_by_parent
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let expandable = !children.is_empty();
+        let label = path_display_name(path);
+        let tree_id = self
+            .album_tree
+            .insert_node(parent, index, label, expandable)?;
+        {
+            let mut lookup = self.tree_lookup.borrow_mut();
+            lookup.register_node(
+                parent,
+                index,
+                tree_id,
+                node,
+                Some(path.to_path_buf()),
+                expandable,
+            );
+        }
+        if expandable {
+            to_expand.push(tree_id);
+        }
+        for (child_idx, child_path) in children.iter().enumerate() {
+            self.insert_filtered_branch(
+                Some(tree_id),
+                child_idx,
+                child_path,
+                children_by_parent,
+                to_expand,
+            )?;
+        }
+        Ok(tree_id)
+    }
+
+    fn invalidate_tree_dir_index(&mut self) {
+        self.tree_dir_index_cancel.store(true, Ordering::Relaxed);
+        self.tree_dir_index_cancel = Arc::new(AtomicBool::new(false));
+        self.tree_dir_index = None;
+        self.tree_dir_index_loading = false;
+        self.tree_dir_index_gen = self.tree_dir_index_gen.wrapping_add(1);
+    }
+
+    fn request_tree_dir_index(&mut self) {
+        if self.tree_dir_index.is_some() || self.tree_dir_index_loading {
+            return;
+        }
+        self.tree_dir_index_loading = true;
+        let generation = self.tree_dir_index_gen;
+        let root = self.settings.root.clone();
+        let broker = self.broker.clone();
+        let cancelled = Arc::clone(&self.tree_dir_index_cancel);
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let _guard = broker.track_task(
+                TrackedTaskKind::DirectoryScan,
+                "Indexing folders for filter",
+                TaskPriority::Visible,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancelled)),
+            );
+            let Some(_permit) = broker.acquire(
+                rekesz::scheduler::ResourceKind::DiskIo,
+                TaskPriority::Visible,
+                &cancelled,
+            ) else {
+                return AppMessage::TreeDirIndexLoaded {
+                    generation,
+                    dirs: Vec::new(),
+                };
+            };
+            let dirs = collect_subdirectories(&root, &cancelled);
+            AppMessage::TreeDirIndexLoaded { generation, dirs }
+        });
+    }
+
+    fn scroll_to_selected_tree_node(&mut self) -> Result<()> {
+        let selected = self.selected;
+        let selected_path = self.model.node(selected).path.to_path_buf();
+
+        // If an active filter hides the currently selected album, clear the
+        // filter first so the user lands directly on the real folder.
+        if !self.tree_filter_query.trim().is_empty()
+            && !self
+                .tree_lookup
+                .borrow()
+                .node_to_tree
+                .contains_key(&selected)
+        {
+            self.tree_filter_query.clear();
+            self.tree_filter_edit.set_text("")?;
+            self.rebuild_tree()?;
+        }
+
+        // Expand hidden container if the selected album lives inside a hidden subtree.
+        let in_hidden = self
+            .hidden_subtrees
+            .iter()
+            .any(|hidden| selected_path.starts_with(hidden));
+        if in_hidden {
+            self.expanded.insert(HIDDEN_NODE);
+            if let Some(hidden_tid) = self.tree_lookup.borrow().hidden_container {
+                self.album_tree.expand(hidden_tid)?;
+            }
+        }
+
+        let mut to_reload = Vec::new();
+        if let Some(parent) = selected_path.parent()
+            && parent.starts_with(&self.settings.root)
+        {
+            self.queue_expand_ancestors(parent, &mut to_reload);
+        }
+
+        if let Some(tid) = self
+            .tree_lookup
+            .borrow()
+            .node_to_tree
+            .get(&selected)
+            .copied()
+            && to_reload.is_empty()
+            && self.pending_expand_paths.is_empty()
+        {
+            // Expand all ancestors already present in the tree in place.
+            let mut ancestor_tids = Vec::new();
+            {
+                let lookup = self.tree_lookup.borrow();
+                let mut cur = lookup.tree_parent.get(&tid).copied().flatten();
+                while let Some(pid) = cur {
+                    ancestor_tids.push(pid);
+                    cur = lookup.tree_parent.get(&pid).copied().flatten();
+                }
+            }
+            for pid in ancestor_tids.into_iter().rev() {
+                self.album_tree.expand(pid)?;
+            }
+            self.album_tree.select(Some(tid))?;
+            self.album_tree.scroll_to(tid)?;
+            self.pending_target = None;
+        } else {
+            self.pending_target = Some(PendingTreeTarget {
+                path: selected_path,
+                select: true,
+            });
+            for node in to_reload {
+                self.request_directory_load(node);
+            }
         }
         Ok(())
     }
@@ -1450,6 +1832,9 @@ impl AppWindow {
     /// preserving scroll/expansion state when selecting or expanding an album
     /// for the first time.
     fn sync_loaded_tree_node(&mut self, node: NodeId) -> Result<()> {
+        if !self.tree_filter_query.trim().is_empty() {
+            return Ok(());
+        }
         let Some(old_tree_id) = self.tree_lookup.borrow().node_to_tree.get(&node).copied() else {
             return self.rebuild_tree();
         };
@@ -1798,6 +2183,7 @@ impl AppWindow {
             self.queue_expand_ancestors(dest_parent, &mut to_reload);
         }
 
+        self.invalidate_tree_dir_index();
         self.rebuild_tree()?;
         if let Some(dest) = primary_dest {
             if let Some(moved_node) = self.model.node_id(&dest)
@@ -1879,6 +2265,7 @@ impl AppWindow {
             self.queue_expand_ancestors(expand_target, &mut unused_reloads);
         }
         self.main_view = MainView::Dir(root_path, ImageSelection::default());
+        self.invalidate_tree_dir_index();
         self.rebuild_tree()?;
         self.request_directory_load(root);
         self.update_header()?;
@@ -3486,6 +3873,10 @@ impl AppWindow {
         self.develop_inspector_canvas
             .set_visible(!in_import && self.show_develop_inspector)?;
         self.album_tree.set_visible(!in_import)?;
+        self.tree_filter_edit.set_visible(!in_import)?;
+        self.tree_scroll_to_btn.set_visible(!in_import)?;
+        self.tree_collapse_all_btn.set_visible(!in_import)?;
+        self.tree_import_btn.set_visible(!in_import)?;
         self.import_back_btn.set_visible(in_import)?;
         self.import_back_btn
             .set_text(if self.import_state.importing {
@@ -4254,58 +4645,76 @@ impl Component for AppWindow {
             },
             menu_bar: RekeszMenuBar = (window.as_window()),
 
-            splitter: Splitter = ((&window, Orient::Horizontal)),
+            // Left-pane tree toolbar (above album_tree in the 32px top row)
+            tree_filter_edit: Edit = (&window) => {
+                text: "",
+                hint: "Filter…",
+                visible: true,
+            },
+            tree_scroll_to_btn: Button = (&window) => {
+                text: "",
+                visible: true,
+            },
+            tree_collapse_all_btn: Button = (&window) => {
+                text: "",
+                visible: true,
+            },
+            tree_import_btn: Button = (&window) => {
+                text: "",
+                visible: true,
+            },
 
-            // Right-pane header bar (aligned to the right of the album tree)
-            viewer_back_btn: Button = (splitter.second()) => {
+            // Full-width top header controls (horizontally aligned with the right pane)
+            viewer_back_btn: Button = (&window) => {
                 text: "← Back",
                 visible: false,
             },
-            viewer_faces_btn: ToggleButton = (splitter.second()) => {
+            viewer_faces_btn: ToggleButton = (&window) => {
                 text: "Faces (F)",
                 checked: false,
                 visible: false,
             },
-            viewer_zoom_btn: Button = (splitter.second()) => {
+            viewer_zoom_btn: Button = (&window) => {
                 text: "Zoom 1:1",
                 visible: false,
             },
-            breadcrumbs_label: Label = (splitter.second()) => {
+            breadcrumbs_label: Label = (&window) => {
                 text: path_display_name(&root_path),
             },
-            count_label: Label = (splitter.second()) => {
+            count_label: Label = (&window) => {
                 text: "0 photos",
             },
-            sel_count_label: Label = (splitter.second()) => {
+            sel_count_label: Label = (&window) => {
                 text: "",
                 visible: false,
             },
-            mode_grid: ToggleButton = (splitter.second()) => {
+            mode_grid: ToggleButton = (&window) => {
                 text: "Grid",
                 checked: true,
             },
-            mode_map: ToggleButton = (splitter.second()) => {
+            mode_map: ToggleButton = (&window) => {
                 text: "Map",
                 checked: false,
             },
-            mode_people: ToggleButton = (splitter.second()) => {
+            mode_people: ToggleButton = (&window) => {
                 text: "People",
                 checked: false,
             },
             mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people]),
-            sel_new_btn: Button = (splitter.second()) => {
+            sel_new_btn: Button = (&window) => {
                 text: "+",
                 visible: true,
             },
-            sel_quick_btn: Button = (splitter.second()) => {
+            sel_quick_btn: Button = (&window) => {
                 text: "Quick +",
                 visible: true,
             },
-            developed_btn: ToggleButton = (splitter.second()) => {
+            developed_btn: ToggleButton = (&window) => {
                 text: "Developed",
                 checked: true,
             },
 
+            splitter: Splitter = ((&window, Orient::Horizontal)),
             album_tree: TreeView = (splitter.first()),
             import_back_btn: Button = (splitter.first()) => {
                 text: "← Back to library",
@@ -4611,6 +5020,22 @@ impl Component for AppWindow {
         let _ = mode_switcher[0].set_style(ButtonStyle::SegmentLeft);
         let _ = mode_switcher[1].set_style(ButtonStyle::SegmentMiddle);
         let _ = mode_switcher[2].set_style(ButtonStyle::SegmentRight);
+        let _ = tree_filter_edit.set_tooltip("Filter folders by name or path");
+        let _ = tree_scroll_to_btn.set_style(ButtonStyle::Tool);
+        let _ = tree_scroll_to_btn.set_tooltip("Scroll to selected folder");
+        if let Some(icon) = scroll_to_icon(palette.system.text) {
+            let _ = tree_scroll_to_btn.set_icon(Some(&icon));
+        }
+        let _ = tree_collapse_all_btn.set_style(ButtonStyle::Tool);
+        let _ = tree_collapse_all_btn.set_tooltip("Collapse all folders");
+        if let Some(icon) = collapse_all_icon(palette.system.text) {
+            let _ = tree_collapse_all_btn.set_icon(Some(&icon));
+        }
+        let _ = tree_import_btn.set_style(ButtonStyle::Tool);
+        let _ = tree_import_btn.set_tooltip("Import photos…");
+        if let Some(icon) = import_icon(palette.system.text) {
+            let _ = tree_import_btn.set_icon(Some(&icon));
+        }
         let _ = viewer_back_btn.set_style(ButtonStyle::Tool);
         let _ = viewer_faces_btn.set_style(ButtonStyle::Tool);
         let _ = viewer_zoom_btn.set_style(ButtonStyle::Tool);
@@ -4737,6 +5162,11 @@ impl Component for AppWindow {
             album_move_in_flight: false,
             pending_expand_paths: HashSet::new(),
             pending_target: None,
+            tree_filter_query: String::new(),
+            tree_dir_index: None,
+            tree_dir_index_loading: false,
+            tree_dir_index_gen: 0,
+            tree_dir_index_cancel: Arc::new(AtomicBool::new(false)),
             recipes: None,
             companions: HashMap::new(),
             capture_times: HashMap::new(),
@@ -4785,6 +5215,10 @@ impl Component for AppWindow {
             thumbnails,
             async_bridge: UiAsyncBridge::new(),
             menu_bar,
+            tree_filter_edit,
+            tree_scroll_to_btn,
+            tree_collapse_all_btn,
+            tree_import_btn,
             viewer_back_btn,
             viewer_faces_btn,
             viewer_zoom_btn,
@@ -4939,6 +5373,18 @@ impl Component for AppWindow {
                 },
                 self.menu_bar => {
                     ev => AppMessage::MenuEvent(ev),
+                },
+                self.tree_filter_edit => {
+                    EditEvent::Change => AppMessage::TreeFilterChanged,
+                },
+                self.tree_scroll_to_btn => {
+                    ButtonEvent::Click => AppMessage::TreeScrollToSelected,
+                },
+                self.tree_collapse_all_btn => {
+                    ButtonEvent::Click => AppMessage::TreeCollapseAll,
+                },
+                self.tree_import_btn => {
+                    ButtonEvent::Click => AppMessage::TreeImportClicked,
                 },
                 self.viewer_back_btn => {
                     ButtonEvent::Click => AppMessage::ViewerBack,
@@ -5185,6 +5631,10 @@ impl Component for AppWindow {
         let a: Result<bool> = update_children!(
             self.window,
             self.menu_bar,
+            self.tree_filter_edit,
+            self.tree_scroll_to_btn,
+            self.tree_collapse_all_btn,
+            self.tree_import_btn,
             self.breadcrumbs_label,
             self.count_label,
             self.sel_count_label,
@@ -5308,6 +5758,15 @@ impl Component for AppWindow {
             }
             AppMessage::ThemeChanged => {
                 self.palette = ThemePalette::current();
+                if let Some(icon) = scroll_to_icon(self.palette.system.text) {
+                    let _ = self.tree_scroll_to_btn.set_icon(Some(&icon));
+                }
+                if let Some(icon) = collapse_all_icon(self.palette.system.text) {
+                    let _ = self.tree_collapse_all_btn.set_icon(Some(&icon));
+                }
+                if let Some(icon) = import_icon(self.palette.system.text) {
+                    let _ = self.tree_import_btn.set_icon(Some(&icon));
+                }
                 Ok(true)
             }
             AppMessage::ScaleFactorChanged(sf) => {
@@ -5478,6 +5937,9 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::ActivityCancelTasks => {
+                if self.tree_dir_index_loading {
+                    self.invalidate_tree_dir_index();
+                }
                 for task in self.broker.tracked_tasks() {
                     if task.cancellable && !task.cancelled {
                         self.broker.cancel_tracked_task(task.id);
@@ -5488,6 +5950,62 @@ impl Component for AppWindow {
             AppMessage::SplitterMoved(pos) => {
                 self.sidebar_width = pos;
                 Ok(true)
+            }
+            AppMessage::TreeFilterChanged => {
+                let next = self.tree_filter_edit.text()?;
+                if next == self.tree_filter_query {
+                    return Ok(false);
+                }
+                self.tree_filter_query = next;
+                if !self.tree_filter_query.trim().is_empty() {
+                    self.request_tree_dir_index();
+                }
+                self.rebuild_tree()?;
+                Ok(false)
+            }
+            AppMessage::TreeDirIndexLoaded { generation, dirs } => {
+                if generation == self.tree_dir_index_gen {
+                    self.tree_dir_index_loading = false;
+                    if !self.tree_dir_index_cancel.load(Ordering::Relaxed) {
+                        self.tree_dir_index = Some(dirs);
+                        if !self.tree_filter_query.trim().is_empty() {
+                            self.rebuild_tree()?;
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::TreeScrollToSelected => {
+                self.scroll_to_selected_tree_node()?;
+                Ok(false)
+            }
+            AppMessage::TreeImportClicked => {
+                self.enter_import_mode()?;
+                Ok(true)
+            }
+            AppMessage::TreeCollapseAll => {
+                let root = self.model.root();
+                let to_collapse: Vec<TreeNodeId> = {
+                    let lookup = self.tree_lookup.borrow();
+                    let mut ids: Vec<TreeNodeId> = self
+                        .expanded
+                        .iter()
+                        .filter(|&&node| node != root && node != HIDDEN_NODE)
+                        .filter_map(|node| lookup.node_to_tree.get(node).copied())
+                        .collect();
+                    if self.expanded.contains(&HIDDEN_NODE)
+                        && let Some(hidden_tid) = lookup.hidden_container
+                    {
+                        ids.push(hidden_tid);
+                    }
+                    ids
+                };
+                self.expanded.retain(|&node| node == root);
+                self.pending_expand_paths.clear();
+                for tid in to_collapse {
+                    let _ = self.album_tree.collapse(tid);
+                }
+                Ok(false)
             }
             AppMessage::TreeSelect(tree_id) => {
                 let node = tree_id
@@ -8178,10 +8696,11 @@ impl Component for AppWindow {
             self.job_queue_btn => { column: 1, row: 0, width: 68.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 2.0, 8.0, 2.0) },
         };
 
+        let header_h: f64 = 32.0;
         let mut root = layout! {
-            Grid::from_str("1*", "1*,auto").unwrap(),
-            self.splitter => { column: 0, row: 0, min_height: 0.0, halign: HAlign::Stretch, valign: VAlign::Stretch },
-            footer => { column: 0, row: 1 },
+            Grid::from_str("1*", "32,1*,auto").unwrap(),
+            self.splitter => { column: 0, row: 1, min_height: 0.0, halign: HAlign::Stretch, valign: VAlign::Stretch },
+            footer => { column: 0, row: 2 },
         };
         root.set_size(csize)?;
 
@@ -8205,6 +8724,29 @@ impl Component for AppWindow {
 
         // Layout inside splitter panes
         let left_size = self.splitter.first_size()?;
+        if !in_import {
+            // Position the left-pane tree toolbar directly inside
+            // [8, left_size.width - 6] so native Edit preferred-width hints can
+            // never push the icon buttons rightward into the right-pane header.
+            let btn_w = 26.0;
+            let btn_h = 24.0;
+            let gap = 2.0;
+            let edit_w = (left_size.width - 8.0 - 4.0 - btn_w * 3.0 - gap * 2.0 - 6.0).max(36.0);
+            let y = ((header_h - btn_h) * 0.5).floor();
+            let mut x = 8.0;
+            self.tree_filter_edit.set_loc(Point::new(x, y))?;
+            self.tree_filter_edit.set_size(Size::new(edit_w, btn_h))?;
+            x += edit_w + 4.0;
+            self.tree_scroll_to_btn.set_loc(Point::new(x, y))?;
+            self.tree_scroll_to_btn.set_size(Size::new(btn_w, btn_h))?;
+            x += btn_w + gap;
+            self.tree_collapse_all_btn.set_loc(Point::new(x, y))?;
+            self.tree_collapse_all_btn
+                .set_size(Size::new(btn_w, btn_h))?;
+            x += btn_w + gap;
+            self.tree_import_btn.set_loc(Point::new(x, y))?;
+            self.tree_import_btn.set_size(Size::new(btn_w, btn_h))?;
+        }
         if in_import {
             let mut sources_hdr = layout! {
                 Grid::from_str("1*,auto", "auto").unwrap(),
@@ -8225,14 +8767,16 @@ impl Component for AppWindow {
         }
 
         let right_size = self.splitter.second_size()?;
-        let header_h: f64 = 32.0;
+        // Option B: full-width top header row above the splitter, with its
+        // contents horizontally aligned to the right pane's left edge.
+        let header_x = (csize.width - right_size.width).max(0.0);
         header.set_rect(Rect::new(
-            Point::zero(),
+            Point::new(header_x, 0.0),
             Size::new(right_size.width, header_h),
         ))?;
 
         // C4 invariant: Develop Inspector lives strictly inside `splitter.second()`
-        // below the right-pane HeaderBar.
+        // below the full-width HeaderBar.
         let inspector_w = if !in_import && self.show_develop_inspector && right_size.width > 420.0 {
             DEVELOP_INSPECTOR_WIDTH
         } else {
@@ -8252,7 +8796,7 @@ impl Component for AppWindow {
         let has_banner = self.grid_banner_state().is_some();
 
         let banner_h: f64 = if has_banner { 34.0 } else { 0.0 };
-        let content_top = header_h + banner_h;
+        let content_top = banner_h;
         let in_scanner = in_import && self.import_state.is_scanner_active();
         let sel_bar_h = if in_scanner {
             38.0
@@ -8276,10 +8820,7 @@ impl Component for AppWindow {
                     self.grid_banner_label => { column: 0, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
                     self.grid_banner_action_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
                 };
-                banner_grid.set_rect(Rect::new(
-                    Point::new(0.0, header_h),
-                    Size::new(main_w, banner_h),
-                ))?;
+                banner_grid.set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
                 self.last_banner_layout = banner_layout_key;
             }
         } else {
@@ -8455,8 +8996,8 @@ impl Component for AppWindow {
                     self.import_ready_label => { column: 0, row: 8, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 8.0, 14.0, 12.0) },
                 };
                 insp.set_rect(Rect::new(
-                    Point::new(main_w, header_h),
-                    Size::new(import_inspector_w, (right_size.height - header_h).max(0.0)),
+                    Point::new(main_w, 0.0),
+                    Size::new(import_inspector_w, right_size.height),
                 ))?;
             }
         }
@@ -8561,11 +9102,9 @@ impl Component for AppWindow {
 
         if inspector_w > 0.0 {
             self.develop_inspector_canvas
-                .set_loc(Point::new(main_w, header_h))?;
-            self.develop_inspector_canvas.set_size(Size::new(
-                inspector_w,
-                (right_size.height - header_h).max(0.0),
-            ))?;
+                .set_loc(Point::new(main_w, 0.0))?;
+            self.develop_inspector_canvas
+                .set_size(Size::new(inspector_w, right_size.height))?;
             let active_path = self.active_inspector_path();
             let active_name = active_path.as_deref().map(path_display_name);
             let active_recipe = active_path
@@ -9026,16 +9565,21 @@ mod stub_tests {
                 insp_rect.size.width >= 200.0,
                 "inspector must have non-zero width"
             );
-            assert!(
-                insp_rect.origin.y >= 32.0,
-                "C4 invariant: Develop Inspector must sit strictly below the right-pane header (y={})",
-                insp_rect.origin.y
-            );
             let splitter_rect = test_driver::widget_rect(splitter_id).unwrap();
             assert!(
-                splitter_rect.origin.y.abs() < 1.0,
-                "album tree splitter must start at the top of the window (y={})",
+                splitter_rect.origin.y >= 32.0,
+                "C4 invariant: splitter and Develop Inspector must sit below the full-width header (y={})",
                 splitter_rect.origin.y
+            );
+            let tree_id = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+            let tree_rect = test_driver::widget_rect(tree_id).unwrap();
+            let back_btn = test_driver::find_widget(WidgetKind::Button, "← Back").unwrap();
+            let back_rect = test_driver::widget_rect(back_btn).unwrap();
+            assert!(
+                back_rect.origin.x >= tree_rect.size.width,
+                "header content must align to the right of the album tree (back_x={}, tree_w={})",
+                back_rect.origin.x,
+                tree_rect.size.width
             );
 
             // Toggle Activity popup: must open as a compact right-anchored floating
@@ -9887,6 +10431,121 @@ mod stub_tests {
             assert_eq!(find_node("2014").unwrap().id, y2014_id);
             assert_eq!(find_node("2015").unwrap().id, y2015_id);
             assert_eq!(find_node("ParentAlbum").unwrap().id, parent_album_id);
+
+            // 4. Verify all four controls in the toolbar above the album tree:
+            //    filter box + [Scroll to selected] [Collapse All] [Import].
+            let tree_rect = test_driver::widget_rect(tree).unwrap();
+            let filter_edit = test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                .into_iter()
+                .find(|&id| {
+                    test_driver::widget_visible(id) == Some(true)
+                        && test_driver::widget_rect(id).is_some_and(|r| {
+                            r.origin.y < 32.0
+                                && r.origin.x + r.size.width <= tree_rect.size.width + 1.0
+                        })
+                })
+                .expect("compact filter box must sit in toolbar above album tree");
+            let mut toolbar_btns: Vec<(f64, test_driver::StubId)> =
+                test_driver::find_widgets_by_kind(WidgetKind::Button)
+                    .into_iter()
+                    .filter_map(|id| {
+                        let r = test_driver::widget_rect(id)?;
+                        (test_driver::widget_visible(id) == Some(true)
+                            && test_driver::widget_text(id).as_deref() == Some("")
+                            && r.origin.y < 32.0
+                            && r.origin.x + r.size.width <= tree_rect.size.width + 1.0)
+                            .then_some((r.origin.x, id))
+                    })
+                    .collect();
+            toolbar_btns.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                toolbar_btns.len(),
+                3,
+                "expected 3 icon buttons (Scroll To, Collapse All, Import) above album tree"
+            );
+            let scroll_to_btn = toolbar_btns[0].1;
+            let collapse_btn = toolbar_btns[1].1;
+            let import_btn = toolbar_btns[2].1;
+
+            // 4a. Collapse All collapses 2014 and 2015 while keeping root expanded.
+            assert!(test_driver::click_button(collapse_btn));
+            let collapsed =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    !find_node("2014").unwrap().expanded && !find_node("2015").unwrap().expanded
+                })
+                .await;
+            assert!(collapsed, "Collapse All must collapse 2014 and 2015");
+            assert!(
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.id == root_id)
+                    .unwrap()
+                    .expanded,
+                "library root must stay expanded after Collapse All"
+            );
+            assert_eq!(find_node("2014").unwrap().id, y2014_id);
+            assert_eq!(find_node("2015").unwrap().id, y2015_id);
+
+            // 4b. Scroll to selected re-expands 2014 and scrolls directly to `OnlyAlbum`.
+            assert!(test_driver::click_button(scroll_to_btn));
+            let revealed =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    find_node("2014").is_some_and(|n| n.expanded)
+                        && test_driver::tree_last_scrolled_to(tree) == Some(only_after.id)
+                })
+                .await;
+            assert!(
+                revealed,
+                "Scroll to selected must re-expand ancestors and scroll to OnlyAlbum"
+            );
+
+            // 4c. Compact filter box finds deeply nested unloaded `SubAlbum`
+            //     via the background directory index and auto-expands its path.
+            assert!(test_driver::set_edit_text(filter_edit, "subalbum"));
+            let filtered =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("SubAlbum").is_some() && find_node("OnlyAlbum").is_none()
+                })
+                .await;
+            assert!(
+                filtered,
+                "filter box must surface deeply nested unloaded folder SubAlbum"
+            );
+
+            // 4d. Scroll to selected clears a filter hiding the active album and
+            //     lands back on `OnlyAlbum`.
+            assert!(test_driver::click_button(scroll_to_btn));
+            let cleared_and_revealed =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::widget_text(filter_edit).as_deref() == Some("")
+                        && find_node("OnlyAlbum").is_some_and(|n| {
+                            test_driver::tree_selected(tree) == Some(n.id)
+                                && test_driver::tree_last_scrolled_to(tree) == Some(n.id)
+                        })
+                })
+                .await;
+            assert!(
+                cleared_and_revealed,
+                "Scroll to selected must clear filter when active album is hidden and scroll to it"
+            );
+
+            // 4e. Import button enters full-window Import mode and hides the tree toolbar.
+            assert!(test_driver::click_button(import_btn));
+            let entered_import =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "← Back to library")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::widget_visible(filter_edit) == Some(false)
+                        && test_driver::widget_visible(scroll_to_btn) == Some(false)
+                        && test_driver::widget_visible(collapse_btn) == Some(false)
+                        && test_driver::widget_visible(import_btn) == Some(false)
+                })
+                .await;
+            assert!(
+                entered_import,
+                "Import toolbar button must enter Import mode and hide tree toolbar controls"
+            );
 
             Ok::<(), anyhow::Error>(())
         })
