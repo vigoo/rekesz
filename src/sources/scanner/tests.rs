@@ -670,10 +670,14 @@ fn scan_job_resolves_job_paths_to_its_own_origin() {
 fn scan_job_cancels_with_a_delete_and_no_leftover_file() {
     let deleted = Arc::new(AtomicBool::new(false));
     let deleted_clone = Arc::clone(&deleted);
+    let (polling_tx, polling_rx) = std::sync::mpsc::channel();
     let (base, _recorded) = spawn_mock(Box::new(move |method, path, _host, _body| {
         match (method, path) {
             ("POST", "/eSCL/ScanJobs") => MockReply::created("/eSCL/ScanJobs/c"),
-            ("GET", "/eSCL/ScanJobs/c/NextDocument") => MockReply::status(503),
+            ("GET", "/eSCL/ScanJobs/c/NextDocument") => {
+                let _ = polling_tx.send(());
+                MockReply::status(503)
+            }
             ("DELETE", "/eSCL/ScanJobs/c") => {
                 deleted_clone.store(true, Ordering::Release);
                 MockReply::status(200)
@@ -707,7 +711,12 @@ fn scan_job_cancels_with_a_delete_and_no_leftover_file() {
             )
         })
     };
-    std::thread::sleep(Duration::from_millis(60));
+    // Wait until the job has been created and NextDocument polling has started
+    // before asserting cancel-driven DELETE cleanup; a fixed sleep can fire
+    // before POST /eSCL/ScanJobs completes on a loaded CI runner.
+    polling_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("scan job must enter NextDocument polling before cancel");
     cancel.store(true, Ordering::Release);
     let error = handle.join().unwrap().unwrap_err();
     assert!(matches!(error, ScanJobError::Canceled));
