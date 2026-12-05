@@ -357,7 +357,12 @@ impl TreeLookup {
 #[derive(Clone, Debug)]
 struct PendingTreeTarget {
     path: PathBuf,
+    /// Select the resolved node in `album_tree`.
     select: bool,
+    /// Also switch `main_view` to `MainView::Dir(path, ...)` and load its contents.
+    /// `false` for reveal-only actions ("Scroll to selected") so Image Viewer
+    /// and Grid photo selection stay intact.
+    open_dir: bool,
 }
 
 pub struct AppWindow {
@@ -590,6 +595,7 @@ pub enum AppMessage {
     TreeDirIndexLoaded {
         generation: u64,
         dirs: Vec<PathBuf>,
+        cancelled: bool,
     },
     TreeScrollToSelected,
     TreeCollapseAll,
@@ -1529,7 +1535,8 @@ impl AppWindow {
             let mut hidden_paths: Vec<PathBuf> = self.hidden_subtrees.iter().cloned().collect();
             hidden_paths.sort();
             for (idx, path) in hidden_paths.into_iter().enumerate() {
-                if let Some(node) = self.model.node_id(&path) {
+                if path.is_dir() {
+                    let node = self.model.ensure_node(path);
                     let _ = self.insert_tree_branch(Some(hidden_id), idx, node, false)?;
                 }
             }
@@ -1685,16 +1692,18 @@ impl AppWindow {
             return;
         }
         self.tree_dir_index_loading = true;
+        self.tree_dir_index_gen = self.tree_dir_index_gen.wrapping_add(1);
         let generation = self.tree_dir_index_gen;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.tree_dir_index_cancel = Arc::clone(&cancelled);
         let root = self.settings.root.clone();
         let broker = self.broker.clone();
-        let cancelled = Arc::clone(&self.tree_dir_index_cancel);
         spawn_blocking_msg(self.async_bridge.sender(), move || {
-            let _guard = broker.track_task(
+            let guard = broker.track_task(
                 TrackedTaskKind::DirectoryScan,
                 "Indexing folders for filter",
                 TaskPriority::Visible,
-                TrackedTaskStatus::Running,
+                TrackedTaskStatus::Queued,
                 Some(Arc::clone(&cancelled)),
             );
             let Some(_permit) = broker.acquire(
@@ -1705,10 +1714,17 @@ impl AppWindow {
                 return AppMessage::TreeDirIndexLoaded {
                     generation,
                     dirs: Vec::new(),
+                    cancelled: true,
                 };
             };
+            guard.set_status(TrackedTaskStatus::Running);
             let dirs = collect_subdirectories(&root, &cancelled);
-            AppMessage::TreeDirIndexLoaded { generation, dirs }
+            let was_cancelled = cancelled.load(Ordering::Relaxed);
+            AppMessage::TreeDirIndexLoaded {
+                generation,
+                dirs,
+                cancelled: was_cancelled,
+            }
         });
     }
 
@@ -1718,7 +1734,8 @@ impl AppWindow {
 
         // If an active filter hides the currently selected album, clear the
         // filter first so the user lands directly on the real folder.
-        if !self.tree_filter_query.trim().is_empty()
+        let filter_active = !self.tree_filter_query.trim().is_empty();
+        if filter_active
             && !self
                 .tree_lookup
                 .borrow()
@@ -1730,58 +1747,93 @@ impl AppWindow {
             self.rebuild_tree()?;
         }
 
-        // Expand hidden container if the selected album lives inside a hidden subtree.
-        let in_hidden = self
-            .hidden_subtrees
-            .iter()
-            .any(|hidden| selected_path.starts_with(hidden));
-        if in_hidden {
-            self.expanded.insert(HIDDEN_NODE);
-            if let Some(hidden_tid) = self.tree_lookup.borrow().hidden_container {
-                self.album_tree.expand(hidden_tid)?;
-            }
-        }
-
-        let mut to_reload = Vec::new();
-        if let Some(parent) = selected_path.parent()
-            && parent.starts_with(&self.settings.root)
-        {
-            self.queue_expand_ancestors(parent, &mut to_reload);
-        }
-
+        // Fast path: if `selected` is already present in `album_tree`, expand
+        // its tree ancestors, select, and scroll directly without firing any
+        // loads or disturbing `main_view`.
         if let Some(tid) = self
             .tree_lookup
             .borrow()
             .node_to_tree
             .get(&selected)
             .copied()
-            && to_reload.is_empty()
-            && self.pending_expand_paths.is_empty()
         {
-            // Expand all ancestors already present in the tree in place.
-            let mut ancestor_tids = Vec::new();
+            let is_filtered = !self.tree_filter_query.trim().is_empty();
+            let mut ancestor_pairs = Vec::new();
             {
                 let lookup = self.tree_lookup.borrow();
                 let mut cur = lookup.tree_parent.get(&tid).copied().flatten();
                 while let Some(pid) = cur {
-                    ancestor_tids.push(pid);
+                    let pnode = lookup.tree_to_node.get(&pid).copied();
+                    ancestor_pairs.push((pid, pnode));
                     cur = lookup.tree_parent.get(&pid).copied().flatten();
                 }
             }
-            for pid in ancestor_tids.into_iter().rev() {
+            for (pid, pnode) in ancestor_pairs.into_iter().rev() {
+                if !is_filtered && let Some(pnode) = pnode {
+                    self.expanded.insert(pnode);
+                }
                 self.album_tree.expand(pid)?;
             }
             self.album_tree.select(Some(tid))?;
             self.album_tree.scroll_to(tid)?;
             self.pending_target = None;
-        } else {
-            self.pending_target = Some(PendingTreeTarget {
-                path: selected_path,
-                select: true,
-            });
-            for node in to_reload {
-                self.request_directory_load(node);
+            return Ok(());
+        }
+
+        // Slow path: `selected` is deeper than the currently loaded tree
+        // branches (e.g. selected while filtered, then filter cleared). Load
+        // only its ancestor chain and scroll to it once inserted, preserving
+        // `main_view` (`open_dir: false`).
+        let hidden_root = self
+            .hidden_subtrees
+            .iter()
+            .find(|hidden| selected_path.starts_with(hidden))
+            .cloned();
+        let mut to_reload = Vec::new();
+        if let Some(hroot) = hidden_root {
+            self.expanded.insert(HIDDEN_NODE);
+            if let Some(hidden_tid) = self.tree_lookup.borrow().hidden_container {
+                self.album_tree.expand(hidden_tid)?;
             }
+            if let Some(parent) = selected_path.parent()
+                && parent.starts_with(&hroot)
+                && let Ok(rel) = parent.strip_prefix(&hroot)
+            {
+                let mut cur = hroot;
+                let mut ancestors = vec![cur.clone()];
+                for comp in rel.components() {
+                    cur.push(comp);
+                    ancestors.push(cur.clone());
+                }
+                for ancestor in ancestors {
+                    if let Some(node) = self.model.node_id(&ancestor) {
+                        self.expanded.insert(node);
+                        if matches!(self.model.node(node).contents, DirectoryContents::Error(_)) {
+                            self.model.invalidate(node);
+                        }
+                        if matches!(self.model.node(node).contents, DirectoryContents::Unloaded)
+                            && !to_reload.contains(&node)
+                        {
+                            to_reload.push(node);
+                        }
+                    } else {
+                        self.pending_expand_paths.insert(ancestor);
+                    }
+                }
+            }
+        } else if let Some(parent) = selected_path.parent()
+            && parent.starts_with(&self.settings.root)
+        {
+            self.queue_expand_ancestors(parent, &mut to_reload);
+        }
+
+        self.pending_target = Some(PendingTreeTarget {
+            path: selected_path,
+            select: true,
+            open_dir: false,
+        });
+        for node in to_reload {
+            self.request_directory_load(node);
         }
         Ok(())
     }
@@ -1834,6 +1886,21 @@ impl AppWindow {
     fn sync_loaded_tree_node(&mut self, node: NodeId) -> Result<()> {
         if !self.tree_filter_query.trim().is_empty() {
             return Ok(());
+        }
+        // If loading `node` just discovered a hidden subtree that is not yet
+        // mounted under the `Hidden` container, rebuild so it becomes reachable.
+        if !self.hidden_subtrees.is_empty()
+            && let Some(contents) = self.model.loaded(node)
+        {
+            let lookup = self.tree_lookup.borrow();
+            let has_unmounted_hidden = contents.children.iter().any(|child| {
+                let p = self.model.node(*child).path.as_ref();
+                self.hidden_subtrees.contains(p) && !lookup.node_to_tree.contains_key(child)
+            });
+            drop(lookup);
+            if has_unmounted_hidden {
+                return self.rebuild_tree();
+            }
         }
         let Some(old_tree_id) = self.tree_lookup.borrow().node_to_tree.get(&node).copied() else {
             return self.rebuild_tree();
@@ -2184,6 +2251,9 @@ impl AppWindow {
         }
 
         self.invalidate_tree_dir_index();
+        if !self.tree_filter_query.trim().is_empty() {
+            self.request_tree_dir_index();
+        }
         self.rebuild_tree()?;
         if let Some(dest) = primary_dest {
             if let Some(moved_node) = self.model.node_id(&dest)
@@ -2201,6 +2271,7 @@ impl AppWindow {
                 self.pending_target = Some(PendingTreeTarget {
                     path: dest,
                     select: false,
+                    open_dir: false,
                 });
             }
         }
@@ -2253,6 +2324,7 @@ impl AppWindow {
             (*target != root_path).then(|| PendingTreeTarget {
                 path: target.clone(),
                 select: true,
+                open_dir: true,
             })
         });
         self.selection_mode = GridSelectionMode::Default;
@@ -2265,6 +2337,10 @@ impl AppWindow {
             self.queue_expand_ancestors(expand_target, &mut unused_reloads);
         }
         self.main_view = MainView::Dir(root_path, ImageSelection::default());
+        if !self.tree_filter_query.is_empty() {
+            self.tree_filter_query.clear();
+            let _ = self.tree_filter_edit.set_text("");
+        }
         self.invalidate_tree_dir_index();
         self.rebuild_tree()?;
         self.request_directory_load(root);
@@ -5956,17 +6032,35 @@ impl Component for AppWindow {
                 if next == self.tree_filter_query {
                     return Ok(false);
                 }
+                let was_filtered = !self.tree_filter_query.trim().is_empty();
+                let now_filtered = !next.trim().is_empty();
                 self.tree_filter_query = next;
-                if !self.tree_filter_query.trim().is_empty() {
+                if now_filtered {
                     self.request_tree_dir_index();
                 }
                 self.rebuild_tree()?;
+                // If the user opened a deeply nested folder while filtered and
+                // then cleared the filter, reveal it cleanly in the full tree.
+                if was_filtered
+                    && !now_filtered
+                    && !self
+                        .tree_lookup
+                        .borrow()
+                        .node_to_tree
+                        .contains_key(&self.selected)
+                {
+                    self.scroll_to_selected_tree_node()?;
+                }
                 Ok(false)
             }
-            AppMessage::TreeDirIndexLoaded { generation, dirs } => {
+            AppMessage::TreeDirIndexLoaded {
+                generation,
+                dirs,
+                cancelled,
+            } => {
                 if generation == self.tree_dir_index_gen {
                     self.tree_dir_index_loading = false;
-                    if !self.tree_dir_index_cancel.load(Ordering::Relaxed) {
+                    if !cancelled {
                         self.tree_dir_index = Some(dirs);
                         if !self.tree_filter_query.trim().is_empty() {
                             self.rebuild_tree()?;
@@ -5985,6 +6079,24 @@ impl Component for AppWindow {
             }
             AppMessage::TreeCollapseAll => {
                 let root = self.model.root();
+                if !self.tree_filter_query.trim().is_empty() {
+                    // While filtered, collapse visible sub-branches without
+                    // wiping the user's saved unfiltered expansion set.
+                    let to_collapse: Vec<TreeNodeId> = {
+                        let lookup = self.tree_lookup.borrow();
+                        let root_tid = lookup.node_to_tree.get(&root).copied();
+                        lookup
+                            .tree_expandable
+                            .iter()
+                            .filter(|&(&tid, &exp)| exp && Some(tid) != root_tid)
+                            .map(|(&tid, _)| tid)
+                            .collect()
+                    };
+                    for tid in to_collapse {
+                        let _ = self.album_tree.collapse(tid);
+                    }
+                    return Ok(false);
+                }
                 let to_collapse: Vec<TreeNodeId> = {
                     let lookup = self.tree_lookup.borrow();
                     let mut ids: Vec<TreeNodeId> = self
@@ -6029,6 +6141,9 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::TreeExpand(tree_id) => {
+                if !self.tree_filter_query.trim().is_empty() {
+                    return Ok(false);
+                }
                 let node = self
                     .tree_lookup
                     .borrow()
@@ -6044,6 +6159,9 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::TreeCollapse(tree_id) => {
+                if !self.tree_filter_query.trim().is_empty() {
+                    return Ok(false);
+                }
                 let node = self
                     .tree_lookup
                     .borrow()
@@ -7269,26 +7387,35 @@ impl Component for AppWindow {
                         self.pending_target = None;
                         if target.select {
                             self.selected = target_node;
-                            self.main_view =
-                                MainView::Dir(target.path.clone(), ImageSelection::default());
-                            self.album_tree.select(Some(target_tree_id))?;
-                            if matches!(
-                                self.model.node(target_node).contents,
-                                DirectoryContents::Error(_)
-                            ) {
-                                self.model.invalidate(target_node);
+                            if target.open_dir {
+                                self.main_view =
+                                    MainView::Dir(target.path.clone(), ImageSelection::default());
                             }
-                            if matches!(
-                                self.model.node(target_node).contents,
-                                DirectoryContents::Unloaded
-                            ) && !follow_up_loads.contains(&target_node)
-                            {
-                                follow_up_loads.push(target_node);
-                            } else if self.model.loaded(target_node).is_some() {
-                                self.request_metadata_load(target_node);
+                            self.album_tree.select(Some(target_tree_id))?;
+                            if target.open_dir {
+                                if matches!(
+                                    self.model.node(target_node).contents,
+                                    DirectoryContents::Error(_)
+                                ) {
+                                    self.model.invalidate(target_node);
+                                }
+                                if matches!(
+                                    self.model.node(target_node).contents,
+                                    DirectoryContents::Unloaded
+                                ) && !follow_up_loads.contains(&target_node)
+                                {
+                                    follow_up_loads.push(target_node);
+                                } else if self.model.loaded(target_node).is_some() {
+                                    self.request_metadata_load(target_node);
+                                }
                             }
                         }
-                        if self.ancestors_expanded(&target.path) {
+                        if self.ancestors_expanded(&target.path)
+                            || self
+                                .hidden_subtrees
+                                .iter()
+                                .any(|h| target.path.starts_with(h))
+                        {
                             self.album_tree.scroll_to(target_tree_id)?;
                         }
                     }
@@ -8726,17 +8853,24 @@ impl Component for AppWindow {
         let left_size = self.splitter.first_size()?;
         if !in_import {
             // Position the left-pane tree toolbar directly inside
-            // [8, left_size.width - 6] so native Edit preferred-width hints can
-            // never push the icon buttons rightward into the right-pane header.
+            // [8, left_size.width - 6] so native Edit preferred-width hints and
+            // narrow windows can never push controls into the right-pane header.
             let btn_w = 26.0;
             let btn_h = 24.0;
             let gap = 2.0;
-            let edit_w = (left_size.width - 8.0 - 4.0 - btn_w * 3.0 - gap * 2.0 - 6.0).max(36.0);
+            let btns_total = btn_w * 3.0 + gap * 2.0;
             let y = ((header_h - btn_h) * 0.5).floor();
-            let mut x = 8.0;
-            self.tree_filter_edit.set_loc(Point::new(x, y))?;
-            self.tree_filter_edit.set_size(Size::new(edit_w, btn_h))?;
-            x += edit_w + 4.0;
+            let avail_for_edit = left_size.width - 8.0 - 4.0 - btns_total - 6.0;
+            let mut x = if avail_for_edit >= 24.0 {
+                self.tree_filter_edit.set_visible(true)?;
+                self.tree_filter_edit.set_loc(Point::new(8.0, y))?;
+                self.tree_filter_edit
+                    .set_size(Size::new(avail_for_edit, btn_h))?;
+                8.0 + avail_for_edit + 4.0
+            } else {
+                self.tree_filter_edit.set_visible(false)?;
+                (left_size.width - btns_total - 6.0).max(0.0)
+            };
             self.tree_scroll_to_btn.set_loc(Point::new(x, y))?;
             self.tree_scroll_to_btn.set_size(Size::new(btn_w, btn_h))?;
             x += btn_w + gap;
@@ -8767,12 +8901,19 @@ impl Component for AppWindow {
         }
 
         let right_size = self.splitter.second_size()?;
-        // Option B: full-width top header row above the splitter, with its
-        // contents horizontally aligned to the right pane's left edge.
-        let header_x = (csize.width - right_size.width).max(0.0);
+        // Option B: full-width top header row above the splitter; in library
+        // modes its contents align to the right pane's left edge (never
+        // overlapping the left tree toolbar), while in full-window Import mode
+        // the header spans the full window width.
+        let (header_x, header_w) = if in_import {
+            (0.0, csize.width)
+        } else {
+            let hx = (csize.width - right_size.width).max(left_size.width);
+            (hx, (csize.width - hx).max(0.0))
+        };
         header.set_rect(Rect::new(
             Point::new(header_x, 0.0),
-            Size::new(right_size.width, header_h),
+            Size::new(header_w, header_h),
         ))?;
 
         // C4 invariant: Develop Inspector lives strictly inside `splitter.second()`
