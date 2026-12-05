@@ -24,6 +24,7 @@ pub mod pipeline;
 mod plan;
 mod presence;
 mod resize;
+mod srgb;
 
 use std::{
     path::PathBuf,
@@ -351,21 +352,29 @@ impl RenderBackend {
         let face_transform = decoded.face_transform;
         let (source_image, photographic, raw_preapplied, raw_fidelity) = match &decoded.raw_linear {
             Some(raw) => {
-                let analysis_max_dim =
-                    plan.analysis_memory_budget()
-                        .and_then(|_| match plan.request().variant {
-                            RenderVariant::Preview {
-                                max_width,
-                                max_height,
-                            } => Some(max_width.max(max_height)),
-                            _ => None,
-                        });
+                let raw_max_dim = match (plan.analysis_memory_budget(), plan.request().variant) {
+                    (
+                        Some(_),
+                        RenderVariant::Preview {
+                            max_width,
+                            max_height,
+                        },
+                    ) => Some(max_width.max(max_height)),
+                    // Baseline grid thumbnails resize to `width` immediately after
+                    // RAW rendering; downsampling scene-linear pixels to 2x target
+                    // width right after demosaic/lens-correction keeps 2x linear
+                    // supersampling while skipping 99%+ of post-demosaic pixel work.
+                    (None, RenderVariant::Thumbnail { width }) if plan.recipe().is_none() => {
+                        Some(width.saturating_mul(2).max(512))
+                    }
+                    _ => None,
+                };
                 let (image, metadata) = photographic::render_raw_bounded(
                     raw,
                     &self.raw,
                     plan.raw_recipe(),
                     plan.lens_correction(),
-                    analysis_max_dim,
+                    raw_max_dim,
                     cancelled,
                 )
                 .map_err(|error| {

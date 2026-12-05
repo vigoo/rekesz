@@ -1,128 +1,100 @@
 # Rekesz
 
-A small GPUI directory image browser. The left panel contains directories only;
-selecting one displays a virtual thumbnail grid ordered by capture time.
+A fast, offline-first, cross-platform desktop photo browser and library manager written in Rust with native OS UI (`winio`: Win32 + Direct2D on Windows, Qt 6 on Linux, AppKit on macOS).
 
 ```sh
 cargo run --release -- --image-cache-size 8 /path/to/pictures
 ```
 
-Image rendering is managed by a keyed priority scheduler. Use
-`--job-parallelism N` to set the application-wide admission limit shared by
-rendering, directory discovery, and metadata enrichment (the default is at most
-two). One slot is reserved for foreground work when possible.
-`--render-parallelism N` remains a compatibility alias. Opened images have interactive priority;
-visible virtual-grid thumbnails are ordered center-first, and obsolete queued
-thumbnail demand is cancelled when scrolling or changing directories.
+When no path is given, `rekesz` opens the configured library root (or the current directory).
 
-Thumbnails and RAW fit-window previews are persisted in the operating system's
-application cache directory (`~/.cache/rekesz` on Linux). Use
-`--cache-root /path/to/cache` to override it. Entries are keyed by source path,
-modification time, file size, render dimensions, and rendering recipe; cached
-pixels and their transformation metadata are written atomically as PNG/JSON
-pairs by a deferred maintenance writer and reused by later sessions. The disk
-cache uses access sidecars and a 10 GiB least-recently-used budget.
+---
 
-Set `REKESZ_DIAGNOSTICS=1` to print aggregate scheduling latency, cancellation,
-and persistent-cache activity when the application shuts down.
+## Features
 
-Face detection and recognition are fully local and work offline. Model integrity,
-privacy guarantees, persistent People settings, migration recovery, and release
-validation are documented in [docs/people-operations.md](docs/people-operations.md)
-and [docs/people-release-validation.md](docs/people-release-validation.md).
-Face crops remain memory-only by default. Enabling their local disk cache in
-Settings includes them in the regular cache statistics and clear operation.
+### Album Tree & Library Organization
+- **Native directory tree** with lazy folder loading and incremental updates — directory symlinks are intentionally not traversed.
+- **Tree toolbar** directly above the album tree:
+  - **Compact folder filter** (`Filter…`): case-insensitive multi-word path search backed by a lazy background folder index so deeply nested unloaded folders appear immediately.
+  - **Scroll to selected**: re-expands collapsed ancestors (clearing a hiding filter if needed) and scrolls back to the currently open album.
+  - **Collapse all**: collapses all folders under the library root in place.
+  - **Import**: jumps directly into full-window Import mode.
+- **Album management**: drag-and-drop album moves across the tree (preserving tree expansion and updating catalog metadata/recipes), **Rename Album**, **Move To…**, and **Hide / Unhide** subtrees.
+- **Keyboard navigation**: drag the splitter divider to resize; in the tree use `Up`/`Down` to navigate, `Left`/`Right` to collapse/expand, and `Enter` to activate.
 
-When a directory contains matching `name.CR3` and `name.JPG` files, the grid
-shows one item and uses CR3 by default. Pass `--cr3-jpeg-preference jpeg` to use
-the JPEG instead.
+### Thumbnail Grid & Image Viewer
+- **Virtualized thumbnail grid** with capture-time ordering (offering an inline `"Order by capture time"` banner when EXIF/XMP capture timestamps differ from on-disk order) and recursive subfolder browsing from empty/parent folders.
+- **Multi-selection**: click to select, `Ctrl`-click (`Cmd`-click on macOS) to toggle, `Shift`-click for range selection; double-click or press `Enter` to open in the viewer; `Esc` or `← Back` returns to the grid.
+- **Single-image viewer**: opens fitted to the viewport (using a display-scaled RAW preview cache); double-click or toggle `Zoom 1:1` to inspect at 1:1 pixels and drag to pan.
+- **Supported formats**: AVIF, BMP, DDS, EXR, Farbfeld, GIF, HDR, ICO, JPEG, PNG, PNM, QOI, TGA, TIFF, WebP, plus Nikon **NEF**, Canon **CR3**, and iPhone **HEIC/HEIF**. Matching `name.CR3` + `name.JPG` pairs collapse into a single item (CR3 by default; override with `--cr3-jpeg-preference jpeg`).
 
-When the path is omitted, `rekesz` uses the current directory. Directory symlinks
-are intentionally not traversed. Supported formats include AVIF, BMP, DDS, EXR,
-Farbfeld, GIF, HDR, ICO, JPEG, PNG, PNM, QOI, TGA, TIFF, and WebP (subject to
-the platform renderer's support), plus Nikon NEF and Canon CR3 RAW files and
-iPhone HEIC/HEIF images.
+### RAW Development & Lightroom Catalog Import
+- **Scene-linear RAW pipeline**: camera-independent RAW normalization, white balance, lens correction, histogram auto-exposure (for baseline renders), filmic tone mapping, and an exact LUT-backed sRGB encoder.
+- **Non-destructive develop recipes**: import existing Lightroom Classic catalogs (`File → Import Lightroom Catalog…`), toggle **Developed** vs baseline rendering, and inspect active develop parameters in the **Develop Inspector** (`I`).
 
-RAW files are developed into scene-linear sRGB before a camera-independent,
-histogram-based auto-exposure and filmic tone-mapping stage. Auto-exposure is
-used for baseline rendering, but is disabled when an imported catalog recipe is
-active so it is not stacked on top of authored develop controls. Mandatory RAW
-normalization, white balance, camera calibration, tone mapping, and output
-encoding remain active. Rendering settings are isolated from decoding and UI
-state and are included in thumbnail and filesystem-cache keys.
+### Persistent Selections
+- Curate named subsets per album (`+` for named, `Quick +` for instant `"Selection N"`), stored in `<library>/.rekesz/catalog.sqlite3`.
+- View a selection from its chip above the grid (overflow lives behind `Manage ▾`), toggle membership in Edit mode (click corner badge or press `Space`), and view same-named selections as a union in recursive directory mode.
 
-Images open fitted to the available window. Double-click the image to switch to
-1:1 pixels, then drag with the left mouse button to pan; double-click again to
-return to fit-window mode.
+### Offline Map View
+- Switch between **Grid**, **Map**, and **People** in the header bar.
+- Reads GPS coordinates (read-only) from XMP sidecars and embedded EXIF metadata across standard, HEIF, and RAW images.
+- Ships with a bundled offline world map and interactive cluster thumbnail popovers. Optional higher-zoom vector tiles from OpenFreeMap require explicit opt-in consent, send only tile coordinates (never photo paths or metadata), and are cached locally with a configurable budget. Map attribution and licenses are in [assets/map/LICENSE.md](assets/map/LICENSE.md).
 
-Fit-window mode uses a separate on-demand RAW preview cache. Preview dimensions
-come from the current display bounds multiplied by its scale factor, so resizing
-the window does not trigger regeneration. Moving to a larger or higher-DPI
-display upgrades the cached preview; smaller displays reuse the larger result.
+### Offline People & Face Recognition
+- Fully local, offline face detection (YuNet) and recognition (SFace) with person overview, triage queue, rename/merge/delete, and interactive face overlays / manual face boxes (`F`) in the image viewer.
+- Face crops remain memory-only by default (opt-in local disk caching in Settings).
+- Privacy guarantees, model integrity, persistence, and release validation are documented in [docs/people-operations.md](docs/people-operations.md) and [docs/people-release-validation.md](docs/people-release-validation.md).
 
-EXIF orientation metadata is applied before the image is handed to GPUI, including
-rotated and mirrored orientations supported by the underlying decoder. RAW
-orientation is read from rawler's EXIF metadata and applied before resizing.
+### Import, Scanner & Export
+- **Full-window Import mode**: import from folders, removable media, MTP/PTP cameras, or **eSCL network photo/document scanners** (with an interactive platen crop box, DPI/color selection, and batch scanning), with duplicate detection and date-based destination layout presets.
+- **Export**: export selected photos or whole albums with configurable format, quality, and sizing.
 
-Selecting a directory shows its images as thumbnails. Click to select, use
-Ctrl-click (Command-click on macOS) to toggle items, and Shift-click to select a
-range. Double-click a thumbnail or press Enter to open it; press Escape or use
-the Back button to return to the directory.
+---
 
-Each directory (album) can hold named **persistent selections** — curated
-subsets of its images, stored in the library catalog and shown as buttons in
-the toolbar above the grid. Create them with `+` (named) or `Quick +`
-(pre-named "Selection N") — both enter the editor afterwards. Right-click a
-selection to edit, rename, or delete it (deleting asks for confirmation).
-With more than five selections the rest live behind an `N more` menu. Clicking
-a selection's button views exactly its members; click it again (or press
-Escape) to return to the full album. In view mode the banner offers Edit to
-toggle membership per image (click a tile's corner badge or press Space on the
-focused tile); press Done when finished. An empty selection's grid offers its
-own Edit button. Selections reference images by path: a temporarily missing
-file stays a member and rejoins if it reappears. When a directory's
-subdirectories are shown merged, same-named selections collapse into one union
-entry with viewing only — creating and editing stays per directory.
-Selections persist in the catalog (`.rekesz/catalog.sqlite3`) and survive
-restarts.
+## Scheduling, Caching & Diagnostics
 
-The directory header can switch between the thumbnail grid and a map of photos
-that contain GPS metadata. Rekesz reads coordinates from XMP sidecars and
-embedded EXIF metadata in supported standard, HEIF, and RAW images; it does not
-write location metadata back to files. The initial world map is bundled and
-works without a network connection. Selecting an empty directory can include
-its recursively discovered descendants in either grid or map mode. Clicking a
-map cluster opens a paged thumbnail gallery; individual thumbnails open their
-photo, and expandable clusters offer a zoom action.
+- **Unified resource scheduling**: rendering, directory discovery, metadata enrichment, map tiles, and face analysis share a priority-aware `ResourceBroker` and keyed `RenderScheduler`.
+  - `--job-parallelism N` (`--render-parallelism N` compatibility alias): application-wide admission limit with foreground priority reservation.
+  - `--image-cache-size N`: bounded LRU decoded-image cache size (default `8`).
+  - `--cache-root /path/to/cache`: override the persistent render cache directory (`~/.cache/rekesz` on Linux, `%LOCALAPPDATA%\rekesz\cache` on Windows).
+- **Persistent render cache**: thumbnails (PNG) and fit-window previews (QOI) plus JSON transformation metadata are written atomically by a background writer and managed by an in-memory LRU index persisted atomically to `_lru_index.v1` under a 10 GiB budget.
+- **Activity drawer**: click **Activity** in the footer to monitor live resource pools and active tasks, pause background maintenance, or cancel running jobs.
+- **Diagnostics & crash logging**:
+  - Set `REKESZ_DIAGNOSTICS=1` to print scheduling latency and cache stats on shutdown.
+  - Pass `--log-file <path>` (or inspect `<cache-root>/crash.log` on unexpected panics/crashes, especially useful for Windows GUI launches).
 
-At higher zoom levels Rekesz can optionally download vector-map detail from
-OpenFreeMap. The application asks before the first map request and remembers the
-choice. A request contains only the map tile coordinates for the area being
-viewed—photos, filenames, paths, and photo metadata are never sent. Downloaded
-tiles are stored beneath the application cache directory and can be reused
-offline. Online detail, its cache budget, and the grid/map switcher placement
-can be changed in Settings; downloaded tiles can be cleared from Cache
-Statistics, where a capacity bar shows used space against the configured map
-cache budget. Active map rendering and visible-tile downloading also appear in
-the normal progress strip and job-queue panel. Map attribution and third-party asset licenses are recorded in
-`assets/map/LICENSE.md`.
+---
 
-Directories are discovered lazily and cached after their first request. All
-directory reads and image decoding run on GPUI's background executor. The tree
-uses GPUI's virtual `uniform_list`, and collapsing a branch removes all of its
-descendants from the visible row projection. Revisiting a directory does not
-rescan it or decode the same preview again.
+## Building from Source
 
-A progress overlay at the bottom tracks currently active foreground directory
-scans, image/visible-thumbnail renders, and map rendering or tile downloads
-without changing the virtual grid's layout. Near-viewport and idle prediction
-remain deliberately absent from the foreground count.
+### Prerequisites
 
-Successfully decoded images use a bounded least-recently-used cache. The
-default holds 8 images and can be changed with `--image-cache-size N`. Evicted
-images are decoded again if revisited; cheap missing/error results remain cached.
+- **Rust** (stable toolchain with `rustfmt` and `clippy`).
+- **Linux (Ubuntu 24.04 / Qt 6)**:
+  ```sh
+  sudo apt-get install -y \
+    qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev \
+    libmtp-dev libgphoto2-dev \
+    libde265-dev libx265-dev libnuma-dev libaom-dev libdav1d-dev \
+    pkg-config
+  ```
+- **macOS (Homebrew)**:
+  ```sh
+  brew install libmtp libgphoto2 pkg-config libde265 x265 aom dav1d
+  ```
+- **Windows (MSVC + vcpkg)**:
+  ```pwsh
+  vcpkg install "libheif[aom]:x64-windows-static-md"
+  # Ensure VCPKG_ROOT points to your vcpkg installation before building.
+  ```
 
-Drag the divider beside the directory tree to resize it. After clicking the
-tree, use Up/Down to move selection, Left/Right to collapse, expand, or enter a
-branch, and Enter to activate the current directory. The preview header shows
-the displayed image's filename.
+### Quality Gates & Tests
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --no-default-features --bin rekesz   # Headless winio UI stub tests
+cargo test --locked --lib                                # Core library & integration tests
+cargo build --release --locked --bin rekesz
+```

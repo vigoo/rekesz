@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["mtp", "ptp"]
+default = ["native-ui", "mtp", "ptp"]
+# Selects the OS-native winio backend (Qt 6 on Linux, AppKit on macOS,
+# Win32 + dark mode on Windows). Compiling with `--no-default-features`
+# leaves winio without a native backend feature so it automatically selects
+# `winio-ui-stub` for headless UI integration tests on all 3 OSes.
+native-ui = ["winio/qt", "winio/win32", "winio/app-kit", "winio/windows-dark-mode"]
 # MTP device detection via libmtp (Linux/macOS; Windows uses the in-box WPD
 # API and does not need this feature). Requires the libmtp development files.
 mtp = ["dep:libmtp-rs"]
@@ -17,13 +22,12 @@ screenshot-tour = []
 [dependencies]
 anyhow = "1"
 accesskit = "0.25"
-arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+compio = { version = "0.20.0-beta.1", default-features = false, features = ["runtime", "time", "polling"] }
 directories = "6"
 blake3 = "1"
 kamadak-exif = "0.6.1"
-gpui-kit = "0.11.0"
 hnsw_rs = "0.3.4"
 hex = "0.4"
 futures = "0.3"
@@ -35,9 +39,7 @@ tiny-skia = "0.12"
 libheif-rs = { version = "3", features = ["embedded-libheif"] }
 libheif-sys = "5.3.1"
 image = { version = "0.25", features = ["avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
-# xattr 0.2.3, pulled in by gpui's zed-async-tar, uses libc::ENOATTR on Linux.
-# libc 0.2.190 removed that alias, so keep the last compatible release for now.
-libc = "=0.2.189"
+libc = "0.2"
 jpeg-decoder = "0.3.2"
 moxcms = "0.9.1"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-rustls"] }
@@ -53,6 +55,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
+winio = { git = "https://github.com/vigoo/winio.git", rev = "2064dce039e512efcc8aa161e1ce74b3c3fd3c5b", default-features = false, features = ["accessibility", "compio-compat"] }
 # Driverless eSCL scanner discovery (mDNS) and device-XML parsing.
 # Exactly pinned: the discovery daemon API and the event-reader API are
 # hand-matched to these releases (see src/sources/scanner/).
@@ -77,9 +80,6 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
     "tls-rustls",
     "cuda",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-accesskit_unix = "0.24"
 
 [target.'cfg(unix)'.dependencies]
 libmtp-rs = { version = "0.7.7", optional = true }
@@ -141,5 +141,4 @@ harness = false
 test = false
 
 [dev-dependencies]
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
 test-r = { version = "3.0.12", default-features = false }

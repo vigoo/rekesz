@@ -285,7 +285,13 @@ fn path_source_resolves_symlinked_directories() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target.path(), root.path().join("link")).expect("symlink");
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(target.path(), root.path().join("link")).expect("symlink");
+    if let Err(error) = std::os::windows::fs::symlink_dir(target.path(), root.path().join("link")) {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+            return;
+        }
+        panic!("symlink: {error:?}");
+    }
 
     let entries = PathSource
         .list_dir(&SourceBacking::Path(root.path().to_path_buf()))

@@ -377,7 +377,7 @@ impl RenderPipeline {
 
     /// Lightweight metadata-only probe for disk-only speculative prefetch:
     /// returns `true` when the persistent cache already holds this derivative,
-    /// avoiding disk reads, decodes, `.access` writes, and `cache_hits` churn.
+    /// avoiding disk reads, decodes, LRU updates, and `cache_hits` churn.
     pub fn has_disk_cache(
         &self,
         path: &std::path::Path,

@@ -56,3 +56,54 @@ fn developed_recipe_uses_identity_exposure_instead_of_rendering_black() {
             .all(|pixel| pixel.0[..3].iter().all(|value| *value > 0))
     );
 }
+
+#[test]
+fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
+    use crate::rendering::photographic::tone_mapping;
+
+    let width = 200_u32;
+    let height = 100_u32; // 20_000 pixels >= PARALLEL_PIXEL_THRESHOLD (16_384)
+    let pixels: Vec<[f32; 3]> = (0..(width * height) as usize)
+        .map(|i| {
+            let t = i as f32 / (width * height) as f32;
+            [t * 1.5, (1.0 - t) * 0.8, (t * 3.0).fract()]
+        })
+        .collect();
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    let (rendered, _) =
+        render_linear_rgb_with_exposure(width, height, pixels.clone(), &settings, 1.0, &cancelled)
+            .unwrap();
+
+    let exposure = 2.0_f32.powf(settings.exposure_compensation_stops);
+    let raw = rendered.as_raw();
+    for (idx, px) in pixels.iter().enumerate() {
+        for c in 0..3 {
+            let linear = (px[c].max(0.0) * exposure).max(0.0);
+            let mapped = tone_mapping::map(settings.tone_mapper, linear).clamp(0.0, 1.0);
+            let srgb = if mapped <= 0.003_130_8 {
+                mapped * 12.92
+            } else {
+                1.055 * mapped.powf(1.0 / 2.4) - 0.055
+            };
+            let expected = (srgb * 255.0).round() as u8;
+            assert_eq!(
+                raw[idx * 3 + c],
+                expected,
+                "pixel {idx} channel {c} mismatch"
+            );
+        }
+    }
+
+    assert!(
+        render_linear_rgb_with_exposure(
+            width,
+            height,
+            pixels,
+            &settings,
+            1.0,
+            &AtomicBool::new(true),
+        )
+        .is_err()
+    );
+}

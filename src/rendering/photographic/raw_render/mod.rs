@@ -1,9 +1,10 @@
 use std::sync::{Arc, atomic::AtomicBool};
 
 use image::DynamicImage;
+use rayon::prelude::*;
 
 use super::{
-    AppliedPhotographicTransform, OutputEncoding, PhotographicSettings,
+    AppliedPhotographicTransform, OutputEncoding, PhotographicSettings, check_cancelled,
     colour::render_linear_rgb_with_exposure, lens, rawler_stage,
     scene_linear::apply_recipe_scene_linear, white_balance,
 };
@@ -23,8 +24,8 @@ pub(in crate::rendering) fn render_raw(
 }
 
 /// Renders a decoded RAW image, optionally downsampling the scene-linear RGB
-/// buffer to `max_dimension` right after demosaic to bound working-set RAM and
-/// CPU time during face analysis.
+/// buffer to `max_dimension` right after demosaic/lens-correction to bound
+/// working-set RAM and CPU time for baseline thumbnails and face analysis.
 pub(in crate::rendering) fn render_raw_bounded(
     decoded: &DecodedRaw,
     settings: &PhotographicSettings,
@@ -60,32 +61,56 @@ pub(in crate::rendering) fn render_raw_bounded(
             &entry.vignette,
         );
     }
+    let mut precomputed_automatic = None;
     if let Some(limit) = max_dimension
         && limit > 0
         && linear.width.max(linear.height) > limit
     {
-        linear = downsample_linear(linear, limit);
+        // Meter auto-exposure on the full-resolution linear frame before box
+        // downsampling so baseline thumbnails match full-resolution Preview and
+        // Full exposure stops even on noisy or letterboxed frames.
+        if recipe.is_none() {
+            precomputed_automatic = Some(super::exposure::exposure_multiplier(
+                &linear.pixels,
+                settings.auto_exposure,
+                cancelled,
+            )?);
+        }
+        linear = downsample_linear(linear, limit, cancelled)?;
     }
-    render_linear(linear, decoded.orientation, settings, recipe, cancelled)
+    render_linear_with_exposure(
+        linear,
+        decoded.orientation,
+        settings,
+        recipe,
+        precomputed_automatic,
+        cancelled,
+    )
 }
 
 fn downsample_linear(
     linear: rawler_stage::LinearRgb,
     max_dimension: u32,
-) -> rawler_stage::LinearRgb {
+    cancelled: &AtomicBool,
+) -> Result<rawler_stage::LinearRgb, String> {
     let src_w = linear.width as usize;
     let src_h = linear.height as usize;
     if src_w == 0 || src_h == 0 {
-        return linear;
+        return Ok(linear);
     }
     let scale = max_dimension as f64 / src_w.max(src_h) as f64;
     let dst_w = ((src_w as f64 * scale).round() as usize).max(1);
     let dst_h = ((src_h as f64 * scale).round() as usize).max(1);
+    let src = &linear.pixels;
     let mut out = vec![[0.0_f32; 3]; dst_w * dst_h];
-    for dy in 0..dst_h {
+
+    let process_row = |(dy, out_row): (usize, &mut [[f32; 3]])| -> Result<(), String> {
+        if dy % 16 == 0 {
+            check_cancelled(cancelled)?;
+        }
         let y0 = dy * src_h / dst_h;
         let y1 = ((dy + 1) * src_h / dst_h).max(y0 + 1).min(src_h);
-        for dx in 0..dst_w {
+        for (dx, dst_px) in out_row.iter_mut().enumerate() {
             let x0 = dx * src_w / dst_w;
             let x1 = ((dx + 1) * src_w / dst_w).max(x0 + 1).min(src_w);
             let mut sum = [0.0_f32; 3];
@@ -93,7 +118,7 @@ fn downsample_linear(
             for sy in y0..y1 {
                 let row = sy * src_w;
                 for sx in x0..x1 {
-                    let px = linear.pixels[row + sx];
+                    let px = src[row + sx];
                     sum[0] += px[0];
                     sum[1] += px[1];
                     sum[2] += px[2];
@@ -101,34 +126,60 @@ fn downsample_linear(
                 }
             }
             let inv = 1.0 / count.max(1) as f32;
-            out[dy * dst_w + dx] = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+            *dst_px = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
         }
+        Ok(())
+    };
+
+    if src_w.saturating_mul(src_h) >= 65_536 {
+        out.par_chunks_exact_mut(dst_w)
+            .enumerate()
+            .try_for_each(process_row)?;
+    } else {
+        out.chunks_exact_mut(dst_w)
+            .enumerate()
+            .try_for_each(process_row)?;
     }
-    rawler_stage::LinearRgb {
+    Ok(rawler_stage::LinearRgb {
         width: dst_w as u32,
         height: dst_h as u32,
         pixels: out,
-    }
+    })
 }
 
+#[cfg(test)]
 fn render_linear(
-    mut linear: rawler_stage::LinearRgb,
+    linear: rawler_stage::LinearRgb,
     orientation: Option<image::metadata::Orientation>,
     settings: &PhotographicSettings,
     recipe: Option<&DevelopRecipe>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<(DynamicImage, AppliedPhotographicTransform), String> {
+    render_linear_with_exposure(linear, orientation, settings, recipe, None, cancelled)
+}
+
+fn render_linear_with_exposure(
+    mut linear: rawler_stage::LinearRgb,
+    orientation: Option<image::metadata::Orientation>,
+    settings: &PhotographicSettings,
+    recipe: Option<&DevelopRecipe>,
+    precomputed_automatic: Option<f32>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<(DynamicImage, AppliedPhotographicTransform), String> {
     let recipe_exposure = recipe.and_then(|recipe| recipe.exposure_ev).unwrap_or(0.0);
     let developed_baseline = if recipe.is_some() { 0.75 } else { 0.0 };
-    let automatic = apply_recipe_scene_linear(
-        &mut linear.pixels,
-        linear.width,
-        linear.height,
-        settings,
-        recipe,
-        developed_baseline,
-        cancelled,
-    )?;
+    let automatic = match (recipe, precomputed_automatic) {
+        (None, Some(automatic)) => automatic,
+        _ => apply_recipe_scene_linear(
+            &mut linear.pixels,
+            linear.width,
+            linear.height,
+            settings,
+            recipe,
+            developed_baseline,
+            cancelled,
+        )?,
+    };
     let mut adjusted = *settings;
     let (image, automatic_exposure_stops) = render_linear_rgb_with_exposure(
         linear.width,

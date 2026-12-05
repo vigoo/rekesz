@@ -253,8 +253,14 @@ fn cleanup_removes_the_least_recently_accessed_entry() {
         .unwrap();
     let first_key = cache_key(&first_request, &first_identity, &settings).unwrap();
     let second_key = cache_key(&second_request, &second_identity, &settings).unwrap();
+    assert!(!root.join(format!("{first_key}.access")).exists());
+    assert!(!root.join(format!("{second_key}.access")).exists());
+    // Dropping the cache persists the compact LRU index for the next session.
+    drop(cache);
+    assert!(root.join(LRU_INDEX_FILENAME).is_file());
+
     let entry_size = |key: &str| {
-        ["png", "json", "access"]
+        ["png", "json"]
             .into_iter()
             .map(|extension| {
                 fs::metadata(root.join(format!("{key}.{extension}")))
@@ -265,16 +271,183 @@ fn cleanup_removes_the_least_recently_accessed_entry() {
     };
     let first_size = entry_size(&first_key);
     let second_size = entry_size(&second_key);
-    let constrained = DiskRenderCache {
-        root: root.clone(),
-        max_bytes: first_size + second_size - 1,
-        lock: cache.lock.clone(),
-        stores_since_cleanup: Arc::new(AtomicU64::new(0)),
-    };
+    let constrained = DiskRenderCache::with_max_bytes(root.clone(), first_size + second_size - 1);
     constrained.cleanup_lru().unwrap();
 
     assert!(root.join(format!("{first_key}.png")).exists());
     assert!(!root.join(format!("{second_key}.png")).exists());
+    assert!(!root.join(format!("{second_key}.json")).exists());
+}
+
+#[test]
+fn in_memory_lru_evicts_least_recently_loaded_without_access_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let settings = PhotographicSettings::default();
+    let rendered = RenderedImage {
+        image: DynamicImage::ImageRgb8(ImageBuffer::from_pixel(8, 8, Rgb([4, 5, 6]))),
+        metadata: RenderMetadata {
+            source_pipeline: crate::rendering::SourcePipeline::Standard,
+            photographic: None,
+            source_dimensions: (8, 8),
+            output_dimensions: (8, 8),
+            variant: RenderVariant::Thumbnail { width: 300 },
+            orientation_applied: None,
+            face_transform: None,
+            develop: None,
+        },
+    };
+    let a = directory.path().join("a.jpg");
+    let b = directory.path().join("b.jpg");
+    let c = directory.path().join("c.jpg");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+    fs::write(&c, b"c").unwrap();
+    let req_a = RenderRequest::new(a, rendered.metadata.variant);
+    let req_b = RenderRequest::new(b, rendered.metadata.variant);
+    let req_c = RenderRequest::new(c, rendered.metadata.variant);
+    let id_a = source_identity(&req_a).unwrap().unwrap();
+    let id_b = source_identity(&req_b).unwrap().unwrap();
+    let id_c = source_identity(&req_c).unwrap().unwrap();
+
+    // Measure single entry size using a fresh cache first.
+    let probe = DiskRenderCache::new(root.clone());
+    probe.store(&req_a, &id_a, &settings, &rendered).unwrap();
+    let key_a = cache_key(&req_a, &id_a, &settings).unwrap();
+    let one_entry_size = fs::metadata(root.join(format!("{key_a}.png")))
+        .unwrap()
+        .len()
+        + fs::metadata(root.join(format!("{key_a}.json")))
+            .unwrap()
+            .len();
+    probe.clear().unwrap();
+    drop(probe);
+
+    // Budget allows 2 entries, not 3.
+    let cache = DiskRenderCache::with_max_bytes(root.clone(), one_entry_size * 2 + 16);
+    cache.store(&req_a, &id_a, &settings, &rendered).unwrap();
+    cache.store(&req_b, &id_b, &settings, &rendered).unwrap();
+    // Touch `a` via load so `b` becomes least-recently-used.
+    assert!(cache.load(&req_a, &id_a, &settings).unwrap().is_some());
+    // Storing `c` exceeds `max_bytes` and must automatically evict `b` even
+    // before `CLEANUP_INTERVAL` stores have elapsed.
+    cache.store(&req_c, &id_c, &settings, &rendered).unwrap();
+
+    let key_b = cache_key(&req_b, &id_b, &settings).unwrap();
+    let key_c = cache_key(&req_c, &id_c, &settings).unwrap();
+    assert!(root.join(format!("{key_a}.png")).exists());
+    assert!(!root.join(format!("{key_b}.png")).exists());
+    assert!(root.join(format!("{key_c}.png")).exists());
+    assert!(!root.join(format!("{key_a}.access")).exists());
+    assert!(!root.join(format!("{key_c}.access")).exists());
+}
+
+#[test]
+fn bootstrap_migrates_legacy_access_files_and_removes_orphans() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    fs::create_dir_all(&root).unwrap();
+
+    // Create two legacy entries with `.access` sidecars (older_key has a NEWER
+    // `.access` timestamp than newer_key) plus an orphan `.json` and `.access`.
+    fs::write(root.join("k_first.png"), [1_u8; 64]).unwrap();
+    fs::write(root.join("k_first.json"), [2_u8; 32]).unwrap();
+    fs::write(root.join("k_first.access"), b"9000000000000000000").unwrap();
+
+    fs::write(root.join("k_second.png"), [3_u8; 64]).unwrap();
+    fs::write(root.join("k_second.json"), [4_u8; 32]).unwrap();
+    fs::write(root.join("k_second.access"), b"1000000000000000000").unwrap();
+
+    fs::write(root.join("orphan.json"), [5_u8; 16]).unwrap();
+    fs::write(root.join("orphan.access"), b"500").unwrap();
+
+    // Budget fits only one entry (96 bytes), so `k_second` (lower `.access` ts)
+    // must be evicted while `k_first` survives.
+    let cache = DiskRenderCache::with_max_bytes(root.clone(), 120);
+    cache.cleanup_lru().unwrap();
+
+    assert!(root.join("k_first.png").exists());
+    assert!(root.join("k_first.json").exists());
+    assert!(!root.join("k_first.access").exists());
+    assert!(!root.join("k_second.png").exists());
+    assert!(!root.join("k_second.json").exists());
+    assert!(!root.join("k_second.access").exists());
+    assert!(!root.join("orphan.json").exists());
+    assert!(!root.join("orphan.access").exists());
+    assert!(root.join(LRU_INDEX_FILENAME).is_file());
+}
+
+#[test]
+fn corrupt_lru_index_and_clear_are_handled_safely() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(LRU_INDEX_FILENAME), b"NOT_VALID_LRU_DATA").unwrap();
+    fs::write(root.join("entry.png"), [0_u8; 32]).unwrap();
+    fs::write(root.join("entry.json"), [0_u8; 16]).unwrap();
+    fs::write(root.join(".tmp_inflight"), [0_u8; 8]).unwrap();
+
+    let cache = DiskRenderCache::new(root.clone());
+    cache.cleanup_lru().unwrap();
+    assert_eq!(cache.usage().unwrap().entries, 1);
+
+    cache.clear().unwrap();
+    assert_eq!(cache.usage().unwrap().entries, 0);
+    assert!(!root.join(LRU_INDEX_FILENAME).exists());
+    // Dot-prefixed temp files created by in-flight stores are left untouched.
+    assert!(root.join(".tmp_inflight").exists());
+}
+
+#[test]
+fn concurrent_loads_stores_and_cleanups_stay_consistent() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let cache = DiskRenderCache::new(root);
+    let settings = PhotographicSettings::default();
+    let rendered = RenderedImage {
+        image: DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([9, 8, 7]))),
+        metadata: RenderMetadata {
+            source_pipeline: crate::rendering::SourcePipeline::Standard,
+            photographic: None,
+            source_dimensions: (4, 4),
+            output_dimensions: (4, 4),
+            variant: RenderVariant::Thumbnail { width: 128 },
+            orientation_applied: None,
+            face_transform: None,
+            develop: None,
+        },
+    };
+    let sources: Vec<_> = (0..16)
+        .map(|i| {
+            let p = directory.path().join(format!("s_{i}.jpg"));
+            fs::write(&p, format!("src-{i}")).unwrap();
+            let req = RenderRequest::new(p, rendered.metadata.variant);
+            let id = source_identity(&req).unwrap().unwrap();
+            (req, id)
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let cache = cache.clone();
+            let sources = &sources;
+            let settings = &settings;
+            let rendered = &rendered;
+            scope.spawn(move || {
+                for round in 0..8 {
+                    let (req, id) = &sources[(worker * 4 + round) % sources.len()];
+                    cache.store(req, id, settings, rendered).unwrap();
+                    let loaded = cache.load(req, id, settings).unwrap();
+                    assert!(loaded.is_some());
+                    if round % 3 == 0 {
+                        cache.cleanup_lru().unwrap();
+                    }
+                }
+            });
+        }
+    });
+
+    assert!(cache.usage().unwrap().entries > 0);
 }
 
 #[test]

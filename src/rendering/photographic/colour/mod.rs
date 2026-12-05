@@ -1,11 +1,16 @@
 use std::sync::atomic::AtomicBool;
 
 use image::RgbImage;
+use rayon::prelude::*;
 
 use super::{PhotographicSettings, check_cancelled, tone_mapping};
+use crate::rendering::srgb::LinearToSrgbLut;
 
 #[cfg(test)]
 use super::exposure::exposure_multiplier;
+
+const PARALLEL_PIXEL_THRESHOLD: usize = 16_384;
+const CHUNK_PIXELS: usize = 4096;
 
 #[cfg(test)]
 pub(super) fn render_linear_rgb(
@@ -27,29 +32,45 @@ pub(super) fn render_linear_rgb_with_exposure(
     automatic: f32,
     cancelled: &AtomicBool,
 ) -> Result<(RgbImage, f32), String> {
+    check_cancelled(cancelled)?;
     let exposure = automatic * 2.0_f32.powf(settings.exposure_compensation_stops);
-    let mut bytes = Vec::with_capacity(pixels.len().saturating_mul(3));
-    for (index, pixel) in pixels.into_iter().enumerate() {
-        if index % 4096 == 0 {
-            check_cancelled(cancelled)?;
+    let tone_mapper = settings.tone_mapper;
+    let srgb_lut = LinearToSrgbLut::get();
+    let byte_len = pixels.len().saturating_mul(3);
+    let mut bytes = vec![0_u8; byte_len];
+
+    let encode_chunk = |(dst_chunk, src_chunk): (&mut [u8], &[[f32; 3]])| -> Result<(), String> {
+        check_cancelled(cancelled)?;
+        for (dst, pixel) in dst_chunk
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src_chunk.iter())
+        {
+            for c in 0..3 {
+                let linear = (pixel[c].max(0.0) * exposure).max(0.0);
+                let mapped = tone_mapping::map(tone_mapper, linear);
+                dst[c] = srgb_lut.encode(mapped);
+            }
         }
-        bytes.extend(pixel.map(|channel| {
-            let linear = (channel.max(0.0) * exposure).max(0.0);
-            let mapped = tone_mapping::map(settings.tone_mapper, linear);
-            (linear_to_srgb(mapped) * 255.0).round().clamp(0.0, 255.0) as u8
-        }));
+        Ok(())
+    };
+
+    if pixels.len() >= PARALLEL_PIXEL_THRESHOLD {
+        bytes
+            .par_chunks_mut(CHUNK_PIXELS * 3)
+            .zip(pixels.par_chunks(CHUNK_PIXELS))
+            .try_for_each(encode_chunk)?;
+    } else {
+        bytes
+            .chunks_mut(CHUNK_PIXELS * 3)
+            .zip(pixels.chunks(CHUNK_PIXELS))
+            .try_for_each(encode_chunk)?;
     }
+
     let image = RgbImage::from_raw(width, height, bytes)
         .ok_or_else(|| format!("rendered RGB buffer length does not match {width}x{height}"))?;
     Ok((image, automatic.log2()))
-}
-
-fn linear_to_srgb(value: f32) -> f32 {
-    if value <= 0.003_130_8 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 #[cfg(test)]

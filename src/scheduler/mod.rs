@@ -36,8 +36,8 @@ pub use tracker::{TaskGuard, TrackedTaskKind, TrackedTaskSnapshot, TrackedTaskSt
 
 mod maintenance;
 pub use maintenance::{
-    MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler, MaintenanceStats,
-    MaintenanceYield,
+    ForegroundActivity, MaintenanceAdmission, MaintenanceJobStatus, MaintenanceScheduler,
+    MaintenanceStats, MaintenanceYield,
 };
 
 #[derive(Clone, Debug)]

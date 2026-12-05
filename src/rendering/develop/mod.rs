@@ -287,22 +287,11 @@ fn luminance(rgb: [f32; 3]) -> f32 {
 }
 
 fn srgb_to_linear(value: u8) -> f32 {
-    let value = f32::from(value) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+    crate::rendering::srgb::srgb_to_linear_u8(value)
 }
 
 fn linear_to_srgb(value: f32) -> u8 {
-    let value = value.clamp(0.0, 1.0);
-    let encoded = if value <= 0.003_130_8 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0).round() as u8
+    crate::rendering::srgb::linear_to_srgb_u8(value)
 }
 
 fn check(cancelled: &AtomicBool) -> image::ImageResult<()> {

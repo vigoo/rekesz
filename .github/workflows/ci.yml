@@ -28,8 +28,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # gpui needs freetype/fontconfig/xkbcommon/xkbcommon-x11/wayland/x11 to
-      # link, and blade-graphics needs libvulkan; libmtp backs the MTP source
+      # winio uses Qt 6 on Linux (qt6-base-dev); libmtp backs the MTP source
       # provider and libgphoto2 the PTP camera provider. libde265/x265/aom/dav1d
       # are the codecs the embedded libheif build silently drops when missing
       # (the packaged-decoder tests pin HEVC+AVIF support); ripgrep backs the
@@ -39,13 +38,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libfreetype-dev \
-            libfontconfig-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev \
-            libvulkan-dev \
+            qt6-base-dev \
+            qt6-base-dev-tools \
+            libgl1-mesa-dev \
             libmtp-dev \
             libgphoto2-dev \
             libde265-dev \
@@ -98,8 +93,10 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Headless winio UI tests
+        run: cargo test --locked --no-default-features --bin rekesz
       # Shared CI runners are slower and more contended than dev machines; the
       # timing-guarded tests scale their budgets instead of flaking.
-      - run: cargo test --locked
+      - run: cargo test --locked --lib
         env:
           REKESZ_TEST_TIMING_SCALE: "8"

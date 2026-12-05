@@ -1081,7 +1081,7 @@ fn loaded_result() -> PreviewState {
         image::Rgba([1, 2, 3, 255]),
     ));
     PreviewState::Loaded(Arc::new(crate::preview::DecodedPreview {
-        image: Arc::new(crate::preview::render_image(&image)),
+        image: Arc::new(crate::preview::decoded_image(&image)),
         metadata: crate::rendering::RenderMetadata {
             source_pipeline: crate::rendering::SourcePipeline::Standard,
             photographic: None,

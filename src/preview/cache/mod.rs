@@ -1,15 +1,53 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use gpui::RenderImage;
+use image::DynamicImage;
 
 use crate::{
     discovery::RequestId,
     rendering::{RenderIdentity, RenderMetadata, RenderVariant},
 };
+
+static NEXT_DECODED_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Framework-agnostic CPU image held in [`PreviewCache`].
+///
+/// Each instance carries a process-unique monotonic `id` so UI layers can key
+/// render-target / GPU image caches (such as `winio::ui::DrawingImage`) in O(1)
+/// without cloning paths or render identities, and release them cleanly when
+/// [`PreviewCache::take_evicted_ids`] reports eviction.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    id: u64,
+    image: DynamicImage,
+}
+
+impl DecodedImage {
+    pub fn new(image: DynamicImage) -> Self {
+        Self {
+            id: NEXT_DECODED_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            image,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn as_dynamic_image(&self) -> &DynamicImage {
+        &self.image
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.image.width(), self.image.height())
+    }
+}
 
 #[derive(Clone)]
 pub enum PreviewState {
@@ -20,16 +58,18 @@ pub enum PreviewState {
 }
 
 pub struct DecodedPreview {
-    pub image: Arc<RenderImage>,
+    pub image: Arc<DecodedImage>,
     pub metadata: RenderMetadata,
 }
 
-/// UI-owned cache of GPUI images and in-flight request state.
+pub type PreviewCacheKey = (PathBuf, RenderIdentity, RenderVariant);
+
+/// UI-agnostic LRU cache of decoded preview images and in-flight request state.
 pub struct PreviewCache {
-    entries: HashMap<(PathBuf, RenderIdentity, RenderVariant), PreviewState>,
-    last_used: HashMap<(PathBuf, RenderIdentity, RenderVariant), u64>,
-    pinned_by_scope: HashMap<u64, HashSet<(PathBuf, RenderIdentity, RenderVariant)>>,
-    evicted_images: Vec<Arc<RenderImage>>,
+    entries: HashMap<PreviewCacheKey, PreviewState>,
+    last_used: HashMap<PreviewCacheKey, u64>,
+    pinned_by_scope: HashMap<u64, HashSet<PreviewCacheKey>>,
+    evicted_ids: Vec<u64>,
     capacity: usize,
     next_request: RequestId,
     access_clock: u64,
@@ -51,23 +91,23 @@ impl PreviewCache {
             entries: HashMap::new(),
             last_used: HashMap::new(),
             pinned_by_scope: HashMap::new(),
-            evicted_images: Vec::new(),
+            evicted_ids: Vec::new(),
             capacity,
             next_request: 0,
             access_clock: 0,
         }
     }
 
-    /// Drains GPU [`RenderImage`] handles that were evicted, replaced, or
-    /// cleared since the last drain so the window can release their GPU atlas
-    /// textures via `window.drop_image(...)`.
-    pub fn take_evicted_images(&mut self) -> Vec<Arc<RenderImage>> {
-        std::mem::take(&mut self.evicted_images)
+    /// Drains [`DecodedImage::id`] values that were evicted, replaced, or
+    /// cleared since the last drain so the UI layer can drop any associated
+    /// native / GPU textures.
+    pub fn take_evicted_ids(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.evicted_ids)
     }
 
     fn record_evicted(&mut self, state: PreviewState) {
         if let PreviewState::Loaded(preview) = state {
-            self.evicted_images.push(Arc::clone(&preview.image));
+            self.evicted_ids.push(preview.image.id());
         }
     }
 
@@ -338,7 +378,7 @@ impl PreviewCache {
     pub fn set_pinned_for_scope(
         &mut self,
         scope: u64,
-        keys: impl IntoIterator<Item = (PathBuf, RenderIdentity, RenderVariant)>,
+        keys: impl IntoIterator<Item = PreviewCacheKey>,
     ) {
         let keys: HashSet<_> = keys.into_iter().collect();
         if keys.is_empty() {
@@ -352,7 +392,7 @@ impl PreviewCache {
         self.pinned_by_scope.remove(&scope);
     }
 
-    fn is_pinned(&self, key: &(PathBuf, RenderIdentity, RenderVariant)) -> bool {
+    fn is_pinned(&self, key: &PreviewCacheKey) -> bool {
         self.pinned_by_scope.values().any(|keys| {
             keys.contains(key)
                 || (matches!(key.2, RenderVariant::Preview { .. })

@@ -3,8 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::RenderImage;
-use image::{Frame, ImageBuffer, Rgba};
+use image::{DynamicImage, ImageBuffer, Rgba};
 use test_r::test;
 
 #[test]
@@ -43,7 +42,7 @@ fn image_state() -> PreviewState {
 fn image_state_for(variant: RenderVariant) -> PreviewState {
     let buffer = ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 255]));
     PreviewState::Loaded(Arc::new(DecodedPreview {
-        image: Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(buffer)])),
+        image: Arc::new(DecodedImage::new(DynamicImage::ImageRgba8(buffer))),
         metadata: RenderMetadata {
             source_pipeline: crate::rendering::SourcePipeline::Standard,
             photographic: None,
@@ -259,20 +258,20 @@ fn cancelling_matching_request_restores_unloaded_state() {
 }
 
 #[test]
-fn eviction_and_clear_queue_render_images_for_gpu_release() {
+fn eviction_and_clear_queue_image_ids_for_gpu_release() {
     let mut cache = PreviewCache::new(1);
     load(&mut cache, Path::new("first.jpg"));
-    assert!(cache.take_evicted_images().is_empty());
+    assert!(cache.take_evicted_ids().is_empty());
 
-    // Loading a second image evicts the first and queues its RenderImage.
+    // Loading a second image evicts the first and queues its image id.
     load(&mut cache, Path::new("second.jpg"));
-    let evicted = cache.take_evicted_images();
+    let evicted = cache.take_evicted_ids();
     assert_eq!(evicted.len(), 1);
-    assert!(cache.take_evicted_images().is_empty());
+    assert!(cache.take_evicted_ids().is_empty());
 
-    // Clearing queues all remaining loaded RenderImages.
+    // Clearing queues all remaining loaded image ids.
     cache.clear();
-    assert_eq!(cache.take_evicted_images().len(), 1);
+    assert_eq!(cache.take_evicted_ids().len(), 1);
 }
 
 #[test]

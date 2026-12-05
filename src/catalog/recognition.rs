@@ -1921,12 +1921,24 @@ fn certified_best_two(
         if seed_ids.contains(&id) {
             continue;
         }
+        let squared_upper_bound = |d: f32| -> f32 {
+            // `d = squared.sqrt()` can round down so `d * d` falls 1 ULP below
+            // the original `squared`, which would falsely prune exact-distance
+            // ties (e.g. a lower `person_id` visited after an HNSW seed).
+            // Stepping `d` up by 1 ULP guarantees any `squared` with
+            // `squared.sqrt() <= d` stays `<= limit_squared`.
+            if d.is_finite() {
+                (d.next_up() * d.next_up()).next_up()
+            } else {
+                f32::INFINITY
+            }
+        };
         let is_rejected = rejected.contains(&prototype.person_id);
-        let overall_limit = top2_overall.map_or(f32::INFINITY, |(_, d)| d * d);
+        let overall_limit = top2_overall.map_or(f32::INFINITY, |(_, d)| squared_upper_bound(d));
         let non_rej_limit = if is_rejected {
             0.0
         } else {
-            best_non_rejected.map_or(f32::INFINITY, |(_, d)| d * d)
+            best_non_rejected.map_or(f32::INFINITY, |(_, d)| squared_upper_bound(d))
         };
         let limit_squared = overall_limit.max(non_rej_limit);
         if let Some(dist) =

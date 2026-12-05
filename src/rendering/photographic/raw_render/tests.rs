@@ -2,7 +2,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use image::GenericImageView;
 
-use super::render_linear;
+use super::{downsample_linear, render_linear, render_linear_with_exposure};
 use crate::{
     catalog::{DetailRecipe, DevelopRecipe, MonochromeRecipe},
     rendering::photographic::{PhotographicSettings, rawler_stage::LinearRgb},
@@ -68,4 +68,84 @@ fn authored_linear_pipeline_has_stable_pixels_and_metadata() {
     assert_eq!(metadata.automatic_exposure_stops, 0.0);
     assert!((metadata.total_exposure_stops - 1.1).abs() < f32::EPSILON);
     assert_eq!(metadata.orientation_applied, Some(6));
+}
+
+#[test]
+fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation() {
+    let width = 320_u32;
+    let height = 240_u32;
+    let pixels: Vec<[f32; 3]> = (0..width * height)
+        .map(|i| {
+            let x = (i % width) as f32 / width as f32;
+            let y = (i / width) as f32 / height as f32;
+            [x, y, 0.5]
+        })
+        .collect();
+    let linear = LinearRgb {
+        width,
+        height,
+        pixels: pixels.clone(),
+    };
+    let cancelled = AtomicBool::new(false);
+    let down = downsample_linear(linear, 160, &cancelled).unwrap();
+    assert_eq!((down.width, down.height), (160, 120));
+    assert_eq!(down.pixels.len(), 160 * 120);
+    // Constant channel stays 0.5 everywhere; linear ramp stays monotonic.
+    for px in &down.pixels {
+        assert!(
+            (px[2] - 0.5).abs() < 1e-5,
+            "constant channel drifted: {px:?}"
+        );
+    }
+    assert!(down.pixels[0][0] < down.pixels[159][0]);
+    assert!(down.pixels[0][1] < down.pixels[119 * 160][1]);
+
+    // Cancelled request fails promptly.
+    let cancelled = AtomicBool::new(true);
+    let err = downsample_linear(
+        LinearRgb {
+            width,
+            height,
+            pixels: pixels.clone(),
+        },
+        160,
+        &cancelled,
+    );
+    assert!(err.is_err());
+
+    // Precomputing auto-exposure before box downsampling preserves exact
+    // full-resolution exposure stops on baseline renders.
+    let settings = PhotographicSettings::default();
+    let not_cancelled = Arc::new(AtomicBool::new(false));
+    let full_exposure = crate::rendering::photographic::exposure::exposure_multiplier(
+        &pixels,
+        settings.auto_exposure,
+        &not_cancelled,
+    )
+    .unwrap();
+    let (_, full_meta) = render_linear(
+        LinearRgb {
+            width,
+            height,
+            pixels,
+        },
+        None,
+        &settings,
+        None,
+        &not_cancelled,
+    )
+    .unwrap();
+    let (_, down_meta) = render_linear_with_exposure(
+        down,
+        None,
+        &settings,
+        None,
+        Some(full_exposure),
+        &not_cancelled,
+    )
+    .unwrap();
+    assert_eq!(
+        down_meta.automatic_exposure_stops,
+        full_meta.automatic_exposure_stops
+    );
 }

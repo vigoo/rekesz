@@ -65,9 +65,21 @@ fn main() {
         );
     }
     embed_windows_icon();
+    configure_windows_stack();
 }
 
-/// Embeds the app icon into Windows executables. gpui's Windows platform loads
+/// Gives Windows MSVC executables an 8 MiB main-thread stack matching Linux
+/// and macOS defaults (MSVC defaults to 1 MiB, which overflows on deep Win32
+/// `WndProc` -> `winio` async state machine frames).
+fn configure_windows_stack() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=rekesz=/STACK:8388608");
+    }
+}
+
+/// Embeds the app icon into Windows executables. The Windows executable loads
 /// the window and taskbar icon from icon resource 1, the id `set_icon`
 /// assigns. Regenerate the .ico with scripts/generate-app-icon.py.
 fn embed_windows_icon() {
