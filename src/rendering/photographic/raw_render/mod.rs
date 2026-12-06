@@ -5,8 +5,10 @@ use rayon::prelude::*;
 
 use super::{
     AppliedPhotographicTransform, OutputEncoding, PhotographicSettings, check_cancelled,
-    colour::render_linear_rgb_with_exposure, lens, rawler_stage,
-    scene_linear::apply_recipe_scene_linear, white_balance,
+    colour::{ColourToneOptions, render_linear_rgb_with_exposure},
+    lens, rawler_stage,
+    scene_linear::apply_recipe_scene_linear,
+    white_balance,
 };
 use crate::{catalog::DevelopRecipe, rendering::decoded::DecodedRaw};
 
@@ -242,7 +244,10 @@ fn render_linear_with_exposure(
         linear.pixels,
         &adjusted,
         automatic,
-        options.dng_profile_tone_curve,
+        ColourToneOptions {
+            dng_profile_tone_curve: options.dng_profile_tone_curve,
+            parametric_curve: recipe.and_then(|recipe| recipe.parametric_curve),
+        },
         cancelled,
     )?;
     let mut image = DynamicImage::ImageRgb8(image);

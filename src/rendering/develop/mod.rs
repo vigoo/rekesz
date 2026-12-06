@@ -35,7 +35,9 @@ pub mod warnings {
     pub const APPROXIMATED: u64 = 1 << 0;
 }
 
-pub(in crate::rendering) use operations::resolve_display_crop_box;
+pub(in crate::rendering) use operations::{
+    build_parametric_lut, resolve_display_crop_box, sample_parametric_lut,
+};
 
 pub fn apply(
     source: &DynamicImage,
@@ -59,15 +61,6 @@ pub fn apply_with_orientation(
     if let Some(action) = Global::from_recipe(recipe) {
         execute(&action, &mut image, cancelled, &mut applied, &mut fidelity)?;
     }
-    if let Some(amount) = recipe.clarity {
-        execute(
-            &Clarity { amount },
-            &mut image,
-            cancelled,
-            &mut applied,
-            &mut fidelity,
-        )?;
-    }
     if let Some(parameters) = recipe.detail {
         execute(
             &Detail { parameters },
@@ -83,6 +76,15 @@ pub fn apply_with_orientation(
                 texture: recipe.texture,
                 dehaze: recipe.dehaze,
             },
+            &mut image,
+            cancelled,
+            &mut applied,
+            &mut fidelity,
+        )?;
+    }
+    if let Some(amount) = recipe.clarity {
+        execute(
+            &Clarity { amount },
             &mut image,
             cancelled,
             &mut applied,

@@ -75,6 +75,7 @@ impl DevelopAction for Color {
     }
 
     fn apply(&self, image: &mut RgbaImage, cancelled: &AtomicBool) -> image::ImageResult<()> {
+        check(cancelled)?;
         let saturation = finite_slider(self.saturation);
         let vibrance = finite_slider(self.vibrance);
         if saturation == 0.0 && vibrance == 0.0 {
@@ -165,6 +166,7 @@ impl DevelopAction for Global<'_> {
     }
 
     fn apply(&self, image: &mut RgbaImage, cancelled: &AtomicBool) -> image::ImageResult<()> {
+        check(cancelled)?;
         let exposure = 2.0_f32.powf(
             self.exposure_ev
                 .filter(|v| v.is_finite())
@@ -222,16 +224,15 @@ impl DevelopAction for Global<'_> {
         } else {
             None
         };
-        let p_hi_scene = if highlights > 0.0 || whites > 0.0 {
-            estimate_upper_perceptual(&linear, cancelled)?
+        let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || whites > 0.0 || blacks < 0.0 {
+            estimate_perceptual_percentiles(&linear, cancelled)?
         } else {
-            0.85
+            (0.04, 0.85)
         };
         let hi_scale = 0.45 + 0.55 * (p_hi_scene / 0.85).clamp(0.30, 1.0);
 
-        // Stage A + B1: PV2012 local Shadows & Highlights recovery followed by
-        // Blacks endpoint mapping, matching the RAW scene-linear stage.
-        if shadows != 0.0 || highlights != 0.0 || blacks != 0.0 {
+        // Stage A: PV2012 local Shadows & Highlights recovery.
+        if shadows != 0.0 || highlights != 0.0 {
             for (index, rgb) in linear.iter_mut().enumerate() {
                 if index % 16_384 == 0 {
                     check(cancelled)?;
@@ -254,38 +255,75 @@ impl DevelopAction for Global<'_> {
                     let hi_p = (local_perceptual / hi_scale).clamp(0.0, 1.0);
                     ((hi_p - 0.15) / 0.85).clamp(0.0, 1.0).powi(2)
                 } else {
-                    ((local_perceptual - 0.20) / 0.80).clamp(0.0, 1.0).powi(2)
+                    ((local_perceptual - 0.28) / 0.72).clamp(0.0, 1.0).powi(2)
                 };
                 let shadow_gain = if shadows >= 0.0 { 2.25 } else { 1.45 };
-                let highlight_gain = if highlights >= 0.0 { 1.50 } else { 1.25 };
-                let mut luma = raw_luma
-                    * 2.0_f32.powf(
-                        shadows * shadow_mask * shadow_gain
-                            + highlights * highlight_mask * highlight_gain,
-                    );
-                if blacks < 0.0 && luma < 1.0 {
-                    let p = luma.max(0.0).powf(1.0 / 2.2);
-                    let p_out = (p - (-blacks) * 0.10 * (1.0 - p).powi(3)).max(0.0);
-                    luma = p_out.powf(2.2);
-                } else if blacks > 0.0 {
-                    let p = luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
-                    luma *= 2.0_f32.powf(blacks * (1.0 - p).powi(3) * 1.15);
-                }
-                let ratio = luma.max(0.0) / raw_luma;
+                let highlight_gain = if highlights >= 0.0 { 1.50 } else { 0.88 };
+                let gain = 2.0_f32.powf(
+                    shadows * shadow_mask * shadow_gain
+                        + highlights * highlight_mask * highlight_gain,
+                );
                 for channel in rgb.iter_mut() {
-                    *channel *= ratio;
+                    *channel *= gain;
+                }
+            }
+        }
+
+        // Stage B1: PV2012 Blacks endpoint mapping (adaptive + RGB-coupled).
+        if blacks != 0.0 {
+            let p_lo = if blacks < 0.0 {
+                if shadows != 0.0 || highlights != 0.0 {
+                    estimate_perceptual_percentiles(&linear, cancelled)?
+                        .0
+                        .min(p_lo_scene)
+                } else {
+                    p_lo_scene
+                }
+            } else {
+                0.04
+            };
+            let floor_excess = (p_lo - 0.085).max(0.0);
+            let base_scale = (-blacks) * 0.125;
+            let haze_scale = (-blacks) * (0.90 * floor_excess);
+            for (index, rgb) in linear.iter_mut().enumerate() {
+                if index % 16_384 == 0 {
+                    check(cancelled)?;
+                }
+                let raw_luma = luminance(*rgb);
+                if !raw_luma.is_finite() || raw_luma <= 1e-6 {
+                    continue;
+                }
+                if blacks < 0.0 {
+                    let luma_out =
+                        shift_black_point_display_linear(raw_luma, base_scale, haze_scale);
+                    let ratio = luma_out / raw_luma;
+                    for channel in rgb.iter_mut() {
+                        let per_ch =
+                            shift_black_point_display_linear(*channel, base_scale, haze_scale);
+                        let luma_scaled = (*channel * ratio).max(0.0);
+                        *channel = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                    }
+                } else {
+                    let p = raw_luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
+                    let gain = 2.0_f32.powf(blacks * (1.0 - p).powi(4) * 0.75);
+                    for channel in rgb.iter_mut() {
+                        *channel *= gain;
+                    }
                 }
             }
         }
 
         let p_hi = if whites > 0.0 {
-            estimate_upper_perceptual(&linear, cancelled)?.max(p_hi_scene)
+            estimate_perceptual_percentiles(&linear, cancelled)?
+                .1
+                .max(p_hi_scene)
         } else {
             0.85
         };
         let headroom = (0.90 - p_hi).max(0.0);
         let white_adapt = (headroom / 0.55).clamp(0.0, 1.0);
         let has_post_tonal = whites != 0.0 || contrast != 0.0;
+        let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
 
         for (index, (pixel, mut rgb)) in image.pixels_mut().zip(linear).enumerate() {
             if index % 16_384 == 0 {
@@ -295,25 +333,49 @@ impl DevelopAction for Global<'_> {
             if has_post_tonal {
                 let raw_luma = luminance(rgb);
                 if raw_luma.is_finite() && raw_luma > 1e-6 {
-                    let mut luma = raw_luma;
                     if whites > 0.0 {
-                        let p_w = luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
+                        let p_w = raw_luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
                         let eff_p = (p_w / p_hi).clamp(0.0, 1.15);
                         let white_mask =
-                            p_w.powi(2) * (1.0 - white_adapt) + eff_p.powi(3) * white_adapt;
-                        let white_gain = 1.25 + 1.50 * headroom;
-                        luma *= 2.0_f32.powf(whites * white_mask * white_gain);
+                            p_w.powf(1.65) * (1.0 - white_adapt) + eff_p.powi(2) * white_adapt;
+                        let white_gain = 1.35 + 1.65 * headroom;
+                        let gain = 2.0_f32.powf(whites * white_mask * white_gain);
+                        for channel in &mut rgb {
+                            *channel *= gain;
+                        }
                     } else if whites < 0.0 {
-                        let p_w = luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
-                        luma *= 2.0_f32.powf(whites * p_w.powi(2) * 1.10);
+                        let p_w = raw_luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
+                        let gain = 2.0_f32.powf(whites * p_w.powi(2) * 0.90);
+                        for channel in &mut rgb {
+                            *channel *= gain;
+                        }
                     }
                     if contrast != 0.0 {
-                        let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
-                        luma = 0.18 * (luma / 0.18).max(1e-6).powf(contrast_gamma);
-                    }
-                    let ratio = luma.max(0.0) / raw_luma;
-                    for channel in &mut rgb {
-                        *channel *= ratio;
+                        let luma_in = luminance(rgb);
+                        if luma_in.is_finite() && luma_in > 1e-6 {
+                            let luma_target =
+                                0.18 * (luma_in / 0.18).max(1e-6).powf(contrast_gamma);
+                            let ratio = luma_target / luma_in;
+                            let mut blended = [0.0_f32; 3];
+                            for c in 0..3 {
+                                let per_ch = if rgb[c] > 1e-6 {
+                                    0.18 * (rgb[c] / 0.18).powf(contrast_gamma)
+                                } else {
+                                    0.0
+                                };
+                                let luma_scaled = (rgb[c] * ratio).max(0.0);
+                                blended[c] = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                            }
+                            let blended_luma = luminance(blended);
+                            if blended_luma > 1e-6 {
+                                let norm = luma_target / blended_luma;
+                                for c in 0..3 {
+                                    rgb[c] = blended[c] * norm;
+                                }
+                            } else {
+                                rgb = [0.0; 3];
+                            }
+                        }
                     }
                 }
             }
@@ -353,10 +415,10 @@ impl DevelopAction for Global<'_> {
     }
 }
 
-fn estimate_upper_perceptual(
+fn estimate_perceptual_percentiles(
     linear: &[[f32; 3]],
     cancelled: &AtomicBool,
-) -> image::ImageResult<f32> {
+) -> image::ImageResult<(f32, f32)> {
     const BINS: usize = 1024;
     let mut hist = [0_u32; BINS];
     let mut total = 0_u64;
@@ -374,17 +436,40 @@ fn estimate_upper_perceptual(
         total += 1;
     }
     if total == 0 {
-        return Ok(0.85);
+        return Ok((0.04, 0.85));
     }
-    let target = (total as f64 * 0.99).ceil() as u64;
+    let lo_target = (total as f64 * 0.01).ceil() as u64;
+    let hi_target = (total as f64 * 0.99).ceil() as u64;
     let mut acc = 0_u64;
+    let mut p_lo = 0.04_f32;
+    let mut found_lo = false;
+    let mut p_hi = 0.90_f32;
     for (bin, &count) in hist.iter().enumerate() {
         acc += count as u64;
-        if acc >= target {
-            return Ok((bin as f32 / (BINS - 1) as f32).clamp(0.28, 0.90));
+        if !found_lo && acc >= lo_target {
+            p_lo = (bin as f32 / (BINS - 1) as f32).clamp(0.02, 0.40);
+            found_lo = true;
+        }
+        if acc >= hi_target {
+            p_hi = (bin as f32 / (BINS - 1) as f32).clamp(0.28, 0.90);
+            break;
         }
     }
-    Ok(0.90)
+    Ok((p_lo, p_hi))
+}
+
+#[inline]
+fn shift_black_point_display_linear(value: f32, base_scale: f32, haze_scale: f32) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    if value >= 1.0 {
+        return value;
+    }
+    let p = value.powf(1.0 / 2.2);
+    let one_minus_p = 1.0 - p;
+    let shift = base_scale * one_minus_p.powi(3) + haze_scale * one_minus_p.powi(2);
+    (p - shift).max(0.0).powf(2.2)
 }
 
 fn eval_srgb_curve_linear(curve: &[[f32; 2]], linear: f32) -> f32 {
@@ -422,9 +507,9 @@ fn incremental_white_balance(wb: WhiteBalanceIncrement) -> [f32; 3] {
     }
     let temperature = (wb.temperature / 100.0).clamp(-1.0, 1.0);
     let tint = (wb.tint / 100.0).clamp(-1.0, 1.0);
-    let r = 2.0_f32.powf(temperature * 2.75 + tint * 0.22);
-    let g = 2.0_f32.powf(-tint * 0.45);
-    let b = 2.0_f32.powf(-temperature * 2.75 + tint * 0.22);
+    let r = 2.0_f32.powf(temperature * 2.20 + tint * 0.45);
+    let g = 2.0_f32.powf(-tint * 0.95);
+    let b = 2.0_f32.powf(-temperature * 2.20 + tint * 0.45);
     let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(1e-6);
     [r / luma, g / luma, b / luma]
 }

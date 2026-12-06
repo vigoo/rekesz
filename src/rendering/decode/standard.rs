@@ -32,8 +32,12 @@ pub(super) fn decode(
     check_cancelled(cancelled)?;
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
+    let icc_profile = decoder.icc_profile().ok().flatten();
     let mut image = DynamicImage::from_decoder(decoder)?;
     check_cancelled(cancelled)?;
+    if let Some(icc) = icc_profile.as_deref() {
+        convert_icc_to_srgb(&mut image, icc, cancelled)?;
+    }
     image.apply_orientation(orientation);
     Ok(DecodedSource {
         source_dimensions: (image.width(), image.height()),
@@ -142,6 +146,8 @@ fn decode_scaled_jpeg(
     let pixels = decoder
         .decode()
         .map_err(|error| ScaledJpegError::Fatal(decoding_error(error.to_string())))?;
+    // Read ICC after `decode()` so APP2 markers placed after SOF are captured.
+    let icc_profile = decoder.icc_profile();
     let info = decoder.info().ok_or_else(|| {
         ScaledJpegError::Fatal(decoding_error(
             "decoded JPEG dimensions are unavailable".into(),
@@ -163,6 +169,9 @@ fn decode_scaled_jpeg(
         _ => return Err(ScaledJpegError::Fallback),
     };
     check_cancelled(cancelled).map_err(ScaledJpegError::Fatal)?;
+    if let Some(icc) = icc_profile.as_deref() {
+        convert_icc_to_srgb(&mut image, icc, cancelled).map_err(ScaledJpegError::Fatal)?;
+    }
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
@@ -186,6 +195,121 @@ fn decode_scaled_jpeg(
     })
 }
 
+const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn convert_icc_to_srgb(
+    image: &mut DynamicImage,
+    icc_bytes: &[u8],
+    cancelled: &AtomicBool,
+) -> image::ImageResult<()> {
+    if icc_bytes.is_empty() || icc_bytes.len() > MAX_ICC_PROFILE_BYTES {
+        return Ok(());
+    }
+    let Ok(source) = moxcms::ColorProfile::new_from_slice(icc_bytes) else {
+        return Ok(());
+    };
+    // Only apply RGB profiles to RGB/RGBA buffers; moxcms accepts `Layout::Rgba`
+    // for CMYK/4CLR profiles and `Layout::Rgb` for Lab/XYZ/YCbCr, which would
+    // corrupt pixels and clobber alpha if mismatched.
+    if source.color_space != moxcms::DataColorSpace::Rgb {
+        return Ok(());
+    }
+    let destination = moxcms::ColorProfile::new_srgb();
+    let options = moxcms::TransformOptions::default();
+    match image {
+        DynamicImage::ImageRgb8(buf) => {
+            if buf.width() == 0 || buf.height() == 0 {
+                return Ok(());
+            }
+            let Ok(transform) = source.create_transform_8bit(
+                moxcms::Layout::Rgb,
+                &destination,
+                moxcms::Layout::Rgb,
+                options,
+            ) else {
+                return Ok(());
+            };
+            let stride = (buf.width() as usize).saturating_mul(3);
+            let mut row_src = vec![0_u8; stride];
+            for (row_idx, row) in buf.as_mut().chunks_exact_mut(stride).enumerate() {
+                if row_idx % 16 == 0 {
+                    check_cancelled(cancelled)?;
+                }
+                row_src.copy_from_slice(row);
+                let _ = transform.transform(&row_src, row);
+            }
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            if buf.width() == 0 || buf.height() == 0 {
+                return Ok(());
+            }
+            let Ok(transform) = source.create_transform_8bit(
+                moxcms::Layout::Rgba,
+                &destination,
+                moxcms::Layout::Rgba,
+                options,
+            ) else {
+                return Ok(());
+            };
+            let stride = (buf.width() as usize).saturating_mul(4);
+            let mut row_src = vec![0_u8; stride];
+            for (row_idx, row) in buf.as_mut().chunks_exact_mut(stride).enumerate() {
+                if row_idx % 16 == 0 {
+                    check_cancelled(cancelled)?;
+                }
+                row_src.copy_from_slice(row);
+                let _ = transform.transform(&row_src, row);
+            }
+        }
+        DynamicImage::ImageRgb16(buf) => {
+            if buf.width() == 0 || buf.height() == 0 {
+                return Ok(());
+            }
+            let Ok(transform) = source.create_transform_16bit(
+                moxcms::Layout::Rgb,
+                &destination,
+                moxcms::Layout::Rgb,
+                options,
+            ) else {
+                return Ok(());
+            };
+            let stride = (buf.width() as usize).saturating_mul(3);
+            let mut row_src = vec![0_u16; stride];
+            for (row_idx, row) in buf.as_mut().chunks_exact_mut(stride).enumerate() {
+                if row_idx % 16 == 0 {
+                    check_cancelled(cancelled)?;
+                }
+                row_src.copy_from_slice(row);
+                let _ = transform.transform(&row_src, row);
+            }
+        }
+        DynamicImage::ImageRgba16(buf) => {
+            if buf.width() == 0 || buf.height() == 0 {
+                return Ok(());
+            }
+            let Ok(transform) = source.create_transform_16bit(
+                moxcms::Layout::Rgba,
+                &destination,
+                moxcms::Layout::Rgba,
+                options,
+            ) else {
+                return Ok(());
+            };
+            let stride = (buf.width() as usize).saturating_mul(4);
+            let mut row_src = vec![0_u16; stride];
+            for (row_idx, row) in buf.as_mut().chunks_exact_mut(stride).enumerate() {
+                if row_idx % 16 == 0 {
+                    check_cancelled(cancelled)?;
+                }
+                row_src.copy_from_slice(row);
+                let _ = transform.transform(&row_src, row);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn exif_orientation(value: u32) -> Option<image::metadata::Orientation> {
     use image::metadata::Orientation;
     Some(match value {
@@ -199,4 +323,66 @@ fn exif_orientation(value: u32) -> Option<image::metadata::Orientation> {
         8 => Orientation::Rotate270,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use image::{DynamicImage, ImageBuffer, Rgb, Rgba};
+    use test_r::test;
+
+    use super::convert_icc_to_srgb;
+
+    #[test]
+    fn convert_icc_to_srgb_maps_display_p3_into_srgb_and_preserves_srgb() {
+        let p3_bytes = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let srgb_bytes = moxcms::ColorProfile::new_srgb().encode().unwrap();
+
+        // A saturated green in Display P3 [80, 210, 60] maps to a more vivid
+        // sRGB green (lower red / higher chroma) than treating it as sRGB.
+        let mut p3_img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([80, 210, 60])));
+        convert_icc_to_srgb(&mut p3_img, &p3_bytes, &AtomicBool::new(false)).unwrap();
+        let p3_px = p3_img.to_rgb8().get_pixel(0, 0).0;
+        assert!(
+            p3_px[0] < 70 && p3_px[1] >= 205,
+            "Display P3 green did not widen into sRGB: {p3_px:?}"
+        );
+
+        let mut srgb_img =
+            DynamicImage::ImageRgba8(ImageBuffer::from_pixel(4, 4, Rgba([120, 140, 160, 200])));
+        convert_icc_to_srgb(&mut srgb_img, &srgb_bytes, &AtomicBool::new(false)).unwrap();
+        let srgb_px = srgb_img.to_rgba8().get_pixel(0, 0).0;
+        assert!((i16::from(srgb_px[0]) - 120).abs() <= 1);
+        assert!((i16::from(srgb_px[1]) - 140).abs() <= 1);
+        assert!((i16::from(srgb_px[2]) - 160).abs() <= 1);
+        assert_eq!(srgb_px[3], 200);
+    }
+
+    #[test]
+    fn convert_icc_to_srgb_ignores_malformed_profile_and_observes_cancellation() {
+        let mut img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([50, 100, 150])));
+        convert_icc_to_srgb(&mut img, b"not-a-valid-icc", &AtomicBool::new(false)).unwrap();
+        assert_eq!(img.to_rgb8().get_pixel(0, 0).0, [50, 100, 150]);
+
+        let p3_bytes = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        assert!(convert_icc_to_srgb(&mut img, &p3_bytes, &AtomicBool::new(true)).is_err());
+
+        let mut empty = DynamicImage::ImageRgb8(ImageBuffer::new(0, 0));
+        convert_icc_to_srgb(&mut empty, &p3_bytes, &AtomicBool::new(false)).unwrap();
+
+        // A non-RGB ICC profile (e.g. Lab, which moxcms accepts for Layout::Rgb/Rgba)
+        // must be ignored rather than corrupting RGB/RGBA channels.
+        let lab_bytes = moxcms::ColorProfile::new_lab().encode().unwrap();
+        assert_eq!(
+            moxcms::ColorProfile::new_from_slice(&lab_bytes)
+                .unwrap()
+                .color_space,
+            moxcms::DataColorSpace::Lab
+        );
+        let mut rgba =
+            DynamicImage::ImageRgba8(ImageBuffer::from_pixel(4, 4, Rgba([80, 120, 160, 210])));
+        convert_icc_to_srgb(&mut rgba, &lab_bytes, &AtomicBool::new(false)).unwrap();
+        assert_eq!(rgba.to_rgba8().get_pixel(0, 0).0, [80, 120, 160, 210]);
+    }
 }

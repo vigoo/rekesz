@@ -15,9 +15,9 @@ use crate::rendering::filters::{box_min, guided_smooth, scaled_radius};
 /// distinct from Texture's fine band.
 const CLARITY_RADIUS: f32 = 24.0;
 const CLARITY_EPSILON: f32 = 0.25;
-const CLARITY_POSITIVE_GAIN: f32 = 1.8;
+const CLARITY_POSITIVE_GAIN: f32 = 1.35;
 const CLARITY_SHAPE_SIGMA_POSITIVE: f32 = 0.8;
-const CLARITY_SHAPE_SIGMA_NEGATIVE: f32 = 1.5;
+const CLARITY_SHAPE_SIGMA_NEGATIVE: f32 = 1.15;
 const CLARITY_NOISE_GATE_HIGH: f32 = 0.03;
 const CLARITY_HIGHLIGHT_PROTECT_LOW: f32 = 0.85;
 const CLARITY_HIGHLIGHT_PROTECT_HIGH: f32 = 0.98;
@@ -46,8 +46,9 @@ const DEHAZE_RATIO_EPSILON: f32 = 0.05;
 /// floor in perceptual (gamma-compressed) space. Operating in perceptual space
 /// prevents RAW highlight headroom (> 1.0) from dwarfing the atmospheric veil
 /// while one scalar transmission across RGB eliminates neon hue artifacts.
-const DEHAZE_OMEGA: f32 = 0.90;
-const DEHAZE_MIN_TRANSMISSION: f32 = 0.34;
+const DEHAZE_OMEGA_MIN: f32 = 0.72;
+const DEHAZE_OMEGA_HAZY_BOOST: f32 = 0.22;
+const DEHAZE_MIN_TRANSMISSION: f32 = 0.38;
 const DEHAZE_GAMMA: f32 = 2.2;
 /// Adding haze weights the mix toward the atmospheric light with a gentle
 /// convex curve in perceptual space so small negative amounts stay subtle.
@@ -66,8 +67,18 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     }
 }
 
+fn finite_nonneg(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn luminance(pixel: [f32; 3]) -> f32 {
-    0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]
+    0.2126 * finite_nonneg(pixel[0])
+        + 0.7152 * finite_nonneg(pixel[1])
+        + 0.0722 * finite_nonneg(pixel[2])
 }
 
 fn smoothstep(low: f32, high: f32, value: f32) -> f32 {
@@ -263,9 +274,9 @@ pub fn apply_dehaze(
             check_cancelled(cancelled)?;
         }
         let p = [
-            pixel[0].clamp(0.0, 1.0).powf(inv_gamma),
-            pixel[1].clamp(0.0, 1.0).powf(inv_gamma),
-            pixel[2].clamp(0.0, 1.0).powf(inv_gamma),
+            finite_nonneg(pixel[0]).min(1.0).powf(inv_gamma),
+            finite_nonneg(pixel[1]).min(1.0).powf(inv_gamma),
+            finite_nonneg(pixel[2]).min(1.0).powf(inv_gamma),
         ];
         dark_channel.push(p[0].min(p[1]).min(p[2]));
         perc_pixels.push(p);
@@ -327,17 +338,19 @@ fn remove_haze(
     // removal; genuinely fog-veiled scenes have a high global dark-channel
     // floor and receive stronger, crisp haze clearing.
     let veil_floor = estimate_veil_floor(haziness, cancelled)?;
-    let exponent = 1.35 + (veil_floor * 2.5).min(1.0) * 0.90;
+    let veil_factor = (veil_floor * 2.5).min(1.0);
+    let exponent = 1.35 + veil_factor * 0.90;
     let effective_strength = 1.0 - (1.0 - strength).powf(exponent);
+    let omega = DEHAZE_OMEGA_MIN + DEHAZE_OMEGA_HAZY_BOOST * veil_factor;
 
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
         let perc = [
-            pixel[0].max(0.0).powf(inv_gamma),
-            pixel[1].max(0.0).powf(inv_gamma),
-            pixel[2].max(0.0).powf(inv_gamma),
+            finite_nonneg(pixel[0]).powf(inv_gamma),
+            finite_nonneg(pixel[1]).powf(inv_gamma),
+            finite_nonneg(pixel[2]).powf(inv_gamma),
         ];
         // Smoothly fade dehaze toward identity only for pixels at or above
         // the veiling light so hazy skies (< A) dehaze cleanly while bright
@@ -351,7 +364,7 @@ fn remove_haze(
         }
 
         let h = haziness[index].clamp(0.0, 1.0);
-        let t_raw = (1.0 - effective_strength * DEHAZE_OMEGA * h).max(DEHAZE_MIN_TRANSMISSION);
+        let t_raw = (1.0 - effective_strength * omega * h).max(DEHAZE_MIN_TRANSMISSION);
         let t = 1.0 - (1.0 - t_raw) * glint_fade;
 
         // Invert atmospheric scattering in perceptual luminance + gamut-safe
@@ -365,7 +378,7 @@ fn remove_haze(
         // Saturating chroma gain: preserves rich dehaze color at moderate
         // strengths while preventing runaway neon saturation at extreme
         // Dehaze (+80..+100).
-        let raw_chroma_gain = 1.0 + (1.50 * excess) / (1.0 + 1.45 * excess);
+        let raw_chroma_gain = 1.0 + (1.15 * excess) / (1.0 + 1.50 * excess);
         let min_p = perc[0].min(perc[1]).min(perc[2]);
         let chroma_gain = if p_luma - min_p > 1e-4 {
             let gamut_limit = (p_luma_rec / (p_luma - min_p)).max(0.0);
@@ -405,7 +418,7 @@ fn add_haze(
         let depth = DEHAZE_ADD_MIN_DEPTH + (1.0 - DEHAZE_ADD_MIN_DEPTH) * h;
         let mix = (curved * DEHAZE_ADD_MAX_STRENGTH * depth).min(0.75);
         for channel in pixel.iter_mut() {
-            let p = channel.max(0.0).powf(inv_gamma);
+            let p = finite_nonneg(*channel).powf(inv_gamma);
             let target = p * (1.0 - mix) + a_luma * mix;
             *channel = target.max(0.0).powf(DEHAZE_GAMMA);
         }

@@ -29,6 +29,7 @@ pub(super) use homography::Homography;
 pub(super) use lens_distortion::LensDistortion;
 pub(super) use monochrome::Monochrome;
 pub(super) use parametric_curve::ParametricCurve;
+pub(in crate::rendering) use parametric_curve::{build_parametric_lut, sample_parametric_lut};
 pub(super) use presence::Presence;
 pub(super) use vignette::Vignette;
 

@@ -606,3 +606,131 @@ fn vignette_roundness_feather_small_dimensions_and_nan_safety() {
     .unwrap();
     assert_eq!(nan_img.get_pixel(0, 0)[0], 150);
 }
+
+#[test]
+fn non_raw_detail_guided_nr_preserves_edges_and_observes_cancellation() {
+    let mut source = RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            let base: i16 = if x < 16 { 60 } else { 180 };
+            let grain: i16 = if (x + y) % 2 == 0 { 6 } else { -6 };
+            let v = (base + grain).clamp(0, 255) as u8;
+            source.put_pixel(x, y, Rgba([v, v, v, 255]));
+        }
+    }
+    let detail = Detail {
+        parameters: crate::catalog::DetailRecipe {
+            luminance_noise_reduction: 80.0,
+            luminance_detail: 50.0,
+            color_noise_reduction: 25.0,
+            ..Default::default()
+        },
+    };
+    let mut denoised = source.clone();
+    detail
+        .apply(&mut denoised, &AtomicBool::new(false))
+        .unwrap();
+    let before_grain =
+        (i16::from(source.get_pixel(4, 8)[0]) - i16::from(source.get_pixel(5, 8)[0])).abs();
+    let after_grain =
+        (i16::from(denoised.get_pixel(4, 8)[0]) - i16::from(denoised.get_pixel(5, 8)[0])).abs();
+    assert!(
+        after_grain <= before_grain / 2,
+        "flat grain not smoothed: before={before_grain}, after={after_grain}"
+    );
+    let edge_before =
+        (i16::from(source.get_pixel(16, 16)[0]) - i16::from(source.get_pixel(15, 16)[0])).abs();
+    let edge_after =
+        (i16::from(denoised.get_pixel(16, 16)[0]) - i16::from(denoised.get_pixel(15, 16)[0])).abs();
+    assert!(
+        edge_after > edge_before * 3 / 4,
+        "step edge over-smoothed: before={edge_before}, after={edge_after}"
+    );
+    assert!(detail.apply(&mut source, &AtomicBool::new(true)).is_err());
+}
+
+#[test]
+fn non_raw_clarity_delegates_to_shared_presence_core_and_handles_edge_cases() {
+    let mut empty = RgbaImage::new(0, 0);
+    Clarity { amount: 50.0 }
+        .apply(&mut empty, &AtomicBool::new(false))
+        .unwrap();
+
+    let mut nan_img = RgbaImage::from_pixel(4, 4, Rgba([100, 120, 140, 255]));
+    Clarity { amount: f32::NAN }
+        .apply(&mut nan_img, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(nan_img.get_pixel(0, 0).0, [100, 120, 140, 255]);
+
+    assert!(
+        Clarity { amount: 50.0 }
+            .apply(&mut nan_img, &AtomicBool::new(true))
+            .is_err()
+    );
+}
+
+#[test]
+fn parametric_lut_stays_monotonic_and_endpoint_pinned_under_extreme_opposing_controls() {
+    let lut = build_parametric_lut([100.0, -100.0, 100.0, -100.0]);
+    assert_eq!(lut[0], 0.0);
+    assert_eq!(lut[255], 1.0);
+    for i in 1..256 {
+        assert!(lut[i] >= lut[i - 1], "non-monotonic LUT at {i}");
+    }
+    let identity = build_parametric_lut([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]);
+    for (i, &val) in identity.iter().enumerate() {
+        assert!((val - i as f32 / 255.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn non_raw_highlights_and_rgb_contrast_behave_physically() {
+    // Clipped white sky + midtone under Highlights=-100 + Exposure=+0.5 stays bright white.
+    let mut img = RgbaImage::new(4, 2);
+    for x in 0..4 {
+        img.put_pixel(x, 0, Rgba([255, 255, 255, 255]));
+        img.put_pixel(x, 1, Rgba([180, 140, 50, 255]));
+    }
+    let recipe = DevelopRecipe {
+        exposure_ev: Some(0.5),
+        highlights: Some(-100.0),
+        whites: Some(30.0),
+        contrast: Some(50.0),
+        ..Default::default()
+    };
+    let (out, _, _) = apply(
+        &DynamicImage::ImageRgba8(img),
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rgba = out.to_rgba8();
+    assert!(
+        rgba.get_pixel(0, 0)[0] >= 245,
+        "clipped white sky darkened excessively: {:?}",
+        rgba.get_pixel(0, 0)
+    );
+    // Warm golden midtone retains R > G > B ordering.
+    let gold = rgba.get_pixel(0, 1);
+    assert!(gold[0] > gold[1] && gold[1] > gold[2], "{gold:?}");
+}
+
+#[test]
+fn non_raw_detail_handles_nan_sharpen_parameters_without_blackout() {
+    let mut img = RgbaImage::from_pixel(8, 8, Rgba([120, 140, 160, 255]));
+    Detail {
+        parameters: crate::catalog::DetailRecipe {
+            sharpening: 50.0,
+            sharpen_radius: f32::NAN,
+            sharpen_detail: f32::NAN,
+            edge_masking: f32::NAN,
+            luminance_noise_reduction: 15.0,
+            luminance_contrast: 100.0,
+            ..Default::default()
+        },
+    }
+    .apply(&mut img, &AtomicBool::new(false))
+    .unwrap();
+    let px = img.get_pixel(4, 4).0;
+    assert_eq!(px, [120, 140, 160, 255]);
+}

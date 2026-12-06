@@ -50,38 +50,224 @@ fn apply_detail_controls(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     if let Some(detail) = recipe.detail {
-        let radius = detail
-            .sharpen_radius
-            .round()
-            .max(1.0 + detail.color_smoothness / 100.0)
-            .clamp(1.0, 3.0) as u32;
-        let low = blur(pixels, width, height, radius, cancelled)?;
-        let luma_mix =
-            detail.luminance_noise_reduction / 100.0 * (1.0 - detail.luminance_detail / 200.0);
-        let color_mix =
-            detail.color_noise_reduction / 100.0 * (0.5 + detail.color_smoothness / 200.0);
-        let sharpen = detail.sharpening / 100.0 * (0.5 + detail.sharpen_detail / 100.0);
-        let threshold = detail.edge_masking / 100.0 * 0.1;
-        for (index, (pixel, low)) in pixels.iter_mut().zip(low).enumerate() {
-            if index % 4096 == 0 {
-                check_cancelled(cancelled)?;
+        let w = width as usize;
+        let h = height as usize;
+        if w > 1 && h > 1 && pixels.len() == w.saturating_mul(h) {
+            let luma_nr = if detail.luminance_noise_reduction.is_finite() {
+                (detail.luminance_noise_reduction / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let color_nr = if detail.color_noise_reduction.is_finite() {
+                (detail.color_noise_reduction / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let luma_detail = if detail.luminance_detail.is_finite() {
+                (detail.luminance_detail / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let luma_contrast = if detail.luminance_contrast.is_finite() {
+                (detail.luminance_contrast / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let color_smoothness = if detail.color_smoothness.is_finite() {
+                (detail.color_smoothness / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+
+            // Edge-preserving guided-filter denoising in perceptual tone space:
+            // operating on `(v / (1 + v))^(1/2.2)` denoises dark high-ISO shadow
+            // grain uniformly with midtones while preserving crisp edges.
+            if luma_nr > 0.0 || color_nr > 0.0 {
+                let inv_gamma = 1.0 / 2.2;
+                let mut p_luma = Vec::with_capacity(pixels.len());
+                let mut p_r = if color_nr > 0.0 {
+                    Vec::with_capacity(pixels.len())
+                } else {
+                    Vec::new()
+                };
+                let mut p_g = if color_nr > 0.0 {
+                    Vec::with_capacity(pixels.len())
+                } else {
+                    Vec::new()
+                };
+                let mut p_b = if color_nr > 0.0 {
+                    Vec::with_capacity(pixels.len())
+                } else {
+                    Vec::new()
+                };
+                for (index, pixel) in pixels.iter().enumerate() {
+                    if index % 16_384 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
+                    let r = if pixel[0].is_finite() {
+                        pixel[0].clamp(0.0, 8.0)
+                    } else {
+                        0.0
+                    };
+                    let g = if pixel[1].is_finite() {
+                        pixel[1].clamp(0.0, 8.0)
+                    } else {
+                        0.0
+                    };
+                    let b = if pixel[2].is_finite() {
+                        pixel[2].clamp(0.0, 8.0)
+                    } else {
+                        0.0
+                    };
+                    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
+                    let pl = (lum / (1.0 + lum)).powf(inv_gamma);
+                    p_luma.push(pl);
+                    if color_nr > 0.0 {
+                        p_r.push((r / (1.0 + r)).powf(inv_gamma) - pl);
+                        p_g.push((g / (1.0 + g)).powf(inv_gamma) - pl);
+                        p_b.push((b / (1.0 + b)).powf(inv_gamma) - pl);
+                    }
+                }
+
+                // Blend each guided-filter plane in-place and immediately drop
+                // the temporary smoothed buffer to bound peak scratch memory.
+                let luma_mix = (luma_nr * 0.90).clamp(0.0, 0.92);
+                let effective_luma_mix = luma_mix * (1.0 - 0.35 * luma_contrast);
+                if luma_nr > 0.0 {
+                    let radius = 1.0 + 1.8 * luma_nr;
+                    let eps = (0.00015 + 0.0022 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
+                    let smooth = crate::rendering::filters::guided_smooth(
+                        &p_luma, w, h, radius, eps, cancelled,
+                    )?;
+                    for (index, (pl, sl)) in p_luma.iter_mut().zip(smooth).enumerate() {
+                        if index % 16_384 == 0 {
+                            check_cancelled(cancelled)?;
+                        }
+                        *pl = (*pl * (1.0 - effective_luma_mix) + sl * effective_luma_mix)
+                            .clamp(0.0, 0.95);
+                    }
+                }
+
+                let color_mix = (color_nr * (0.75 + 0.25 * color_smoothness)).clamp(0.0, 1.0);
+                if color_nr > 0.0 {
+                    let c_radius = 2.0 + 4.0 * color_nr * (0.5 + 0.5 * color_smoothness);
+                    let c_eps = 0.012;
+                    for plane in [&mut p_r, &mut p_g, &mut p_b] {
+                        let smooth = crate::rendering::filters::guided_smooth(
+                            plane, w, h, c_radius, c_eps, cancelled,
+                        )?;
+                        for (index, (ch, sc)) in plane.iter_mut().zip(smooth).enumerate() {
+                            if index % 16_384 == 0 {
+                                check_cancelled(cancelled)?;
+                            }
+                            *ch = *ch * (1.0 - color_mix) + sc * color_mix;
+                        }
+                    }
+                }
+
+                for (index, pixel) in pixels.iter_mut().enumerate() {
+                    if index % 16_384 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
+                    if !pixel[0].is_finite() || !pixel[1].is_finite() || !pixel[2].is_finite() {
+                        continue;
+                    }
+                    let peak = pixel[0].max(pixel[1]).max(pixel[2]).max(0.0);
+                    // Smooth pixel-level fade across HDR highlights [2.0, 4.0]
+                    // avoids per-channel discontinuities and prevents the
+                    // `n / (1 - n)` inverse from blowing up near bright speculars.
+                    let hdr_fade = 1.0 - smoothstep(2.0, 4.0, peak);
+                    if hdr_fade <= 1e-5 {
+                        continue;
+                    }
+                    let pl_out = p_luma[index];
+                    let max_rec = (peak * 1.5).clamp(0.5, 6.0);
+                    if color_nr > 0.0 {
+                        for (channel, delta) in
+                            pixel.iter_mut().zip([p_r[index], p_g[index], p_b[index]])
+                        {
+                            let orig = channel.max(0.0);
+                            let pc = (pl_out + delta).clamp(0.0, 0.94);
+                            let nc = pc.powf(2.2);
+                            let rec = (nc / (1.0 - nc).max(1e-4)).min(max_rec);
+                            *channel = (orig * (1.0 - hdr_fade) + rec * hdr_fade).max(0.0);
+                        }
+                    } else if luma_nr > 0.0 {
+                        let lum_in =
+                            (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
+                        let n_out = pl_out.clamp(0.0, 0.94).powf(2.2);
+                        let lum_out = (n_out / (1.0 - n_out).max(1e-4)).min(max_rec);
+                        if lum_in > 1e-6 {
+                            let ratio = (lum_out / lum_in).clamp(0.0, 4.0);
+                            for channel in pixel.iter_mut() {
+                                let orig = channel.max(0.0);
+                                let rec = (orig * ratio).min(max_rec);
+                                *channel = (orig * (1.0 - hdr_fade) + rec * hdr_fade).max(0.0);
+                            }
+                        } else if lum_out > 1e-6 {
+                            let fill = lum_out * hdr_fade;
+                            *pixel = [fill, fill, fill];
+                        }
+                    }
+                }
             }
-            let luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
-            let low_luma = 0.2126 * low[0] + 0.7152 * low[1] + 0.0722 * low[2];
-            let output_luma = luma * (1.0 - luma_mix)
-                + low_luma * luma_mix
-                + (luma - low_luma) * detail.luminance_contrast / 100.0;
-            let edge = (luma - low_luma).abs();
-            let edge_mask = ((edge - threshold) / 0.1).clamp(0.0, 1.0);
-            for channel in 0..3 {
-                let chroma = pixel[channel] - luma;
-                let low_chroma = low[channel] - low_luma;
-                let output_chroma = chroma * (1.0 - color_mix)
-                    + low_chroma * color_mix
-                    + (chroma - low_chroma) * detail.color_detail / 400.0;
-                pixel[channel] = output_luma
-                    + output_chroma
-                    + (pixel[channel] - low[channel]) * sharpen * edge_mask;
+
+            // Resolution-scaled luminance sharpening after denoising, attenuated
+            // under heavy luminance NR so denoised grain is not re-amplified.
+            let sharpening = if detail.sharpening.is_finite() {
+                detail.sharpening.clamp(0.0, 150.0)
+            } else {
+                0.0
+            };
+            if sharpening > 0.0 {
+                let base_radius = if detail.sharpen_radius.is_finite() {
+                    detail.sharpen_radius.clamp(0.5, 3.0)
+                } else {
+                    1.0
+                };
+                let sharpen_detail = if detail.sharpen_detail.is_finite() {
+                    detail.sharpen_detail.clamp(0.0, 100.0)
+                } else {
+                    25.0
+                };
+                let edge_masking = if detail.edge_masking.is_finite() {
+                    detail.edge_masking.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let radius = crate::rendering::filters::scaled_radius(base_radius, w, h)
+                    .max(base_radius.round().clamp(1.0, 3.0) as usize);
+                let mut luma_plane = Vec::with_capacity(pixels.len());
+                for (index, p) in pixels.iter().enumerate() {
+                    if index % 16_384 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
+                    let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                    luma_plane.push(if lum.is_finite() { lum.max(0.0) } else { 0.0 });
+                }
+                let low_luma =
+                    crate::rendering::filters::box_blur(&luma_plane, w, h, radius, cancelled)?;
+                let nr_damp = 1.0 - 0.40 * luma_nr;
+                let sharpen =
+                    (sharpening / 100.0) * (0.5 + sharpen_detail / 200.0) * nr_damp * 0.65;
+                let threshold = edge_masking / 100.0 * 0.08;
+                for (index, ((pixel, &luma), low)) in
+                    pixels.iter_mut().zip(&luma_plane).zip(low_luma).enumerate()
+                {
+                    if index % 16_384 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
+                    if luma <= 1e-6 || !low.is_finite() {
+                        continue;
+                    }
+                    let diff = luma - low;
+                    let edge_mask = ((diff.abs() - threshold) / 0.06).clamp(0.0, 1.0);
+                    let target = (luma + diff * sharpen * edge_mask).max(0.0);
+                    let ratio = (target / luma).clamp(0.25, 3.0);
+                    for channel in pixel.iter_mut() {
+                        *channel *= ratio;
+                    }
+                }
             }
         }
     }
@@ -151,54 +337,7 @@ fn apply_detail_controls(
             *pixel = [gray; 3];
         }
     }
-    if let Some(controls) = recipe.parametric_curve {
-        for (index, pixel) in pixels.iter_mut().enumerate() {
-            if index % 4096 == 0 {
-                check_cancelled(cancelled)?;
-            }
-            let luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
-            let normalized = luma / (1.0 + luma.max(0.0));
-            let centers = [0.875_f32, 0.625, 0.375, 0.125];
-            let weights =
-                centers.map(|center| (-0.5 * ((normalized - center) / 0.25).powi(2)).exp());
-            let total = weights.iter().sum::<f32>().max(1e-6);
-            let stops = controls
-                .iter()
-                .zip(weights)
-                .map(|(value, weight)| value / 100.0 * weight)
-                .sum::<f32>()
-                / total;
-            let gain = 2.0_f32.powf(stops);
-            for channel in pixel.iter_mut() {
-                *channel *= gain;
-            }
-        }
-    }
     Ok(())
-}
-
-fn blur(
-    pixels: &[[f32; 3]],
-    width: u32,
-    height: u32,
-    radius: u32,
-    cancelled: &AtomicBool,
-) -> Result<Vec<[f32; 3]>, String> {
-    let w = width as usize;
-    let h = height as usize;
-    let r = radius as usize;
-    if w == 0 || h == 0 || pixels.len() != w.saturating_mul(h) {
-        return Ok(pixels.to_vec());
-    }
-    let mut output = vec![[0.0; 3]; pixels.len()];
-    for channel in 0..3 {
-        let plane: Vec<f32> = pixels.iter().map(|pixel| pixel[channel]).collect();
-        let blurred = crate::rendering::filters::box_blur(&plane, w, h, r, cancelled)?;
-        for (dst, value) in output.iter_mut().zip(blurred) {
-            dst[channel] = value;
-        }
-    }
-    Ok(output)
 }
 
 fn finite_slider(value: Option<f32>) -> f32 {
@@ -214,7 +353,10 @@ fn smoothstep(low: f32, high: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn estimate_upper_perceptual(pixels: &[[f32; 3]], cancelled: &AtomicBool) -> Result<f32, String> {
+fn estimate_perceptual_percentiles(
+    pixels: &[[f32; 3]],
+    cancelled: &AtomicBool,
+) -> Result<(f32, f32), String> {
     const BINS: usize = 1024;
     let mut hist = [0_u32; BINS];
     let mut total = 0_u64;
@@ -232,17 +374,46 @@ fn estimate_upper_perceptual(pixels: &[[f32; 3]], cancelled: &AtomicBool) -> Res
         total += 1;
     }
     if total == 0 {
-        return Ok(0.85);
+        return Ok((0.04, 0.85));
     }
-    let target = (total as f64 * 0.99).ceil() as u64;
+    let lo_target = (total as f64 * 0.01).ceil() as u64;
+    let hi_target = (total as f64 * 0.99).ceil() as u64;
     let mut acc = 0_u64;
+    let mut p_lo = 0.04_f32;
+    let mut found_lo = false;
+    let mut p_hi = 0.90_f32;
     for (bin, &count) in hist.iter().enumerate() {
         acc += count as u64;
-        if acc >= target {
-            return Ok((bin as f32 / (BINS - 1) as f32).clamp(0.28, 0.90));
+        if !found_lo && acc >= lo_target {
+            p_lo = (bin as f32 / (BINS - 1) as f32).clamp(0.02, 0.40);
+            found_lo = true;
+        }
+        if acc >= hi_target {
+            p_hi = (bin as f32 / (BINS - 1) as f32).clamp(0.28, 0.90);
+            break;
         }
     }
-    Ok(0.90)
+    Ok((p_lo, p_hi))
+}
+
+#[inline]
+fn shift_black_point_scene_linear(value: f32, base_scale: f32, haze_scale: f32) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    let p = (value / (1.0 + value)).powf(1.0 / 2.2);
+    if p >= 0.95 {
+        return value;
+    }
+    let one_minus_p = 1.0 - p;
+    let shift = base_scale * one_minus_p.powi(3) + haze_scale * one_minus_p.powi(2);
+    let p_out = (p - shift).max(0.0);
+    if p_out <= 1e-5 {
+        0.0
+    } else {
+        let n_out = p_out.powf(2.2);
+        n_out / (1.0 - n_out).max(1e-5)
+    }
 }
 
 fn apply_tonal_controls(
@@ -295,19 +466,15 @@ fn apply_tonal_controls(
     } else {
         None
     };
-    let p_hi_scene = if highlights > 0.0 || whites > 0.0 {
-        estimate_upper_perceptual(pixels, cancelled)?
+    let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || whites > 0.0 || blacks < 0.0 {
+        estimate_perceptual_percentiles(pixels, cancelled)?
     } else {
-        0.85
+        (0.04, 0.85)
     };
     let hi_scale = 0.45 + 0.55 * (p_hi_scene / 0.85).clamp(0.30, 1.0);
 
-    // Stage A + B1: PV2012 local Shadows & Highlights recovery followed by
-    // Blacks endpoint mapping. Running these before measuring the post-stage
-    // upper percentile ensures `Whites > 0` adapts cleanly to genuinely low-key
-    // scenes without double-boosting shadow-lifted midtones or undoing negative
-    // Highlights recovery on bright daylight photos.
-    if shadows != 0.0 || highlights != 0.0 || blacks != 0.0 {
+    // Stage A: PV2012 local Shadows & Highlights recovery.
+    if shadows != 0.0 || highlights != 0.0 {
         for (index, pixel) in pixels.iter_mut().enumerate() {
             if index % 4096 == 0 {
                 check_cancelled(cancelled)?;
@@ -319,8 +486,17 @@ fn apply_tonal_controls(
             let normalized = raw_luma / (1.0 + raw_luma);
             let perceptual = normalized.powf(1.0 / 2.2);
             let local_perceptual = if let Some(base) = base_log.as_ref() {
-                let ref_luma = 2.0_f32.powf(0.70 * base[index] + 0.30 * raw_luma.max(1e-4).log2());
-                (ref_luma / (1.0 + ref_luma)).powf(1.0 / 2.2)
+                let base_val = if base[index].is_finite() {
+                    base[index].clamp(-16.0, 32.0)
+                } else {
+                    raw_luma.max(1e-4).log2()
+                };
+                let ref_luma = 2.0_f32.powf(0.70 * base_val + 0.30 * raw_luma.max(1e-4).log2());
+                if ref_luma.is_finite() {
+                    (ref_luma / (1.0 + ref_luma)).powf(1.0 / 2.2)
+                } else {
+                    1.0
+                }
             } else {
                 perceptual
             };
@@ -336,35 +512,64 @@ fn apply_tonal_controls(
             };
             let shadow_gain = if shadows >= 0.0 { 2.65 } else { 1.45 };
             let highlight_gain = if highlights >= 0.0 { 2.10 } else { 1.25 };
-            let mut luma = raw_luma
-                * 2.0_f32.powf(
-                    shadows * shadow_mask * shadow_gain
-                        + highlights * highlight_mask * highlight_gain,
-                );
-            if blacks < 0.0 {
-                let p = (luma / (1.0 + luma)).powf(1.0 / 2.2);
-                if p < 0.95 {
-                    let p_out = (p - (-blacks) * 0.10 * (1.0 - p).powi(3)).max(0.0);
-                    if p_out <= 1e-5 {
-                        luma = 0.0;
-                    } else {
-                        let n_out = p_out.powf(2.2);
-                        luma = n_out / (1.0 - n_out).max(1e-5);
-                    }
-                }
-            } else if blacks > 0.0 {
-                let p = (luma / (1.0 + luma)).powf(1.0 / 2.2);
-                luma *= 2.0_f32.powf(blacks * (1.0 - p).powi(3) * 1.15);
-            }
-            let ratio = luma.max(0.0) / raw_luma;
+            let gain = 2.0_f32.powf(
+                shadows * shadow_mask * shadow_gain + highlights * highlight_mask * highlight_gain,
+            );
             for channel in pixel.iter_mut() {
-                *channel *= ratio;
+                *channel *= gain;
+            }
+        }
+    }
+
+    // Stage B1: PV2012 Blacks endpoint mapping. Negative Blacks adapts gently
+    // to elevated hazy black floors (`p_lo`) and couples 55% per-channel RGB
+    // black subtraction with 45% luminance scaling so yellows/golds/reds deepen
+    // naturally under negative Blacks just like Lightroom Classic.
+    if blacks != 0.0 {
+        let p_lo = if blacks < 0.0 {
+            if shadows != 0.0 || highlights != 0.0 {
+                estimate_perceptual_percentiles(pixels, cancelled)?
+                    .0
+                    .min(p_lo_scene)
+            } else {
+                p_lo_scene
+            }
+        } else {
+            0.04
+        };
+        let floor_excess = (p_lo - 0.085).max(0.0);
+        let base_scale = (-blacks) * 0.125;
+        let haze_scale = (-blacks) * (0.90 * floor_excess);
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            if index % 4096 == 0 {
+                check_cancelled(cancelled)?;
+            }
+            let raw_luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+            if !raw_luma.is_finite() || raw_luma <= 1e-6 {
+                continue;
+            }
+            if blacks < 0.0 {
+                let luma_out = shift_black_point_scene_linear(raw_luma, base_scale, haze_scale);
+                let ratio = luma_out / raw_luma;
+                for channel in pixel.iter_mut() {
+                    let per_ch = shift_black_point_scene_linear(*channel, base_scale, haze_scale);
+                    let luma_scaled = (*channel * ratio).max(0.0);
+                    *channel = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                }
+            } else {
+                let p = (raw_luma / (1.0 + raw_luma)).powf(1.0 / 2.2);
+                let gain = 2.0_f32.powf(blacks * (1.0 - p).powi(4) * 0.75);
+                for channel in pixel.iter_mut() {
+                    *channel *= gain;
+                }
             }
         }
     }
 
     let p_hi = if whites > 0.0 {
-        estimate_upper_perceptual(pixels, cancelled)?.max(p_hi_scene)
+        estimate_perceptual_percentiles(pixels, cancelled)?
+            .1
+            .max(p_hi_scene)
     } else {
         0.85
     };
@@ -372,8 +577,10 @@ fn apply_tonal_controls(
     let white_adapt = (headroom / 0.55).clamp(0.0, 1.0);
 
     // Stage B2 + C + Tone curves: image-adaptive Whites endpoint stretch,
-    // Contrast around L*=50 pre-image (0.135), and RGB/master Tone Curves.
+    // luminance-invariant RGB-coupled Contrast around L*=50 pre-image (0.135),
+    // and RGB/master Tone Curves.
     let has_post_tonal = whites != 0.0 || contrast != 0.0;
+    let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 4096 == 0 {
             check_cancelled(cancelled)?;
@@ -381,35 +588,78 @@ fn apply_tonal_controls(
         if has_post_tonal {
             let raw_luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
             if raw_luma.is_finite() && raw_luma > 1e-6 {
-                let mut luma = raw_luma;
                 if whites > 0.0 {
-                    let p_w = (luma / (1.0 + luma)).powf(1.0 / 2.2);
+                    let p_w = (raw_luma / (1.0 + raw_luma)).powf(1.0 / 2.2);
                     let eff_p = (p_w / p_hi).clamp(0.0, 1.15);
                     let white_mask =
                         p_w.powi(2) * (1.0 - white_adapt) + eff_p.powi(3) * white_adapt;
                     let white_gain = 1.65 + 2.00 * headroom;
-                    luma *= 2.0_f32.powf(whites * white_mask * white_gain);
+                    let gain = 2.0_f32.powf(whites * white_mask * white_gain);
+                    for channel in pixel.iter_mut() {
+                        *channel *= gain;
+                    }
                 } else if whites < 0.0 {
-                    let p_w = (luma / (1.0 + luma)).powf(1.0 / 2.2);
-                    luma *= 2.0_f32.powf(whites * p_w.powi(2) * 1.10);
+                    let p_w = (raw_luma / (1.0 + raw_luma)).powf(1.0 / 2.2);
+                    let gain = 2.0_f32.powf(whites * p_w.powi(2) * 1.10);
+                    for channel in pixel.iter_mut() {
+                        *channel *= gain;
+                    }
                 }
                 if contrast != 0.0 {
-                    let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
-                    luma = 0.135 * (luma / 0.135).max(1e-6).powf(contrast_gamma);
-                }
-                let ratio = luma.max(0.0) / raw_luma;
-                for channel in pixel.iter_mut() {
-                    *channel *= ratio;
+                    let luma_in = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+                    if luma_in.is_finite() && luma_in > 1e-6 {
+                        let luma_target = 0.135 * (luma_in / 0.135).max(1e-6).powf(contrast_gamma);
+                        if luma_target.is_finite() {
+                            let ratio = luma_target / luma_in;
+                            // Blend 55% per-channel RGB power curve with 45%
+                            // luminance-scaled contrast, renormalized to
+                            // `luma_target` so saturation deepens naturally under
+                            // positive Contrast (Lightroom CurveRefineSaturation)
+                            // with zero luminance drift.
+                            let mut blended = [0.0_f32; 3];
+                            for c in 0..3 {
+                                let per_ch = if pixel[c].is_finite() && pixel[c] > 1e-6 {
+                                    0.135 * (pixel[c] / 0.135).powf(contrast_gamma)
+                                } else {
+                                    0.0
+                                };
+                                let luma_scaled = if pixel[c].is_finite() {
+                                    (pixel[c] * ratio).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                blended[c] = if per_ch.is_finite() {
+                                    (0.55 * per_ch + 0.45 * luma_scaled).max(0.0)
+                                } else {
+                                    luma_scaled
+                                };
+                            }
+                            let blended_luma =
+                                0.2126 * blended[0] + 0.7152 * blended[1] + 0.0722 * blended[2];
+                            if blended_luma.is_finite() && blended_luma > 1e-6 {
+                                let norm = luma_target / blended_luma;
+                                for c in 0..3 {
+                                    pixel[c] = blended[c] * norm;
+                                }
+                            } else {
+                                *pixel = [0.0; 3];
+                            }
+                        }
+                    }
                 }
             }
         }
         if let Some(curve) = &recipe.tone_curve {
             let before = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
-            if before > 1e-6 {
+            if before.is_finite() && before > 1e-6 {
                 let after = eval_srgb_curve_linear(curve, before);
                 let ratio = after.max(0.0) / before;
                 for channel in pixel.iter_mut() {
-                    *channel *= ratio;
+                    *channel = if channel.is_finite() {
+                        *channel * ratio
+                    } else {
+                        0.0
+                    };
                 }
             } else {
                 let after = eval_srgb_curve_linear(curve, 0.0);
@@ -452,9 +702,21 @@ fn apply_color_controls(
             check_cancelled(cancelled)?;
         }
         let perc = [
-            pixel[0].max(0.0).powf(inv_gamma),
-            pixel[1].max(0.0).powf(inv_gamma),
-            pixel[2].max(0.0).powf(inv_gamma),
+            if pixel[0].is_finite() {
+                pixel[0].max(0.0).powf(inv_gamma)
+            } else {
+                0.0
+            },
+            if pixel[1].is_finite() {
+                pixel[1].max(0.0).powf(inv_gamma)
+            } else {
+                0.0
+            },
+            if pixel[2].is_finite() {
+                pixel[2].max(0.0).powf(inv_gamma)
+            } else {
+                0.0
+            },
         ];
         let p_luma = 0.2126 * perc[0] + 0.7152 * perc[1] + 0.0722 * perc[2];
         let max_p = perc[0].max(perc[1]).max(perc[2]);

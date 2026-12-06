@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
-use super::{render_linear_rgb, render_linear_rgb_with_exposure};
+use super::{ColourToneOptions, render_linear_rgb, render_linear_rgb_with_exposure};
 use crate::rendering::photographic::PhotographicSettings;
 use test_r::test;
 
@@ -45,7 +45,7 @@ fn developed_recipe_uses_identity_exposure_instead_of_rendering_black() {
         pixels,
         &settings,
         automatic,
-        None,
+        ColourToneOptions::default(),
         &AtomicBool::new(false),
     )
     .unwrap();
@@ -78,7 +78,7 @@ fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
         pixels.clone(),
         &settings,
         1.0,
-        None,
+        ColourToneOptions::default(),
         &cancelled,
     )
     .unwrap();
@@ -110,7 +110,7 @@ fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
             pixels,
             &settings,
             1.0,
-            None,
+            ColourToneOptions::default(),
             &AtomicBool::new(true),
         )
         .is_err()
@@ -132,16 +132,94 @@ fn dng_profile_tone_curve_replaces_aces_and_preserves_hue() {
         pixels.clone(),
         &settings,
         1.0,
-        Some(&curve),
+        ColourToneOptions {
+            dng_profile_tone_curve: Some(&curve),
+            parametric_curve: None,
+        },
         &cancelled,
     )
     .unwrap();
-    let (with_aces, _) =
-        render_linear_rgb_with_exposure(2, 1, pixels, &settings, 1.0, None, &cancelled).unwrap();
+    let (with_aces, _) = render_linear_rgb_with_exposure(
+        2,
+        1,
+        pixels,
+        &settings,
+        1.0,
+        ColourToneOptions::default(),
+        &cancelled,
+    )
+    .unwrap();
 
     // Neutral gray is noticeably darker under the DNG profile curve than ACES.
     assert!(with_curve.get_pixel(0, 0)[0] < with_aces.get_pixel(0, 0)[0]);
     // Warm pixel preserves channel ordering R > G > B.
     let warm = with_curve.get_pixel(1, 0);
     assert!(warm[0] > warm[1] && warm[1] > warm[2], "{warm:?}");
+}
+
+#[test]
+fn display_linear_parametric_curve_adjusts_highlights_and_shadows_monotonically() {
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    // Ascending scene-linear ramp spanning deep shadows through HDR highlights (> 1.0).
+    let ramp: Vec<[f32; 3]> = (0..64)
+        .map(|i| {
+            let v = (i as f32 / 63.0).powi(2) * 3.0;
+            [v, v, v]
+        })
+        .collect();
+    let (base, _) = render_linear_rgb_with_exposure(
+        64,
+        1,
+        ramp.clone(),
+        &settings,
+        1.0,
+        ColourToneOptions::default(),
+        &cancelled,
+    )
+    .unwrap();
+    let (lifted_hi, _) = render_linear_rgb_with_exposure(
+        64,
+        1,
+        ramp.clone(),
+        &settings,
+        1.0,
+        ColourToneOptions {
+            dng_profile_tone_curve: None,
+            parametric_curve: Some([80.0, 0.0, 0.0, -60.0]),
+        },
+        &cancelled,
+    )
+    .unwrap();
+
+    // Output must remain non-decreasing across the entire ramp even under
+    // opposing highlight/shadow controls.
+    for x in 1..64 {
+        assert!(
+            lifted_hi.get_pixel(x, 0)[0] >= lifted_hi.get_pixel(x - 1, 0)[0],
+            "non-monotonic at x={x}: {} < {}",
+            lifted_hi.get_pixel(x, 0)[0],
+            lifted_hi.get_pixel(x - 1, 0)[0]
+        );
+    }
+    // Positive ParametricHighlights must lift bright pixels (even scene-linear > 1.0).
+    assert!(lifted_hi.get_pixel(50, 0)[0] > base.get_pixel(50, 0)[0]);
+    // Negative ParametricShadows must darken shadow pixels.
+    assert!(lifted_hi.get_pixel(10, 0)[0] < base.get_pixel(10, 0)[0]);
+
+    // Non-finite controls fall back safely without NaN corruption.
+    let (nan_safe, _) = render_linear_rgb_with_exposure(
+        64,
+        1,
+        ramp,
+        &settings,
+        1.0,
+        ColourToneOptions {
+            dng_profile_tone_curve: None,
+            parametric_curve: Some([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]),
+        },
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(nan_safe, base);
 }

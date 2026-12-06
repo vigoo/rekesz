@@ -160,10 +160,6 @@ fn every_scene_linear_recipe_group_changes_pixels() {
             clarity: Some(60.0),
             ..Default::default()
         },
-        crate::catalog::DevelopRecipe {
-            parametric_curve: Some([50.0, -25.0, 30.0, -10.0]),
-            ..Default::default()
-        },
     ];
     let source = (0..49)
         .map(|index| {
@@ -250,5 +246,168 @@ fn perceptual_srgb_tone_curve_preserves_midgray_headroom_and_lifted_blacks() {
         (black[0][0] - expected_lift).abs() < 1e-5,
         "black lift failed: {:?}",
         black[0]
+    );
+}
+
+#[test]
+fn luminance_invariant_rgb_contrast_deepens_chroma_without_luma_drift() {
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    // Warm yellow/gold sample near the contrast pivot (luma ~= 0.135).
+    let gold = [0.22_f32, 0.13, 0.02];
+    let luma_before = 0.2126 * gold[0] + 0.7152 * gold[1] + 0.0722 * gold[2];
+    let sat_before = (gold[0] - gold[2]) / gold[0];
+    let mut pixels = vec![gold; 16];
+    let recipe = crate::catalog::DevelopRecipe {
+        contrast: Some(60.0),
+        ..Default::default()
+    };
+    apply_recipe_scene_linear(&mut pixels, 4, 4, &settings, Some(&recipe), 0.0, &cancelled)
+        .unwrap();
+    let out = pixels[0];
+    let luma_after = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
+    let sat_after = (out[0] - out[2]) / out[0].max(1e-6);
+    let contrast_gamma = 2.0_f32.powf(0.60 * 0.50);
+    let expected_luma = 0.135 * (luma_before / 0.135).powf(contrast_gamma);
+    assert!(
+        (luma_after - expected_luma).abs() < 1e-4,
+        "contrast drifted luma: {luma_after} vs {expected_luma}"
+    );
+    assert!(
+        sat_after > sat_before,
+        "positive contrast should deepen yellow chroma: {sat_after} <= {sat_before}"
+    );
+}
+
+#[test]
+fn negative_blacks_deepens_hazy_floor_and_preserves_highlights() {
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    // Hazy frame whose darkest pixels sit at an elevated floor (~0.08 linear).
+    let mut hazy = vec![[0.08, 0.08, 0.08]; 100];
+    hazy[99] = [10.0, 10.0, 10.0];
+    let recipe = crate::catalog::DevelopRecipe {
+        blacks: Some(-60.0),
+        ..Default::default()
+    };
+    apply_recipe_scene_linear(&mut hazy, 10, 10, &settings, Some(&recipe), 0.0, &cancelled)
+        .unwrap();
+    assert!(
+        hazy[0][0] < 0.05,
+        "hazy floor was not anchored: {:?}",
+        hazy[0]
+    );
+    assert!(
+        (hazy[99][0] - 10.0).abs() < 1e-4,
+        "highlight headroom shifted under negative Blacks: {:?}",
+        hazy[99]
+    );
+}
+
+#[test]
+fn guided_filter_nr_smooths_flat_grain_while_preserving_step_edge() {
+    let w = 32_usize;
+    let h = 32_usize;
+    let mut pixels = vec![[0.0_f32; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let base: f32 = if x < w / 2 { 0.04 } else { 0.30 };
+            let grain: f32 = if (x + y) % 2 == 0 { 0.008 } else { -0.008 };
+            let v = (base + grain).max(0.001);
+            pixels[y * w + x] = [v, v, v];
+        }
+    }
+    let recipe = crate::catalog::DevelopRecipe {
+        detail: Some(crate::catalog::DetailRecipe {
+            luminance_noise_reduction: 80.0,
+            luminance_detail: 50.0,
+            color_noise_reduction: 25.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut denoised = pixels.clone();
+    apply_detail_controls(
+        &mut denoised,
+        w as u32,
+        h as u32,
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    // Flat-region grain amplitude drops substantially.
+    let before_diff = (pixels[8 * w + 4][0] - pixels[8 * w + 5][0]).abs();
+    let after_diff = (denoised[8 * w + 4][0] - denoised[8 * w + 5][0]).abs();
+    assert!(
+        after_diff < before_diff * 0.5,
+        "flat noise not reduced: before={before_diff}, after={after_diff}"
+    );
+    // Sharp vertical step edge at x=15 -> x=16 stays crisp.
+    let edge_before = (pixels[16 * w + 16][0] - pixels[16 * w + 15][0]).abs();
+    let edge_after = (denoised[16 * w + 16][0] - denoised[16 * w + 15][0]).abs();
+    assert!(
+        edge_after > edge_before * 0.75,
+        "step edge blurred too heavily: before={edge_before}, after={edge_after}"
+    );
+    // Cancellation is honored.
+    assert!(
+        apply_detail_controls(
+            &mut pixels,
+            w as u32,
+            h as u32,
+            &recipe,
+            &AtomicBool::new(true)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn scene_linear_nr_and_sharpen_handle_hdr_highlights_and_nan_sliders_safely() {
+    let w = 16_usize;
+    let h = 16_usize;
+    // Adjacent saturated HDR red and neutral HDR highlight — tests that chroma
+    // NR + luma_contrast cannot explode via `n / (1 - n)` near 1.0.
+    let mut pixels = vec![[3.9_f32, 3.9, 3.9]; w * h];
+    for y in 0..h {
+        for x in 0..(w / 2) {
+            pixels[y * w + x] = [3.9, 0.2, 0.2];
+        }
+    }
+    let recipe = crate::catalog::DevelopRecipe {
+        detail: Some(crate::catalog::DetailRecipe {
+            luminance_noise_reduction: 10.0,
+            luminance_contrast: 100.0,
+            color_noise_reduction: 100.0,
+            sharpening: 50.0,
+            sharpen_radius: f32::NAN,
+            sharpen_detail: f32::NAN,
+            edge_masking: f32::NAN,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    apply_detail_controls(
+        &mut pixels,
+        w as u32,
+        h as u32,
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    for px in &pixels {
+        for &c in px {
+            assert!(
+                c.is_finite() && (0.0..=12.0).contains(&c),
+                "HDR pixel blew up or corrupted: {px:?}"
+            );
+        }
+    }
+    // Neutral HDR side must stay near 3.9 (not darkened 2 stops by NaN sharpening
+    // or blown up to 900+ by color NR).
+    let neutral = pixels[8 * w + 12];
+    assert!(
+        neutral[0] > 2.5 && neutral[0] < 6.0,
+        "neutral HDR corrupted: {neutral:?}"
     );
 }
