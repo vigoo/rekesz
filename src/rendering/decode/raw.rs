@@ -109,10 +109,11 @@ fn decode_raw_for_analysis(
         return Err("RAW dimensions exceed the decoder allocation budget".into());
     }
     check_cancelled(cancelled)?;
-    let raw = decoder
+    let mut raw = decoder
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
+    apply_dng_analog_balance(&*decoder, &mut raw);
     let orientation = orientation.or_else(|| {
         u8::try_from(raw.orientation.to_u16())
             .ok()
@@ -219,10 +220,11 @@ fn decode_raw(
         }
         check_cancelled(cancelled)?;
     }
-    let raw = decoder
+    let mut raw = decoder
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
+    apply_dng_analog_balance(&*decoder, &mut raw);
     let orientation = metadata
         .exif
         .orientation
@@ -246,6 +248,74 @@ fn decode_raw(
         dng_gain_table_map,
         dng_profile_tone_curve,
     })
+}
+
+/// Folds DNG `AnalogBalance` (`0xC627`) into `raw.color_matrix` per DNG
+/// Specification §6 (`XYZtoCamera = AnalogBalance * CameraCalibration * ColorMatrix`).
+///
+/// Rawler's DNG decoder reads `ColorMatrix1/2` and `AsShotNeutral` verbatim
+/// without applying `AnalogBalance`. On linear DNGs like Apple ProRAW where
+/// `AnalogBalance` carries the camera's channel gains (`~[2.2, 1.0, 1.8]`) and
+/// `AsShotNeutral` is `[1, 1, 1]`, omitting `AnalogBalance` makes
+/// `inv(ColorMatrix) * AsShotNeutral` see a false magenta illuminant white
+/// point and breaks both illuminant interpolation and Bradford adaptation.
+fn apply_dng_analog_balance(decoder: &dyn rawler::decoders::Decoder, raw: &mut rawler::RawImage) {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let Some(root) = decoder.ifd(WellKnownIFD::Root).ok().flatten() else {
+        return;
+    };
+    let Some(entry) = root.get_entry(DngTag::AnalogBalance) else {
+        return;
+    };
+    let ab: Vec<f32> = match &entry.value {
+        Value::Rational(values) => values
+            .iter()
+            .filter_map(|r| {
+                (r.d > 0)
+                    .then(|| r.n as f32 / r.d as f32)
+                    .filter(|v| v.is_finite() && *v > 1e-6 && *v <= 1e6)
+            })
+            .collect(),
+        Value::SRational(values) => values
+            .iter()
+            .filter_map(|r| {
+                (r.d != 0)
+                    .then(|| r.n as f32 / r.d as f32)
+                    .filter(|v| v.is_finite() && *v > 1e-6 && *v <= 1e6)
+            })
+            .collect(),
+        _ => return,
+    };
+    if !matches!(ab.len(), 3 | 4) || ab.len() != entry.count() as usize {
+        return;
+    }
+    if ab.iter().all(|&v| (v - 1.0).abs() <= 1e-5) {
+        return;
+    }
+    for matrix in raw.color_matrix.values_mut() {
+        if matrix.len() != ab.len() * 3 {
+            continue;
+        }
+        for (row, &scale) in ab.iter().enumerate() {
+            matrix[row * 3] *= scale;
+            matrix[row * 3 + 1] *= scale;
+            matrix[row * 3 + 2] *= scale;
+        }
+    }
+    // `AsShotNeutral` is already expressed in post-AnalogBalance coordinates,
+    // whereas Rawler's `AsShotWhiteXY` path computes `1 / (CM * XYZ)` without
+    // AnalogBalance; scale those coefficients so `wb_coeffs` matches the
+    // updated `XYZtoCamera` matrix.
+    if root.get_entry(DngTag::AsShotNeutral).is_none()
+        && root.get_entry(DngTag::AsShotWhiteXY).is_some()
+    {
+        for (ch, &scale) in ab.iter().enumerate() {
+            if raw.wb_coeffs[ch].is_finite() {
+                raw.wb_coeffs[ch] /= scale;
+            }
+        }
+    }
 }
 
 /// Reads the DNG `ProfileToneCurve` (`0xC6FC`) from the decoder's already-parsed

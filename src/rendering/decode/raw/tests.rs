@@ -104,6 +104,38 @@ fn synthetic_dng_parses_baseline_exposure_gain_table_and_profile_tone_curve() {
     }
     dng.root_ifd_mut()
         .add_tag(DngTag::ProfileGainTableMap, Value::Undefined(gain_bytes));
+    dng.root_ifd_mut()
+        .add_tag(DngTag::CalibrationIlluminant1, 21_u16);
+    dng.root_ifd_mut().add_tag(
+        DngTag::ColorMatrix1,
+        Value::SRational(vec![
+            SRational::new(900, 1000),
+            SRational::new(-300, 1000),
+            SRational::new(-100, 1000),
+            SRational::new(-400, 1000),
+            SRational::new(1300, 1000),
+            SRational::new(100, 1000),
+            SRational::new(-100, 1000),
+            SRational::new(200, 1000),
+            SRational::new(500, 1000),
+        ]),
+    );
+    dng.root_ifd_mut().add_tag(
+        DngTag::AnalogBalance,
+        Value::Rational(vec![
+            rawler::formats::tiff::Rational::new(220, 100),
+            rawler::formats::tiff::Rational::new(100, 100),
+            rawler::formats::tiff::Rational::new(180, 100),
+        ]),
+    );
+    dng.root_ifd_mut().add_tag(
+        DngTag::AsShotNeutral,
+        Value::Rational(vec![
+            rawler::formats::tiff::Rational::new(1, 1),
+            rawler::formats::tiff::Rational::new(1, 1),
+            rawler::formats::tiff::Rational::new(1, 1),
+        ]),
+    );
 
     let pixels = vec![64_u8; 32 * 32 * 3];
     let mut raw = dng.subframe(0);
@@ -116,6 +148,26 @@ fn synthetic_dng_parses_baseline_exposure_gain_table_and_profile_tone_curve() {
     assert!((decoded.dng_baseline_exposure.unwrap() - 1.5).abs() < 1e-5);
     assert!(decoded.dng_gain_table_map.is_some());
     assert!(decoded.dng_profile_tone_curve.is_some());
+    let cm = decoded
+        .raw
+        .color_matrix
+        .get(&rawler::imgop::xyz::Illuminant::D65)
+        .expect("D65 ColorMatrix1 should be present");
+    assert!(
+        (cm[0] - 0.9 * 2.2).abs() < 1e-4,
+        "row 0 not AB-scaled: {cm:?}"
+    );
+    assert!(
+        (cm[4] - 1.3 * 1.0).abs() < 1e-4,
+        "row 1 not AB-scaled: {cm:?}"
+    );
+    assert!(
+        (cm[8] - 0.5 * 1.8).abs() < 1e-4,
+        "row 2 not AB-scaled: {cm:?}"
+    );
+    assert!((decoded.raw.wb_coeffs[0] - 1.0).abs() < 1e-4);
+    assert!((decoded.raw.wb_coeffs[1] - 1.0).abs() < 1e-4);
+    assert!((decoded.raw.wb_coeffs[2] - 1.0).abs() < 1e-4);
 
     let (_, meta) = render_raw(
         &decoded,

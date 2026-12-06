@@ -86,9 +86,14 @@ fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
     let exposure = 2.0_f32.powf(settings.exposure_compensation_stops);
     let raw = rendered.as_raw();
     for (idx, px) in pixels.iter().enumerate() {
+        let exposed = [
+            (px[0].max(0.0) * exposure).max(0.0),
+            (px[1].max(0.0) * exposure).max(0.0),
+            (px[2].max(0.0) * exposure).max(0.0),
+        ];
+        let mapped_rgb = tone_mapping::map_rgb(settings.tone_mapper, exposed);
         for c in 0..3 {
-            let linear = (px[c].max(0.0) * exposure).max(0.0);
-            let mapped = tone_mapping::map(settings.tone_mapper, linear).clamp(0.0, 1.0);
+            let mapped = mapped_rgb[c].clamp(0.0, 1.0);
             let srgb = if mapped <= 0.003_130_8 {
                 mapped * 12.92
             } else {

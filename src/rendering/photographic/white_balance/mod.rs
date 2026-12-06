@@ -85,7 +85,10 @@ pub(super) fn absolute_coefficients(
 
 /// Interpolates camera `ColorMatrix` entries in inverse temperature (`1 / T`)
 /// per DNG Specification §6 ("Mapping Camera Color Space to CIE XYZ Space").
-fn interpolated_color_matrix(raw: &rawler::RawImage, temperature: f32) -> Option<Vec<f32>> {
+pub(super) fn interpolated_color_matrix(
+    raw: &rawler::RawImage,
+    temperature: f32,
+) -> Option<Vec<f32>> {
     use rawler::imgop::xyz::Illuminant;
     let temperature_for = |illuminant| match illuminant {
         Illuminant::A | Illuminant::Tungsten | Illuminant::IsoStudioTungsten => 2_856.0_f32,
@@ -112,6 +115,9 @@ fn interpolate_matrices_by_inv_temp(
     entries: &[(f32, &[f32])],
     temperature: f32,
 ) -> Option<Vec<f32>> {
+    if !temperature.is_finite() {
+        return None;
+    }
     let first = entries.first()?;
     let last = entries.last()?;
     let clamped = temperature.clamp(1_667.0, 50_000.0);

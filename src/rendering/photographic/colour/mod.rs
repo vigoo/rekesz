@@ -67,19 +67,15 @@ pub(super) fn render_linear_rgb_with_exposure(
             .iter_mut()
             .zip(src_chunk.iter())
         {
+            let exposed = [
+                (pixel[0].max(0.0) * exposure).max(0.0),
+                (pixel[1].max(0.0) * exposure).max(0.0),
+                (pixel[2].max(0.0) * exposure).max(0.0),
+            ];
             let mut mapped = if let Some(curve) = dng_profile_tone_curve {
-                let exposed = [
-                    (pixel[0].max(0.0) * exposure).max(0.0),
-                    (pixel[1].max(0.0) * exposure).max(0.0),
-                    (pixel[2].max(0.0) * exposure).max(0.0),
-                ];
                 curve.map_rgb(exposed)
             } else {
-                [
-                    tone_mapping::map(tone_mapper, (pixel[0].max(0.0) * exposure).max(0.0)),
-                    tone_mapping::map(tone_mapper, (pixel[1].max(0.0) * exposure).max(0.0)),
-                    tone_mapping::map(tone_mapper, (pixel[2].max(0.0) * exposure).max(0.0)),
-                ]
+                tone_mapping::map_rgb(tone_mapper, exposed)
             };
             // Evaluate Lightroom's post-Basic Parametric Tone Curve in
             // display-linear [0, 1] space so all four tonal zones (including

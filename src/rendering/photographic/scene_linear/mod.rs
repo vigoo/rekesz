@@ -134,8 +134,8 @@ fn apply_detail_controls(
                 let luma_mix = (luma_nr * 0.90).clamp(0.0, 0.92);
                 let effective_luma_mix = luma_mix * (1.0 - 0.35 * luma_contrast);
                 if luma_nr > 0.0 {
-                    let radius = 1.0 + 1.8 * luma_nr;
-                    let eps = (0.00015 + 0.0022 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
+                    let radius = 0.6 + 1.0 * luma_nr;
+                    let eps = (0.00010 + 0.0014 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
                     let smooth = crate::rendering::filters::guided_smooth(
                         &p_luma, w, h, radius, eps, cancelled,
                     )?;
@@ -522,8 +522,8 @@ fn apply_tonal_controls(
     }
 
     // Stage B1: PV2012 Blacks endpoint mapping. Negative Blacks adapts gently
-    // to elevated hazy black floors (`p_lo`) and couples 55% per-channel RGB
-    // black subtraction with 45% luminance scaling so yellows/golds/reds deepen
+    // to elevated hazy black floors (`p_lo`) and couples 75% per-channel RGB
+    // black subtraction with 25% luminance scaling so yellows/golds/reds deepen
     // naturally under negative Blacks just like Lightroom Classic.
     if blacks != 0.0 {
         let p_lo = if blacks < 0.0 {
@@ -554,7 +554,7 @@ fn apply_tonal_controls(
                 for channel in pixel.iter_mut() {
                     let per_ch = shift_black_point_scene_linear(*channel, base_scale, haze_scale);
                     let luma_scaled = (*channel * ratio).max(0.0);
-                    *channel = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                    *channel = (0.75 * per_ch + 0.25 * luma_scaled).max(0.0);
                 }
             } else {
                 let p = (raw_luma / (1.0 + raw_luma)).powf(1.0 / 2.2);
@@ -611,7 +611,7 @@ fn apply_tonal_controls(
                         let luma_target = 0.135 * (luma_in / 0.135).max(1e-6).powf(contrast_gamma);
                         if luma_target.is_finite() {
                             let ratio = luma_target / luma_in;
-                            // Blend 55% per-channel RGB power curve with 45%
+                            // Blend 85% per-channel RGB power curve with 15%
                             // luminance-scaled contrast, renormalized to
                             // `luma_target` so saturation deepens naturally under
                             // positive Contrast (Lightroom CurveRefineSaturation)
@@ -629,7 +629,7 @@ fn apply_tonal_controls(
                                     0.0
                                 };
                                 blended[c] = if per_ch.is_finite() {
-                                    (0.55 * per_ch + 0.45 * luma_scaled).max(0.0)
+                                    (0.85 * per_ch + 0.15 * luma_scaled).max(0.0)
                                 } else {
                                     luma_scaled
                                 };

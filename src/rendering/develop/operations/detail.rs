@@ -94,8 +94,8 @@ impl DevelopAction for Detail {
             let luma_mix = (luma_nr * 0.90).clamp(0.0, 0.92);
             let effective_luma_mix = luma_mix * (1.0 - 0.35 * luma_contrast);
             if luma_nr > 0.0 {
-                let radius = 1.0 + 1.8 * luma_nr;
-                let eps = (0.00015 + 0.0022 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
+                let radius = 0.6 + 1.0 * luma_nr;
+                let eps = (0.00010 + 0.0014 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
                 let smooth =
                     crate::rendering::filters::guided_smooth(&p_luma, w, h, radius, eps, cancelled)
                         .map_err(to_image_error)?;

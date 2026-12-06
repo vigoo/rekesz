@@ -17,7 +17,7 @@ pub(in crate::rendering) fn build_parametric_lut(controls: [f32; 4]) -> [f32; 25
             0.0
         }
     });
-    let centers = [0.85_f32, 0.62, 0.38, 0.15];
+    let centers = [0.875_f32, 0.625, 0.375, 0.125];
     let mut lut = [0.0_f32; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
         let p = i as f32 / 255.0;
@@ -25,7 +25,7 @@ pub(in crate::rendering) fn build_parametric_lut(controls: [f32; 4]) -> [f32; 25
         let delta: f32 = clamped
             .iter()
             .zip(centers)
-            .map(|(&c, center)| c * (-0.5 * ((p - center) / 0.17).powi(2)).exp())
+            .map(|(&c, center)| c * (-0.5 * ((p - center) / 0.135).powi(2)).exp())
             .sum::<f32>()
             * env
             * 0.12;

@@ -96,7 +96,7 @@ fn calibrate_linear_rgb(
 }
 
 fn effective_wb(wb_coeffs: [f32; 4], channels: usize) -> [f32; 4] {
-    let valid = |v: f32| v.is_finite() && v > 0.0;
+    let valid = |v: f32| v.is_finite() && v >= 1e-6;
     if !valid(wb_coeffs[0]) || !valid(wb_coeffs[1]) || !valid(wb_coeffs[2]) {
         return [1.0, 1.0, 1.0, 1.0];
     }
@@ -112,13 +112,219 @@ fn effective_wb(wb_coeffs: [f32; 4], channels: usize) -> [f32; 4] {
     [wb_coeffs[0], wb_coeffs[1], wb_coeffs[2], ch3]
 }
 
+fn has_valid_3ch_wb(wb_coeffs: [f32; 4]) -> bool {
+    wb_coeffs[..3].iter().all(|&v| v.is_finite() && v >= 1e-6)
+}
+
+fn normalized_cam_neutral(wb: [f32; 4]) -> Option<[f32; 3]> {
+    let inv = [wb[0].recip(), wb[1].recip(), wb[2].recip()];
+    let max_n = inv[0].max(inv[1]).max(inv[2]);
+    if !max_n.is_finite() || max_n <= 0.0 {
+        return None;
+    }
+    Some([inv[0] / max_n, inv[1] / max_n, inv[2] / max_n])
+}
+
 const IDENTITY_CAM2RGB: [[f32; 4]; 3] = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0],
 ];
 
+/// Linear CIE XYZ (D65) to linear sRGB (Rec.709) matrix.
+const XYZ_D65_TO_SRGB: [[f32; 3]; 3] = [
+    [3.240_454_2, -1.537_138_5, -0.498_531_4],
+    [-0.969_266, 1.876_010_8, 0.041_556],
+    [0.055_643_4, -0.204_025_9, 1.057_225_2],
+];
+
+/// Bradford cone-response matrix (`M_BFD`) and its exact inverse.
+const BRADFORD_M: [[f32; 3]; 3] = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+const BRADFORD_M_INV: [[f32; 3]; 3] = [
+    [0.986_992_9, -0.147_054_3, 0.159_962_7],
+    [0.432_305_3, 0.518_360_3, 0.049_291_2],
+    [-0.008_528_7, 0.040_042_8, 0.968_486_7],
+];
+
+const XYZ_D65_WHITE: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+
+#[inline]
+fn inv_mat3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let inv_det = det.recip();
+    Some([
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+        ],
+    ])
+}
+
+#[inline]
+fn mul_mat3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0_f32; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+#[inline]
+fn mul_mat3_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Estimates the correlated color temperature (Kelvin) of `raw.wb_coeffs` via
+/// DNG Specification §6 iterative `CameraNeutral -> XYZ -> CCT` convergence so
+/// dual-illuminant RAWs (e.g. `Illuminant::A` + `Illuminant::D65`) interpolate
+/// their `ColorMatrix` to the scene's actual lighting instead of hardcoding D65.
+fn estimate_wb_temperature(raw: &rawler::RawImage, wb: [f32; 4]) -> Option<f32> {
+    if raw.color_matrix.len() < 2 {
+        return None;
+    }
+    let cam_neutral = normalized_cam_neutral(wb)?;
+    let mut cct = 5_000.0_f32;
+    for _ in 0..5 {
+        let matrix = super::white_balance::interpolated_color_matrix(raw, cct)?;
+        if matrix.len() != 9 || !matrix.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv = inv_mat3([
+            [matrix[0], matrix[1], matrix[2]],
+            [matrix[3], matrix[4], matrix[5]],
+            [matrix[6], matrix[7], matrix[8]],
+        ])?;
+        let xyz = mul_mat3_vec(inv, cam_neutral);
+        if xyz[0] < 0.0 || xyz[1] <= 1e-6 || xyz[2] < 0.0 {
+            return None;
+        }
+        let sum = xyz[0] + xyz[1] + xyz[2];
+        if !sum.is_finite() || sum <= 1e-6 {
+            return None;
+        }
+        let cx = xyz[0] / sum;
+        let cy = xyz[1] / sum;
+        // McCamy's formula is only physically valid strictly above its
+        // epicenter (y_e = 0.1858) and within its monotonic n-range [-1.8, 1.28].
+        if cy <= 0.19 {
+            return None;
+        }
+        let n = (cx - 0.3320) / (cy - 0.1858);
+        if !n.is_finite() || !(-1.8..=1.28).contains(&n) {
+            return None;
+        }
+        let raw_cct = -449.0 * n.powi(3) + 3_525.0 * n.powi(2) - 6_823.3 * n + 5_520.33;
+        if !raw_cct.is_finite() {
+            return None;
+        }
+        let next = raw_cct.clamp(2_000.0, 25_000.0);
+        if (next - cct).abs() < 1.0 {
+            cct = next;
+            break;
+        }
+        cct = next;
+    }
+    Some(cct)
+}
+
+/// Computes the exact DNG Specification §6 `cam_wb -> linear sRGB (D65)` matrix
+/// using Bradford chromatic adaptation from the scene's white point (`inv(CM) *
+/// cam_neutral`) to D65, folding `diag(cam_neutral) / Y_scene` so WB-scaled
+/// neutrals `[1, 1, 1]` map to `[1, 1, 1]` with zero exposure shift.
+fn build_dng_bradford_cam2rgb(cm: &[f32], wb: [f32; 4]) -> Option<[[f32; 4]; 3]> {
+    if cm.len() != 9 || !cm.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let cam2xyz = inv_mat3([
+        [cm[0], cm[1], cm[2]],
+        [cm[3], cm[4], cm[5]],
+        [cm[6], cm[7], cm[8]],
+    ])?;
+    let cam_neutral = normalized_cam_neutral(wb)?;
+    let xyz_scene = mul_mat3_vec(cam2xyz, cam_neutral);
+    let y_scene = xyz_scene[1];
+    if !xyz_scene.iter().all(|v| v.is_finite())
+        || xyz_scene[0] <= 1e-5
+        || y_scene <= 1e-5
+        || xyz_scene[2] <= 1e-5
+    {
+        return None;
+    }
+    let xyz_scene_norm = [xyz_scene[0] / y_scene, 1.0, xyz_scene[2] / y_scene];
+    let cone_src = mul_mat3_vec(BRADFORD_M, xyz_scene_norm);
+    let cone_dst = mul_mat3_vec(BRADFORD_M, XYZ_D65_WHITE);
+    // Require strictly positive, physically plausible LMS cone responses so
+    // extreme out-of-locus WB sliders (e.g. 2500 K + Tint +100) cannot flip a
+    // cone channel's sign or explode chromatic adaptation gains.
+    if cone_src.iter().any(|&v| !v.is_finite() || v < 0.05) {
+        return None;
+    }
+    let diag_b = [
+        [cone_dst[0] / cone_src[0], 0.0, 0.0],
+        [0.0, cone_dst[1] / cone_src[1], 0.0],
+        [0.0, 0.0, cone_dst[2] / cone_src[2]],
+    ];
+    let adapt = mul_mat3(BRADFORD_M_INV, mul_mat3(diag_b, BRADFORD_M));
+    let diag_n = [
+        [cam_neutral[0] / y_scene, 0.0, 0.0],
+        [0.0, cam_neutral[1] / y_scene, 0.0],
+        [0.0, 0.0, cam_neutral[2] / y_scene],
+    ];
+    let m = mul_mat3(XYZ_D65_TO_SRGB, mul_mat3(adapt, mul_mat3(cam2xyz, diag_n)));
+    if !m.iter().flatten().all(|v| v.is_finite() && v.abs() < 5.0)
+        || m[0][0] <= 0.0
+        || m[1][1] <= 0.0
+        || m[2][2] <= 0.0
+    {
+        return None;
+    }
+    Some([
+        [m[0][0], m[0][1], m[0][2], 0.0],
+        [m[1][0], m[1][1], m[1][2], 0.0],
+        [m[2][0], m[2][1], m[2][2], 0.0],
+    ])
+}
+
 fn build_cam2rgb(raw: &rawler::RawImage) -> [[f32; 4]; 3] {
+    let valid_wb = has_valid_3ch_wb(raw.wb_coeffs);
+    if valid_wb {
+        let wb = effective_wb(raw.wb_coeffs, 3);
+        let selected = estimate_wb_temperature(raw, wb)
+            .and_then(|cct| super::white_balance::interpolated_color_matrix(raw, cct))
+            .filter(|m| matches!(m.len(), 9 | 12) && m.iter().all(|v| v.is_finite()));
+        if let Some(ref cm) = selected
+            && let Some(dng_cam2rgb) = build_dng_bradford_cam2rgb(cm, wb)
+        {
+            return dng_cam2rgb;
+        }
+    }
+
     let (illu, matrix) = raw
         .color_matrix_find_first([
             Illuminant::D65,
@@ -141,6 +347,12 @@ fn build_cam2rgb(raw: &rawler::RawImage) -> [[f32; 4]; 3] {
         });
     if !matches!(matrix.len(), 9 | 12) || !matrix.iter().all(|v| v.is_finite()) {
         return IDENTITY_CAM2RGB;
+    }
+    if valid_wb && raw.color_matrix.len() < 2 {
+        let wb = effective_wb(raw.wb_coeffs, 3);
+        if let Some(dng_cam2rgb) = build_dng_bradford_cam2rgb(&matrix, wb) {
+            return dng_cam2rgb;
+        }
     }
     // `rawler::imgop::chromatic_adaption::adapt_bradford` panics with `todo!()`
     // on `Tungsten`/`IsoStudioTungsten`; both share Standard Illuminant A's

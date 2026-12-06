@@ -301,7 +301,7 @@ impl DevelopAction for Global<'_> {
                         let per_ch =
                             shift_black_point_display_linear(*channel, base_scale, haze_scale);
                         let luma_scaled = (*channel * ratio).max(0.0);
-                        *channel = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                        *channel = (0.75 * per_ch + 0.25 * luma_scaled).max(0.0);
                     }
                 } else {
                     let p = raw_luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
@@ -364,7 +364,7 @@ impl DevelopAction for Global<'_> {
                                     0.0
                                 };
                                 let luma_scaled = (rgb[c] * ratio).max(0.0);
-                                blended[c] = (0.55 * per_ch + 0.45 * luma_scaled).max(0.0);
+                                blended[c] = (0.85 * per_ch + 0.15 * luma_scaled).max(0.0);
                             }
                             let blended_luma = luminance(blended);
                             if blended_luma > 1e-6 {

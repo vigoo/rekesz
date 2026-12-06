@@ -1,4 +1,8 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 
@@ -9,8 +13,14 @@ pub fn write_html_report(workdir: &Path, scorecard: &Scorecard) -> Result<()> {
         .replace("</", "<\\/")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
 
-    let html = REPORT_TEMPLATE.replace("__SCORECARD_JSON__", &json);
+    let html = REPORT_TEMPLATE
+        .replace("__REPORT_EPOCH__", &epoch.to_string())
+        .replace("__SCORECARD_JSON__", &json);
     let report_path = workdir.join("report.html");
     fs::write(&report_path, html)
         .with_context(|| format!("failed to write {}", report_path.display()))?;
@@ -570,6 +580,9 @@ function wireWipe(boxId, topId, lineId) {
   box.onpointerup = () => { dragging = false; };
 }
 
+const CACHE_BUST = "?v=__REPORT_EPOCH__";
+const imgUrl = (p) => p ? `${p.split("/").map(encodeURIComponent).join("/")}${CACHE_BUST}` : "";
+
 function renderInspector() {
   const item = DATA.items.find(i => i.id === state.selectedId);
   const stage = document.getElementById("stage");
@@ -586,20 +599,20 @@ function renderInspector() {
 
   if (state.mode === "three") {
     const beforeFig = item.before_rel_path
-      ? `<figure><img src="${item.before_rel_path}" alt="Rekesz Before"><div class="badge-corner badge-mid">REKESZ BEFORE</div><div class="fig-cap"><span>Before fixes</span><span class="${bm ? clsDe(bm.delta_e_mean) : ''}">${bm ? `ΔE ${fmt(bm.delta_e_mean)} · edge ${fmt(bm.edge_correlation,3)}` : ''}</span></div></figure>`
+      ? `<figure><img src="${imgUrl(item.before_rel_path)}" alt="Rekesz Before"><div class="badge-corner badge-mid">REKESZ BEFORE</div><div class="fig-cap"><span>Before fixes</span><span class="${bm ? clsDe(bm.delta_e_mean) : ''}">${bm ? `ΔE ${fmt(bm.delta_e_mean)} · edge ${fmt(bm.edge_correlation,3)}` : ''}</span></div></figure>`
       : `<figure><div style="padding:40px;text-align:center;" class="meta">No rekesz-before snapshot</div></figure>`;
     stage.innerHTML = `
       <div class="three-up">
-        <figure><img src="${item.lrc_rel_path}" alt="LRC"><div class="badge-corner badge-left">LRC (ORACLE)</div><div class="fig-cap"><span>Lightroom Classic</span><span>${m.lrc_dimensions[0]}×${m.lrc_dimensions[1]}</span></div></figure>
+        <figure><img src="${imgUrl(item.lrc_rel_path)}" alt="LRC"><div class="badge-corner badge-left">LRC (ORACLE)</div><div class="fig-cap"><span>Lightroom Classic</span><span>${m.lrc_dimensions[0]}×${m.lrc_dimensions[1]}</span></div></figure>
         ${beforeFig}
-        <figure><img src="${item.rekesz_rel_path}" alt="Rekesz Final"><div class="badge-corner badge-right-left">REKESZ FINAL</div><div class="fig-cap"><span>After fixes</span><span class="${clsDe(m.delta_e_mean)}">ΔE ${fmt(m.delta_e_mean)} · edge ${fmt(m.edge_correlation,3)}</span></div></figure>
+        <figure><img src="${imgUrl(item.rekesz_rel_path)}" alt="Rekesz Final"><div class="badge-corner badge-right-left">REKESZ FINAL</div><div class="fig-cap"><span>After fixes</span><span class="${clsDe(m.delta_e_mean)}">ΔE ${fmt(m.delta_e_mean)} · edge ${fmt(m.edge_correlation,3)}</span></div></figure>
       </div>`;
   } else if (state.mode === "wipe") {
     stage.innerHTML = `
       <div class="wipe-box" id="wipeBox">
-        <img src="${item.rekesz_rel_path}" alt="Rekesz Final" draggable="false">
+        <img src="${imgUrl(item.rekesz_rel_path)}" alt="Rekesz Final" draggable="false">
         <div class="wipe-top" id="wipeTop" style="clip-path: inset(0 ${100 - state.wipePct}% 0 0);">
-          <img src="${item.lrc_rel_path}" alt="LRC" draggable="false">
+          <img src="${imgUrl(item.lrc_rel_path)}" alt="LRC" draggable="false">
         </div>
         <div class="wipe-line" id="wipeLine" style="left:${state.wipePct}%;"></div>
         <div class="badge-corner badge-left">LRC (Oracle)</div>
@@ -611,9 +624,9 @@ function renderInspector() {
     const leftLabel = item.before_rel_path ? "REKESZ BEFORE" : "LRC (No Before)";
     stage.innerHTML = `
       <div class="wipe-box" id="wipeBoxBF">
-        <img src="${item.rekesz_rel_path}" alt="Rekesz Final" draggable="false">
+        <img src="${imgUrl(item.rekesz_rel_path)}" alt="Rekesz Final" draggable="false">
         <div class="wipe-top" id="wipeTopBF" style="clip-path: inset(0 ${100 - state.wipePct}% 0 0);">
-          <img src="${leftSrc}" alt="Before" draggable="false">
+          <img src="${imgUrl(leftSrc)}" alt="Before" draggable="false">
         </div>
         <div class="wipe-line" id="wipeLineBF" style="left:${state.wipePct}%;"></div>
         <div class="badge-corner badge-mid">${leftLabel}</div>
@@ -635,7 +648,7 @@ function renderInspector() {
     }
     stage.innerHTML = `
       <div class="single-wrap" id="blinkWrap" style="cursor:pointer;">
-        <img class="single-img" src="${src}" alt="${label}">
+        <img class="single-img" src="${imgUrl(src)}" alt="${label}">
         <div class="badge-corner ${badgeCls}">${label}</div>
       </div>`;
     document.getElementById("blinkWrap").onclick = () => {
@@ -645,7 +658,7 @@ function renderInspector() {
   } else {
     stage.innerHTML = `
       <div class="single-wrap">
-        <img class="single-img" src="${item.diff_rel_path}" alt="Delta E heatmap">
+        <img class="single-img" src="${imgUrl(item.diff_rel_path)}" alt="Delta E heatmap">
         <div class="badge-corner badge-left">CIEDE2000 Heatmap — Final vs LRC (0 → 20+)</div>
       </div>`;
   }
@@ -697,7 +710,7 @@ function renderGallery() {
     const m = it.metrics;
     const bm = it.before_metrics;
     const beforeHtml = it.before_rel_path
-      ? `<figure><img loading="lazy" src="${it.before_rel_path}" alt="Before"><div class="badge-corner badge-mid">REKESZ BEFORE</div><div class="fig-cap"><span>Before</span><span class="${bm ? clsDe(bm.delta_e_mean) : ''}">${bm ? `ΔE ${fmt(bm.delta_e_mean)} · edge ${fmt(bm.edge_correlation,3)}` : ''}</span></div></figure>`
+      ? `<figure><img loading="lazy" src="${imgUrl(it.before_rel_path)}" alt="Before"><div class="badge-corner badge-mid">REKESZ BEFORE</div><div class="fig-cap"><span>Before</span><span class="${bm ? clsDe(bm.delta_e_mean) : ''}">${bm ? `ΔE ${fmt(bm.delta_e_mean)} · edge ${fmt(bm.edge_correlation,3)}` : ''}</span></div></figure>`
       : "";
     return `<div class="gallery-card">
       <div class="gallery-head">
@@ -710,9 +723,9 @@ function renderGallery() {
         </div>
       </div>
       <div class="three-up">
-        <figure><img loading="lazy" src="${it.lrc_rel_path}" alt="LRC"><div class="badge-corner badge-left">LRC (ORACLE)</div><div class="fig-cap"><span>Lightroom Classic</span><span>${m.lrc_dimensions[0]}×${m.lrc_dimensions[1]}</span></div></figure>
+        <figure><img loading="lazy" src="${imgUrl(it.lrc_rel_path)}" alt="LRC"><div class="badge-corner badge-left">LRC (ORACLE)</div><div class="fig-cap"><span>Lightroom Classic</span><span>${m.lrc_dimensions[0]}×${m.lrc_dimensions[1]}</span></div></figure>
         ${beforeHtml}
-        <figure><img loading="lazy" src="${it.rekesz_rel_path}" alt="Final"><div class="badge-corner badge-right-left">REKESZ FINAL</div><div class="fig-cap"><span>Rekesz Final</span><span class="${clsDe(m.delta_e_mean)}">ΔE ${fmt(m.delta_e_mean)} · edge ${fmt(m.edge_correlation,3)}</span></div></figure>
+        <figure><img loading="lazy" src="${imgUrl(it.rekesz_rel_path)}" alt="Final"><div class="badge-corner badge-right-left">REKESZ FINAL</div><div class="fig-cap"><span>Rekesz Final</span><span class="${clsDe(m.delta_e_mean)}">ΔE ${fmt(m.delta_e_mean)} · edge ${fmt(m.edge_correlation,3)}</span></div></figure>
       </div>
     </div>`;
   }).join("");

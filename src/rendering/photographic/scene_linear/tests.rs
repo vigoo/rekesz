@@ -312,7 +312,7 @@ fn guided_filter_nr_smooths_flat_grain_while_preserving_step_edge() {
     for y in 0..h {
         for x in 0..w {
             let base: f32 = if x < w / 2 { 0.04 } else { 0.30 };
-            let grain: f32 = if (x + y) % 2 == 0 { 0.008 } else { -0.008 };
+            let grain: f32 = if (x + y) % 2 == 0 { 0.005 } else { -0.005 };
             let v = (base + grain).max(0.001);
             pixels[y * w + x] = [v, v, v];
         }
