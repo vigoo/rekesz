@@ -22,7 +22,7 @@ const CATALOG_FILE: &str = "catalog.sqlite3";
 const SCHEMA_VERSION: i64 = 8;
 const CONTENT_IDENTITY_BUFFER_BYTES: usize = 64 * 1024;
 const SQLITE_APPLICATION_ID: i64 = 0x5049_4353;
-pub const RENDERER_MODEL_VERSION: u32 = 12;
+pub const RENDERER_MODEL_VERSION: u32 = 13;
 
 #[cfg(test)]
 thread_local! {
@@ -572,6 +572,220 @@ pub fn analyze_lightroom(root: &Path, lightroom_catalog: &Path) -> Result<Import
 
 pub fn import_lightroom(root: &Path, lightroom_catalog: &Path) -> Result<ImportReport> {
     import_lightroom_inner(root, lightroom_catalog, true, CURRENT_IMPORT_CAPABILITIES)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LightroomInspectedEntry {
+    pub relative_path: PathBuf,
+    pub file_name: String,
+    pub stem: String,
+    pub extension: String,
+    pub stem_occurrences_in_catalog: usize,
+    pub file_name_occurrences_in_catalog: usize,
+    pub is_raw: bool,
+    pub process_version: String,
+    pub camera_profile: Option<String>,
+    pub look_name: Option<String>,
+    pub recipe: DevelopRecipe,
+    pub unsupported_properties: Vec<String>,
+    pub fidelity_warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LightroomInspectionSummary {
+    pub total_images: u64,
+    pub skipped_virtual_copies: u64,
+    pub entries: Vec<LightroomInspectedEntry>,
+}
+
+/// Strictly read-only inspection of a Lightroom Classic catalog against a local
+/// photo root, returning normalized `DevelopRecipe`s (plus a bounded sample of
+/// unedited baselines per `(is_raw, camera_profile, look_name)` bucket) without
+/// modifying either the Lightroom catalog or the Rekesz catalog.
+pub fn inspect_lightroom_recipes(
+    root: &Path,
+    lightroom_catalog: &Path,
+    unedited_per_profile_limit: usize,
+) -> Result<LightroomInspectionSummary> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("cannot resolve library root {}", root.display()))?;
+    let lightroom = open_lightroom_immutable(lightroom_catalog)?;
+
+    // First pass: count stem and full filename frequencies across all rows so
+    // callers can pick images whose names uniquely match in LRC's Library Filter.
+    let mut stem_counts = HashMap::<String, usize>::new();
+    let mut file_name_counts = HashMap::<String, usize>::new();
+    {
+        let mut count_query = lightroom.prepare(
+            "SELECT file.baseName, file.extension \
+             FROM Adobe_images image \
+             JOIN AgLibraryFile file ON file.id_local = image.rootFile",
+        )?;
+        let mut rows = count_query.query([])?;
+        while let Some(row) = rows.next()? {
+            let base: String = row.get(0)?;
+            let ext: String = row.get(1)?;
+            let stem_lower = base.to_ascii_lowercase();
+            let full_lower = format!("{stem_lower}.{}", ext.to_ascii_lowercase());
+            *stem_counts.entry(stem_lower).or_default() += 1;
+            *file_name_counts.entry(full_lower).or_default() += 1;
+        }
+    }
+
+    let mut summary = LightroomInspectionSummary::default();
+    let mut unedited_buckets = HashMap::<(bool, String, String), usize>::new();
+    let mut seen_relative_paths = HashSet::<PathBuf>::new();
+
+    let mut query = lightroom.prepare(
+        "SELECT root.absolutePath, folder.pathFromRoot, file.baseName, file.extension, \
+                image.masterImage, coalesce(settings.processVersion, ''), \
+                coalesce(settings.text, ''), coalesce(settings.hasDevelopAdjustmentsEx, 0) \
+         FROM Adobe_images image \
+         JOIN AgLibraryFile file ON file.id_local = image.rootFile \
+         JOIN AgLibraryFolder folder ON folder.id_local = file.folder \
+         JOIN AgLibraryRootFolder root ON root.id_local = folder.rootFolder \
+         LEFT JOIN Adobe_imageDevelopSettings settings ON settings.image = image.id_local",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        summary.total_images += 1;
+        if row.get::<_, Option<i64>>(4)?.is_some() {
+            summary.skipped_virtual_copies += 1;
+            continue;
+        }
+        let absolute_root: String = row.get(0)?;
+        let folder: String = row.get(1)?;
+        let base: String = row.get(2)?;
+        let extension: String = row.get(3)?;
+        let file_name = format!("{base}.{extension}");
+        let is_raw = crate::formats::is_raw(Path::new(&file_name));
+        let process_version: String = row.get(5)?;
+        let text: String = row.get(6)?;
+        let has_adjustments_ex: f64 = row.get(7)?;
+
+        // Fast skip for unedited images once we have enough baseline samples,
+        // avoiding unnecessary Lua parsing and filesystem canonicalize calls.
+        let parsed = if text.trim().is_empty() {
+            BTreeMap::new()
+        } else if has_adjustments_ex <= 0.0 && unedited_per_profile_limit == 0 {
+            continue;
+        } else {
+            Parser::new(&text).parse_assignment()?
+        };
+
+        let camera_profile = parsed.get("CameraProfile").and_then(|value| match value {
+            Value::String(text) if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        let look_name = parsed.get("Look").and_then(|value| match value {
+            Value::Table(entries) => entries.iter().find_map(|(key, val)| {
+                if key.as_deref() == Some("Name")
+                    && let Value::String(text) = val
+                    && !text.is_empty()
+                {
+                    return Some(text.clone());
+                }
+                None
+            }),
+            _ => None,
+        });
+
+        let (mut recipe, unsupported_properties, fidelity_warnings) = normalize_recipe(
+            &process_version,
+            &parsed,
+            is_raw,
+            CURRENT_IMPORT_CAPABILITIES,
+        );
+
+        let is_empty_recipe = recipe.is_empty();
+        if is_empty_recipe {
+            if has_adjustments_ex > 0.0 {
+                // Skip images that LRC considers edited solely via unsupported
+                // fields when collecting clean unedited baselines.
+                continue;
+            }
+            let bucket_key = (
+                is_raw,
+                camera_profile.clone().unwrap_or_default(),
+                look_name.clone().unwrap_or_default(),
+            );
+            let current = unedited_buckets.get(&bucket_key).copied().unwrap_or(0);
+            if current >= unedited_per_profile_limit {
+                continue;
+            }
+            // Prefer globally unique filenames for unedited baseline picks.
+            let stem_lower = base.to_ascii_lowercase();
+            if stem_counts.get(&stem_lower).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            let Some(relative_path) =
+                resolve_relative_source(&root, &absolute_root, &folder, &file_name)
+            else {
+                continue;
+            };
+            if !seen_relative_paths.insert(relative_path.clone()) {
+                continue;
+            }
+            *unedited_buckets.entry(bucket_key).or_default() += 1;
+            let full_lower = format!("{stem_lower}.{}", extension.to_ascii_lowercase());
+            summary.entries.push(LightroomInspectedEntry {
+                relative_path,
+                file_name,
+                stem: base,
+                extension,
+                stem_occurrences_in_catalog: stem_counts.get(&stem_lower).copied().unwrap_or(1),
+                file_name_occurrences_in_catalog: file_name_counts
+                    .get(&full_lower)
+                    .copied()
+                    .unwrap_or(1),
+                is_raw,
+                process_version,
+                camera_profile,
+                look_name,
+                recipe,
+                unsupported_properties,
+                fidelity_warnings,
+            });
+            continue;
+        }
+
+        let Some(relative_path) =
+            resolve_relative_source(&root, &absolute_root, &folder, &file_name)
+        else {
+            continue;
+        };
+        if !seen_relative_paths.insert(relative_path.clone()) {
+            continue;
+        }
+        let relative_key = encode_relative_path(&relative_path)?;
+        if let Some(grain) = &mut recipe.grain {
+            let digest = blake3::hash(&relative_key);
+            grain.seed = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());
+        }
+        let stem_lower = base.to_ascii_lowercase();
+        let full_lower = format!("{stem_lower}.{}", extension.to_ascii_lowercase());
+        summary.entries.push(LightroomInspectedEntry {
+            relative_path,
+            file_name,
+            stem: base,
+            extension,
+            stem_occurrences_in_catalog: stem_counts.get(&stem_lower).copied().unwrap_or(1),
+            file_name_occurrences_in_catalog: file_name_counts
+                .get(&full_lower)
+                .copied()
+                .unwrap_or(1),
+            is_raw,
+            process_version,
+            camera_profile,
+            look_name,
+            recipe,
+            unsupported_properties,
+            fidelity_warnings,
+        });
+    }
+
+    Ok(summary)
 }
 
 /// What the importer would persist for the Lightroom catalog: a recipe for
@@ -2735,17 +2949,34 @@ fn normalize_recipe(
     }
     let crop_values =
         ["CropLeft", "CropTop", "CropRight", "CropBottom"].map(|key| number(values, key));
+    let crop_angle = number(values, "CropAngle");
     if capabilities.crop
-        && let [Some(left), Some(top), Some(right), Some(bottom)] = crop_values
+        && (crop_values.iter().any(Option::is_some)
+            || crop_angle.is_some_and(|angle| angle.abs() > 0.001))
     {
-        recipe.crop = Some(Crop {
-            left,
-            top,
-            right,
-            bottom,
-            angle_degrees: number(values, "CropAngle").unwrap_or(0.0),
-            constrain_aspect: boolean(values, "CropConstrainAspectRatio").unwrap_or(false),
-        });
+        // Lightroom omits any crop edge that remains at its uncropped default
+        // (0.0 for Left/Top, 1.0 for Right/Bottom), so fill omitted edges with
+        // their defaults rather than discarding the entire crop.
+        let left = crop_values[0].unwrap_or(0.0).clamp(0.0, 1.0);
+        let top = crop_values[1].unwrap_or(0.0).clamp(0.0, 1.0);
+        let right = crop_values[2].unwrap_or(1.0).clamp(0.0, 1.0);
+        let bottom = crop_values[3].unwrap_or(1.0).clamp(0.0, 1.0);
+        let angle_degrees = crop_angle.unwrap_or(0.0);
+        let is_identity = left <= 0.0
+            && top <= 0.0
+            && right >= 1.0
+            && bottom >= 1.0
+            && angle_degrees.abs() <= 0.001;
+        if !is_identity && left < right && top < bottom {
+            recipe.crop = Some(Crop {
+                left,
+                top,
+                right,
+                bottom,
+                angle_degrees,
+                constrain_aspect: boolean(values, "CropConstrainAspectRatio").unwrap_or(false),
+            });
+        }
     }
     if capabilities.detail {
         let keys = [
@@ -2841,16 +3072,16 @@ fn normalize_recipe(
         }
     }
     if capabilities.grain {
-        let size = number(values, "GrainSize").unwrap_or(25.0);
-        let roughness = number(values, "GrainFrequency");
-        if size != 25.0 || roughness.is_some() {
+        let amount = number(values, "GrainAmount").unwrap_or(0.0);
+        if amount > 0.0 {
+            let size = number(values, "GrainSize").unwrap_or(25.0);
+            let roughness = number(values, "GrainFrequency").unwrap_or(50.0);
             recipe.grain = Some(GrainRecipe {
-                amount: ((size - 25.0).abs() / 32.0 * 25.0).clamp(0.0, 25.0),
-                size,
-                roughness: roughness.unwrap_or(50.0),
+                amount: amount.clamp(0.0, 100.0),
+                size: size.clamp(0.0, 100.0),
+                roughness: roughness.clamp(0.0, 100.0),
                 seed: 0,
             });
-            warnings.push("grain amount is inferred because Lightroom did not serialize it".into());
         }
     }
 
@@ -2950,7 +3181,8 @@ fn normalize_recipe(
                     || key.starts_with("LensProfile")
                     || key.starts_with("Perspective")))
             || (capabilities.healing && matches!(key.as_str(), "RetouchInfo" | "RetouchAreas"))
-            || (capabilities.grain && matches!(key.as_str(), "GrainSize" | "GrainFrequency"));
+            || (capabilities.grain
+                && matches!(key.as_str(), "GrainAmount" | "GrainSize" | "GrainFrequency"));
         if !supported {
             flatten_property_paths(key, value, &mut unsupported);
         }

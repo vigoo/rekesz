@@ -7,9 +7,9 @@ use super::log_detail::{apply_log_gain, decompose, smoothstep};
 use crate::rendering::develop::{actions, check, decode_error};
 
 /// Guided-filter radius for the base layer, referenced to a 1080-pixel short
-/// edge. Lightroom's Clarity is a large-radius midtone local contrast; an
-/// 8px band at reference size keeps it far above sharpening scales.
-const BASE_RADIUS: f32 = 8.0;
+/// edge. Lightroom's Clarity is a large-radius midtone local contrast (~2% of
+/// short edge), well above Texture and sharpening scales.
+const BASE_RADIUS: f32 = 24.0;
 /// Guided-filter regularization in the log2-luma domain.
 const BASE_EPSILON: f32 = 0.25;
 /// Positive amounts are amplified relative to negative ones, matching the

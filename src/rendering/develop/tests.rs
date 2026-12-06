@@ -428,3 +428,68 @@ fn presence_at_zero_is_a_pixel_identical_noop() {
         "u8 to linear to u8 must round-trip exactly"
     );
 }
+
+#[test]
+fn rotated_crop_preserves_lightroom_aspect_ratio_and_straightens_horizon() {
+    // 300x400 portrait (3:4) with Lightroom's exact +3 deg inscribed 3:4 crop.
+    let crop = crate::catalog::Crop {
+        left: 0.065313,
+        top: 0.014287,
+        right: 0.934687,
+        bottom: 0.985713,
+        angle_degrees: 3.0,
+        constrain_aspect: true,
+    };
+    let crop_box = resolve_display_crop_box(crop, 300, 400, Some(1)).expect("valid crop box");
+    let aspect = crop_box.width / crop_box.height;
+    assert!(
+        (aspect - 0.75).abs() < 1e-3,
+        "expected 3:4 aspect ratio, got {aspect:.5}"
+    );
+
+    // Draw a line sloping down +3 deg to the right; straightening must make it horizontal.
+    let mut image = RgbaImage::from_pixel(300, 400, Rgba([0, 0, 0, 255]));
+    let tan3 = 3.0_f32.to_radians().tan();
+    for x in 0..300_u32 {
+        let y = (200.0 + (x as f32 - 150.0) * tan3).round() as i32;
+        for dy in -1..=1 {
+            let py = y + dy;
+            if (0..400).contains(&py) {
+                image.put_pixel(x, py as u32, Rgba([255, 255, 255, 255]));
+            }
+        }
+    }
+    let mut cropped = image;
+    CropAction {
+        parameters: crop,
+        orientation_applied: Some(1),
+    }
+    .apply(&mut cropped, &AtomicBool::new(false))
+    .unwrap();
+    let mid_y = cropped.height() / 2;
+    for x in [20, cropped.width() / 2, cropped.width() - 20] {
+        let bright = (mid_y - 2..=mid_y + 2).any(|y| cropped.get_pixel(x, y)[0] > 180);
+        assert!(bright, "straightened horizon missing near mid_y at x={x}");
+    }
+}
+
+#[test]
+fn oriented_crop_maps_sensor_coordinates_through_exif_orientation_8() {
+    // 600x400 sensor rotated 90 deg CCW (EXIF orientation 8) -> 400x600 display.
+    // Lightroom's CropLeft=0.12 (sensor left) corresponds to display bottom;
+    // CropTop=0.07 (sensor top) corresponds to display left.
+    let crop = crate::catalog::Crop {
+        left: 0.040598,
+        top: 0.146150,
+        right: 0.959402,
+        bottom: 0.853850,
+        angle_degrees: -6.5099,
+        constrain_aspect: true,
+    };
+    let crop_box = resolve_display_crop_box(crop, 400, 600, Some(8)).expect("valid crop box");
+    let aspect = crop_box.width / crop_box.height;
+    assert!(
+        (aspect - (2.0 / 3.0)).abs() < 1e-3,
+        "expected 2:3 portrait aspect ratio, got {aspect:.5}"
+    );
+}

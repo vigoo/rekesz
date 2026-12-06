@@ -45,6 +45,7 @@ fn developed_recipe_uses_identity_exposure_instead_of_rendering_black() {
         pixels,
         &settings,
         automatic,
+        None,
         &AtomicBool::new(false),
     )
     .unwrap();
@@ -71,9 +72,16 @@ fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
         .collect();
     let settings = PhotographicSettings::default();
     let cancelled = AtomicBool::new(false);
-    let (rendered, _) =
-        render_linear_rgb_with_exposure(width, height, pixels.clone(), &settings, 1.0, &cancelled)
-            .unwrap();
+    let (rendered, _) = render_linear_rgb_with_exposure(
+        width,
+        height,
+        pixels.clone(),
+        &settings,
+        1.0,
+        None,
+        &cancelled,
+    )
+    .unwrap();
 
     let exposure = 2.0_f32.powf(settings.exposure_compensation_stops);
     let raw = rendered.as_raw();
@@ -102,8 +110,38 @@ fn parallel_render_linear_rgb_matches_exact_srgb_and_observes_cancellation() {
             pixels,
             &settings,
             1.0,
+            None,
             &AtomicBool::new(true),
         )
         .is_err()
     );
+}
+
+#[test]
+fn dng_profile_tone_curve_replaces_aces_and_preserves_hue() {
+    use crate::rendering::decoded::DngToneCurve;
+
+    // Curve that maps linear 0.25 -> 0.15 (darker than aces_fitted(0.25) ~= 0.376).
+    let curve = DngToneCurve::from_flat_pairs(&[0.0, 0.0, 0.25, 0.15, 1.0, 1.0]).unwrap();
+    let pixels = vec![[0.25, 0.25, 0.25], [0.5, 0.25, 0.1]];
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    let (with_curve, _) = render_linear_rgb_with_exposure(
+        2,
+        1,
+        pixels.clone(),
+        &settings,
+        1.0,
+        Some(&curve),
+        &cancelled,
+    )
+    .unwrap();
+    let (with_aces, _) =
+        render_linear_rgb_with_exposure(2, 1, pixels, &settings, 1.0, None, &cancelled).unwrap();
+
+    // Neutral gray is noticeably darker under the DNG profile curve than ACES.
+    assert!(with_curve.get_pixel(0, 0)[0] < with_aces.get_pixel(0, 0)[0]);
+    // Warm pixel preserves channel ordering R > G > B.
+    let warm = with_curve.get_pixel(1, 0);
+    assert!(warm[0] > warm[1] && warm[1] > warm[2], "{warm:?}");
 }

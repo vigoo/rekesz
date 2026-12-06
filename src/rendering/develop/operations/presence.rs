@@ -43,7 +43,7 @@ impl Presence {
             ]);
         }
         if let Some(dehaze) = self.dehaze {
-            core::apply_dehaze(&mut pixels, width, height, dehaze, display_tone, cancelled)?;
+            core::apply_dehaze(&mut pixels, width, height, dehaze, cancelled)?;
         }
         if let Some(texture) = self.texture {
             core::apply_texture(&mut pixels, width, height, texture, display_tone, cancelled)?;

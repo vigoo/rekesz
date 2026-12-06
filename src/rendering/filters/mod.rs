@@ -8,9 +8,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use image::imageops::FilterType;
-use image::{ImageBuffer, Luma};
-
 /// Short-edge fraction relative to the 1080-pixel reference size.
 pub fn size_scale(width: usize, height: usize) -> f32 {
     width.min(height) as f32 / 1080.0
@@ -168,6 +165,12 @@ fn box_extreme(
     maximum: bool,
     cancelled: &AtomicBool,
 ) -> Result<Vec<f32>, String> {
+    if width == 0 || height == 0 || plane.is_empty() {
+        return Ok(Vec::new());
+    }
+    if plane.len() != width.saturating_mul(height) {
+        return Err("box_extreme plane length does not match dimensions".to_owned());
+    }
     let mut scratch = vec![0.0; plane.len()];
     extreme_horizontal(
         plane,
@@ -205,6 +208,9 @@ fn extreme_horizontal(
     maximum: bool,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
     let mut window: VecDeque<(usize, f32)> = VecDeque::with_capacity(4 * radius + 2);
     for y in 0..height {
         if y % 16 == 0 {
@@ -245,6 +251,9 @@ fn extreme_vertical(
     maximum: bool,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
     let mut windows: Vec<VecDeque<(usize, f32)>> = (0..width)
         .map(|_| VecDeque::with_capacity(4 * radius + 2))
         .collect();
@@ -309,12 +318,12 @@ pub fn guided_smooth(
     let (a_full, b_full) = if (work_width, work_height) == (width, height) {
         guided_coefficients(plane, width, height, radius, eps, cancelled)?
     } else {
-        let work_plane = resize_plane(plane, width, height, work_width, work_height)?;
+        let work_plane = resize_plane(plane, width, height, work_width, work_height, cancelled)?;
         let (a, b) =
             guided_coefficients(&work_plane, work_width, work_height, radius, eps, cancelled)?;
         (
-            resize_plane(&a, work_width, work_height, width, height)?,
-            resize_plane(&b, work_width, work_height, width, height)?,
+            resize_plane(&a, work_width, work_height, width, height, cancelled)?,
+            resize_plane(&b, work_width, work_height, width, height, cancelled)?,
         )
     };
     let mut output = vec![0.0; plane.len()];
@@ -365,21 +374,147 @@ fn guided_coefficients(
     Ok((mean_a, mean_b))
 }
 
+/// Unclamped separable triangle-kernel resampler for arbitrary `f32` planes
+/// (including negative `log2(luma)` and unbounded guided-filter `b` terms).
+/// `image::imageops::resize` on `Luma<f32>` clamps values to `[0.0, 1.0]`,
+/// which corrupts log-domain planes whenever the working-resolution path runs.
 fn resize_plane(
     plane: &[f32],
     width: usize,
     height: usize,
     new_width: usize,
     new_height: usize,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<f32>, String> {
-    let w = u32::try_from(width).map_err(|_| "plane width exceeds u32".to_owned())?;
-    let h = u32::try_from(height).map_err(|_| "plane height exceeds u32".to_owned())?;
-    let nw = u32::try_from(new_width).map_err(|_| "target plane width exceeds u32".to_owned())?;
-    let nh = u32::try_from(new_height).map_err(|_| "target plane height exceeds u32".to_owned())?;
-    let source = ImageBuffer::<Luma<f32>, Vec<f32>>::from_raw(w, h, plane.to_vec())
-        .ok_or_else(|| "invalid plane buffer dimensions for resize".to_owned())?;
-    let resized = image::imageops::resize(&source, nw, nh, FilterType::Triangle);
-    Ok(resized.into_raw())
+    if plane.len() != width.saturating_mul(height) || width == 0 || height == 0 {
+        return Err("invalid plane buffer dimensions for resize".to_owned());
+    }
+    if new_width == 0 || new_height == 0 {
+        return Err("target plane dimensions must be non-zero".to_owned());
+    }
+    if width == new_width && height == new_height {
+        return Ok(plane.to_vec());
+    }
+
+    let horiz = resample_horizontal(plane, width, height, new_width, cancelled)?;
+    resample_vertical(&horiz, new_width, height, new_height, cancelled)
+}
+
+fn resample_horizontal(
+    src: &[f32],
+    width: usize,
+    height: usize,
+    new_width: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<f32>, String> {
+    if width == new_width {
+        return Ok(src.to_vec());
+    }
+    let ratio = width as f64 / new_width as f64;
+    let support = ratio.max(1.0);
+    let inv_support = 1.0 / support;
+
+    let mut taps: Vec<(usize, usize, Vec<f64>)> = Vec::with_capacity(new_width);
+    for dx in 0..new_width {
+        let center = (dx as f64 + 0.5) * ratio - 0.5;
+        let left = (center - support).ceil().max(0.0) as usize;
+        let right = (center + support).floor().min((width - 1) as f64).max(0.0) as usize;
+        let mut weights = Vec::with_capacity(right.saturating_sub(left) + 1);
+        let mut sum = 0.0_f64;
+        for sx in left..=right {
+            let dist = (sx as f64 - center).abs() * inv_support;
+            let w = (1.0 - dist).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for w in &mut weights {
+                *w *= inv;
+            }
+        } else {
+            weights.clear();
+        }
+        taps.push((left, right, weights));
+    }
+
+    let mut out = vec![0.0_f32; new_width * height];
+    for y in 0..height {
+        if y % 16 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        let src_row = &src[y * width..(y + 1) * width];
+        let dst_row = &mut out[y * new_width..(y + 1) * new_width];
+        for (dx, (left, right, weights)) in taps.iter().enumerate() {
+            if *left > *right || weights.is_empty() {
+                let nearest = (((dx as f64 + 0.5) * ratio - 0.5)
+                    .round()
+                    .clamp(0.0, (width - 1) as f64)) as usize;
+                dst_row[dx] = sanitize_f64(src_row[nearest]) as f32;
+                continue;
+            }
+            let mut acc = 0.0_f64;
+            for (offset, &w) in weights.iter().enumerate() {
+                acc += sanitize_f64(src_row[*left + offset]) * w;
+            }
+            dst_row[dx] = acc as f32;
+        }
+    }
+    Ok(out)
+}
+
+fn resample_vertical(
+    src: &[f32],
+    width: usize,
+    height: usize,
+    new_height: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<f32>, String> {
+    if height == new_height {
+        return Ok(src.to_vec());
+    }
+    let ratio = height as f64 / new_height as f64;
+    let support = ratio.max(1.0);
+    let inv_support = 1.0 / support;
+
+    let mut out = vec![0.0_f32; width * new_height];
+    for dy in 0..new_height {
+        if dy % 16 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        let center = (dy as f64 + 0.5) * ratio - 0.5;
+        let top = (center - support).ceil().max(0.0) as usize;
+        let bottom = (center + support).floor().min((height - 1) as f64).max(0.0) as usize;
+        let dst_row = &mut out[dy * width..(dy + 1) * width];
+
+        let mut weights = Vec::with_capacity(bottom.saturating_sub(top) + 1);
+        let mut sum = 0.0_f64;
+        for sy in top..=bottom {
+            let dist = (sy as f64 - center).abs() * inv_support;
+            let w = (1.0 - dist).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum <= 0.0 || top > bottom {
+            let nearest = (((dy as f64 + 0.5) * ratio - 0.5)
+                .round()
+                .clamp(0.0, (height - 1) as f64)) as usize;
+            let src_row = &src[nearest * width..(nearest + 1) * width];
+            for (dst, &val) in dst_row.iter_mut().zip(src_row) {
+                *dst = sanitize_f64(val) as f32;
+            }
+            continue;
+        }
+        let inv = 1.0 / sum;
+        for (offset, &w) in weights.iter().enumerate() {
+            let weight = (w * inv) as f32;
+            let src_row = &src[(top + offset) * width..(top + offset + 1) * width];
+            for (dst, &val) in dst_row.iter_mut().zip(src_row) {
+                *dst += sanitize_f64(val) as f32 * weight;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

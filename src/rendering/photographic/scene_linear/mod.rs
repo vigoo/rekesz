@@ -92,7 +92,6 @@ fn apply_detail_controls(
                 width as usize,
                 height as usize,
                 dehaze,
-                scene_tone,
                 cancelled,
             )?;
         }
@@ -216,13 +215,13 @@ fn apply_tonal_controls(
     {
         return Ok(());
     }
-    let contrast = recipe.contrast.unwrap_or(0.0) / 100.0;
-    let highlights = recipe.highlights.unwrap_or(0.0) / 100.0;
-    let shadows = recipe.shadows.unwrap_or(0.0) / 100.0;
-    let whites = recipe.whites.unwrap_or(0.0) / 100.0;
-    let blacks = recipe.blacks.unwrap_or(0.0) / 100.0;
-    let saturation = recipe.saturation.unwrap_or(0.0) / 100.0;
-    let vibrance = recipe.vibrance.unwrap_or(0.0) / 100.0;
+    let contrast = recipe.contrast.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let highlights = recipe.highlights.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let shadows = recipe.shadows.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let whites = recipe.whites.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let blacks = recipe.blacks.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let saturation = recipe.saturation.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+    let vibrance = recipe.vibrance.unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
     let has_tonal =
         contrast != 0.0 || highlights != 0.0 || shadows != 0.0 || whites != 0.0 || blacks != 0.0;
     let has_color = saturation != 0.0 || vibrance != 0.0;
@@ -234,12 +233,20 @@ fn apply_tonal_controls(
             let raw_luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
             if raw_luma > 1e-6 {
                 let normalized = raw_luma / (1.0 + raw_luma);
-                let shadow_mask = (1.0 - normalized).powi(2);
-                let highlight_mask = normalized.powi(2);
-                let mut luma = raw_luma;
-                luma *= 1.0 + shadows * shadow_mask * 0.5 + highlights * highlight_mask * 0.5;
-                luma *= 1.0 + blacks * shadow_mask * 0.25 + whites * highlight_mask * 0.25;
-                luma = 0.18 * (luma / 0.18).max(1e-6).powf(1.0 + contrast);
+                let perceptual = normalized.powf(1.0 / 2.2);
+                let shadow_mask = (1.0 - perceptual).powi(2);
+                let highlight_mask = ((perceptual - 0.20) / 0.80).clamp(0.0, 1.0).powi(2);
+                let black_mask = (1.0 - perceptual).powi(3);
+                let white_mask = perceptual.powi(2);
+                let mut luma = raw_luma
+                    * 2.0_f32.powf(
+                        shadows * shadow_mask * 1.45
+                            + highlights * highlight_mask * 1.25
+                            + blacks * black_mask * 1.10
+                            + whites * white_mask * 1.10,
+                    );
+                let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
+                luma = 0.18 * (luma / 0.18).max(1e-6).powf(contrast_gamma);
                 let ratio = luma.max(0.0) / raw_luma;
                 for channel in pixel.iter_mut() {
                     *channel *= ratio;
@@ -248,11 +255,16 @@ fn apply_tonal_controls(
         }
         if has_color {
             let luma = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
-            let chroma = pixel
-                .iter()
-                .map(|channel| (channel - luma).abs())
-                .fold(0.0_f32, f32::max);
-            let adaptive = (1.0 + saturation + vibrance * (1.0 - chroma.min(1.0))).max(0.0);
+            let max_c = pixel[0].max(pixel[1]).max(pixel[2]).max(0.0);
+            let min_c = pixel[0].min(pixel[1]).min(pixel[2]).max(0.0);
+            let sat_ratio = if max_c > 1e-6 {
+                ((max_c - min_c) / max_c).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let vib_factor = (1.0 + vibrance * 0.60 * (1.0 - sat_ratio)).max(0.20);
+            let sat_factor = (1.0 + saturation).max(0.0);
+            let adaptive = sat_factor * vib_factor;
             for channel in pixel.iter_mut() {
                 *channel = (luma + (*channel - luma) * adaptive).max(0.0);
             }
@@ -260,19 +272,14 @@ fn apply_tonal_controls(
         if let Some(curve) = &recipe.tone_curve {
             let before = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
             if before > 1e-6 {
-                // Evaluate the curve in [0, 1] and preserve scene-linear
-                // highlight headroom above 1.0 by scaling smoothly from the
-                // curve's white endpoint instead of hard-clipping at 1.0.
-                let after = if before <= 1.0 {
-                    crate::rendering::develop::sample_curve(curve, before)
-                } else {
-                    let top = crate::rendering::develop::sample_curve(curve, 1.0);
-                    top + (before - 1.0)
-                };
+                let after = eval_srgb_curve_linear(curve, before);
                 let ratio = after.max(0.0) / before;
                 for channel in pixel.iter_mut() {
                     *channel *= ratio;
                 }
+            } else {
+                let after = eval_srgb_curve_linear(curve, 0.0);
+                *pixel = [after, after, after];
             }
         }
         for (channel, curve) in [
@@ -284,16 +291,29 @@ fn apply_tonal_controls(
         .enumerate()
         {
             if let Some(curve) = curve {
-                let value = pixel[channel].max(0.0);
-                pixel[channel] = if value <= 1.0 {
-                    crate::rendering::develop::sample_curve(curve, value)
-                } else {
-                    crate::rendering::develop::sample_curve(curve, 1.0) + (value - 1.0)
-                };
+                pixel[channel] = eval_srgb_curve_linear(curve, pixel[channel]);
             }
         }
     }
     Ok(())
+}
+
+/// Evaluates an sRGB-encoded Lightroom `ToneCurvePV2012` curve on a
+/// scene-linear value by mapping `[0, 1]` through perceptual gamma (`1/2.2` →
+/// curve → `2.2`) while preserving highlight headroom above `1.0` smoothly.
+fn eval_srgb_curve_linear(curve: &[[f32; 2]], linear: f32) -> f32 {
+    let value = linear.max(0.0);
+    if value <= 1.0 {
+        let perceptual = value.powf(1.0 / 2.2);
+        crate::rendering::develop::sample_curve(curve, perceptual)
+            .clamp(0.0, 1.0)
+            .powf(2.2)
+    } else {
+        let top = crate::rendering::develop::sample_curve(curve, 1.0)
+            .clamp(0.0, 1.0)
+            .powf(2.2);
+        top + (value - 1.0)
+    }
 }
 
 #[cfg(test)]

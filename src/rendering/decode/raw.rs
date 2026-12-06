@@ -124,10 +124,16 @@ fn decode_raw_for_analysis(
         .filter(|rational| rational.d > 0)
         .map(|rational| rational.n as f32 / rational.d as f32)
         .filter(|value| value.is_finite() && *value > 0.0);
+    let dng_baseline_exposure = dng_baseline_exposure(&*decoder);
+    let dng_gain_table_map = dng_gain_table_map(&*decoder);
+    let dng_profile_tone_curve = dng_profile_tone_curve(&*decoder);
     Ok(decoded_source_from_raw(DecodedRaw {
         raw,
         orientation,
         focal_length,
+        dng_baseline_exposure,
+        dng_gain_table_map,
+        dng_profile_tone_curve,
     }))
 }
 
@@ -229,11 +235,102 @@ fn decode_raw(
         .filter(|rational| rational.d > 0)
         .map(|rational| rational.n as f32 / rational.d as f32)
         .filter(|value| value.is_finite() && *value > 0.0);
+    let dng_baseline_exposure = dng_baseline_exposure(&*decoder);
+    let dng_gain_table_map = dng_gain_table_map(&*decoder);
+    let dng_profile_tone_curve = dng_profile_tone_curve(&*decoder);
     Ok(DecodedRaw {
         raw,
         orientation,
         focal_length,
+        dng_baseline_exposure,
+        dng_gain_table_map,
+        dng_profile_tone_curve,
     })
+}
+
+/// Reads the DNG `ProfileToneCurve` (`0xC6FC`) from the decoder's already-parsed
+/// root IFD without re-opening the file.
+fn dng_profile_tone_curve(
+    decoder: &dyn rawler::decoders::Decoder,
+) -> Option<crate::rendering::decoded::DngToneCurve> {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let root = decoder.ifd(WellKnownIFD::Root).ok().flatten()?;
+    let entry = root.get_entry(DngTag::ProfileToneCurve)?;
+    match &entry.value {
+        Value::Float(values) => crate::rendering::decoded::DngToneCurve::from_flat_pairs(values),
+        _ => None,
+    }
+}
+
+/// Reads the DNG 1.6 `ProfileGainTableMap` (`0xCD2D`) from the decoder's
+/// already-parsed raw IFD (with root IFD fallback) without re-opening the file.
+fn dng_gain_table_map(
+    decoder: &dyn rawler::decoders::Decoder,
+) -> Option<crate::rendering::decoded::DngGainTableMap> {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let entry_bytes = |wk: WellKnownIFD| -> Option<Vec<u8>> {
+        let ifd = decoder.ifd(wk).ok().flatten()?;
+        let entry = ifd.get_entry(DngTag::ProfileGainTableMap)?;
+        match &entry.value {
+            Value::Undefined(bytes) | Value::Byte(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
+    };
+    let bytes = entry_bytes(WellKnownIFD::Raw).or_else(|| entry_bytes(WellKnownIFD::Root))?;
+    crate::rendering::decoded::DngGainTableMap::parse(&bytes)
+}
+
+/// Reads the DNG `BaselineExposure` (`0xC62A`) plus optional
+/// `BaselineExposureOffset` (`0xC7A5`) tags directly from the decoder's
+/// already-parsed root IFD without re-opening the file.
+///
+/// Per DNG spec, either tag defaults to `0.0` EV when omitted in a DNG file;
+/// non-DNG cameras return `None` so the proprietary RAW baseline heuristic
+/// applies.
+fn dng_baseline_exposure(decoder: &dyn rawler::decoders::Decoder) -> Option<f32> {
+    use rawler::{
+        decoders::{FormatHint, WellKnownIFD},
+        formats::tiff::Value,
+        tags::DngTag,
+    };
+
+    let root = decoder.ifd(WellKnownIFD::Root).ok().flatten();
+    let read_ev = |tag: DngTag| -> Option<f32> {
+        let entry = root.as_ref()?.get_entry(tag)?;
+        match &entry.value {
+            Value::SRational(values) => {
+                let rational = values.first()?;
+                if rational.d == 0 {
+                    return None;
+                }
+                let ev = rational.n as f32 / rational.d as f32;
+                ev.is_finite().then_some(ev)
+            }
+            Value::Rational(values) => {
+                let rational = values.first()?;
+                if rational.d == 0 {
+                    return None;
+                }
+                let ev = rational.n as f32 / rational.d as f32;
+                ev.is_finite().then_some(ev)
+            }
+            _ => None,
+        }
+    };
+    let base = read_ev(DngTag::BaselineExposure);
+    let offset = read_ev(DngTag::BaselineExposureOffset);
+    match (base, offset) {
+        (Some(base), offset) => combine_dng_baseline_exposure(base, offset.unwrap_or(0.0)),
+        (None, Some(offset)) => combine_dng_baseline_exposure(0.0, offset),
+        (None, None) => (decoder.format_hint() == FormatHint::DNG).then_some(0.0),
+    }
+}
+
+fn combine_dng_baseline_exposure(base: f32, offset: f32) -> Option<f32> {
+    let total = base + offset;
+    total.is_finite().then(|| total.clamp(-6.0, 6.0))
 }
 
 fn raw_decode_admitted(

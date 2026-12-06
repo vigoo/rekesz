@@ -21,7 +21,7 @@ pub(super) fn render_linear_rgb(
     cancelled: &AtomicBool,
 ) -> Result<(RgbImage, f32), String> {
     let automatic = exposure_multiplier(&pixels, settings.auto_exposure, cancelled)?;
-    render_linear_rgb_with_exposure(width, height, pixels, settings, automatic, cancelled)
+    render_linear_rgb_with_exposure(width, height, pixels, settings, automatic, None, cancelled)
 }
 
 pub(super) fn render_linear_rgb_with_exposure(
@@ -30,6 +30,7 @@ pub(super) fn render_linear_rgb_with_exposure(
     pixels: Vec<[f32; 3]>,
     settings: &PhotographicSettings,
     automatic: f32,
+    dng_profile_tone_curve: Option<&crate::rendering::decoded::DngToneCurve>,
     cancelled: &AtomicBool,
 ) -> Result<(RgbImage, f32), String> {
     check_cancelled(cancelled)?;
@@ -47,10 +48,22 @@ pub(super) fn render_linear_rgb_with_exposure(
             .iter_mut()
             .zip(src_chunk.iter())
         {
-            for c in 0..3 {
-                let linear = (pixel[c].max(0.0) * exposure).max(0.0);
-                let mapped = tone_mapping::map(tone_mapper, linear);
-                dst[c] = srgb_lut.encode(mapped);
+            if let Some(curve) = dng_profile_tone_curve {
+                let exposed = [
+                    (pixel[0].max(0.0) * exposure).max(0.0),
+                    (pixel[1].max(0.0) * exposure).max(0.0),
+                    (pixel[2].max(0.0) * exposure).max(0.0),
+                ];
+                let mapped = curve.map_rgb(exposed);
+                for c in 0..3 {
+                    dst[c] = srgb_lut.encode(mapped[c]);
+                }
+            } else {
+                for c in 0..3 {
+                    let linear = (pixel[c].max(0.0) * exposure).max(0.0);
+                    let mapped = tone_mapping::map(tone_mapper, linear);
+                    dst[c] = srgb_lut.encode(mapped);
+                }
             }
         }
         Ok(())

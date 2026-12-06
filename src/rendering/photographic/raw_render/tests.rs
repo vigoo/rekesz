@@ -2,7 +2,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use image::GenericImageView;
 
-use super::{downsample_linear, render_linear, render_linear_with_exposure};
+use super::{LinearRenderOptions, downsample_linear, render_linear, render_linear_with_exposure};
 use crate::{
     catalog::{DetailRecipe, DevelopRecipe, MonochromeRecipe},
     rendering::photographic::{PhotographicSettings, rawler_stage::LinearRgb},
@@ -64,7 +64,7 @@ fn authored_linear_pipeline_has_stable_pixels_and_metadata() {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
         });
     assert_eq!(image.dimensions(), (height, width));
-    assert_eq!(hash, 13_824_727_338_061_481_894);
+    assert_eq!(hash, 12_852_577_930_229_158_892);
     assert_eq!(metadata.automatic_exposure_stops, 0.0);
     assert!((metadata.total_exposure_stops - 1.1).abs() < f32::EPSILON);
     assert_eq!(metadata.orientation_applied, Some(6));
@@ -140,7 +140,10 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
         None,
         &settings,
         None,
-        Some(full_exposure),
+        &LinearRenderOptions {
+            precomputed_automatic: Some(full_exposure),
+            ..LinearRenderOptions::default()
+        },
         &not_cancelled,
     )
     .unwrap();

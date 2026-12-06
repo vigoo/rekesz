@@ -409,10 +409,21 @@ impl RenderBackend {
                     let pre_w = source_image.width();
                     let pre_h = source_image.height();
                     if let Some(crop) = recipe.crop {
-                        effective_face_transform = effective_face_transform
-                            .then(FaceTransform::develop_crop(crop, pre_w, pre_h));
+                        effective_face_transform = effective_face_transform.then(
+                            FaceTransform::develop_crop_with_orientation(
+                                crop,
+                                pre_w,
+                                pre_h,
+                                orientation_applied,
+                            ),
+                        );
                     }
-                    develop::apply(&source_image, recipe, cancelled)?
+                    develop::apply_with_orientation(
+                        &source_image,
+                        recipe,
+                        orientation_applied,
+                        cancelled,
+                    )?
                 }
             }
             _ => (source_image, 0, 0),
@@ -562,30 +573,43 @@ impl FaceTransform {
         ])
     }
 
-    /// Affine transform matching `CropAction`: optional same-bounds straighten
-    /// rotation around the image center followed by normalized crop `[left, top, right, bottom]`.
+    /// Affine transform matching `CropAction` for a display-oriented image
+    /// whose stored EXIF orientation was `orientation_applied`.
     pub fn develop_crop(crop: crate::catalog::Crop, width: u32, height: u32) -> Self {
-        let rotation = if crop.angle_degrees.abs() > 0.001 && width > 0 && height > 0 {
-            let aspect = width as f32 / height as f32;
-            let (sin, cos) = crop.angle_degrees.to_radians().sin_cos();
-            let a = cos;
-            let b = -sin / aspect;
-            let c = 0.5 - 0.5 * a - 0.5 * b;
-            let d = sin * aspect;
-            let e = cos;
-            let f = 0.5 - 0.5 * d - 0.5 * e;
-            Self([a, b, c, d, e, f])
-        } else {
-            Self::IDENTITY
+        Self::develop_crop_with_orientation(crop, width, height, None)
+    }
+
+    /// Affine transform matching `CropAction` with pre-EXIF-orientation crop
+    /// coordinates mapped into display space.
+    pub fn develop_crop_with_orientation(
+        crop: crate::catalog::Crop,
+        width: u32,
+        height: u32,
+        orientation_applied: Option<u8>,
+    ) -> Self {
+        let Some(crop_box) =
+            develop::resolve_display_crop_box(crop, width, height, orientation_applied)
+        else {
+            return Self::IDENTITY;
         };
-        let left = crop.left.clamp(0.0, 1.0);
-        let top = crop.top.clamp(0.0, 1.0);
-        let right = crop.right.clamp(0.0, 1.0);
-        let bottom = crop.bottom.clamp(0.0, 1.0);
-        if right <= left || bottom <= top {
-            return rotation;
-        }
-        rotation.then(Self::crop(left, top, 1.0 - right, 1.0 - bottom))
+        let w = width as f32;
+        let h = height as f32;
+        // Forward map from normalized display coords (nx, ny) -> normalized crop coords (ox, oy):
+        // px = nx * w, py = ny * h
+        // ox = ((px - cx) * u.x + (py - cy) * u.y) / out_w + 0.5
+        // oy = ((px - cx) * v.x + (py - cy) * v.y) / out_h + 0.5
+        let (cx, cy) = crop_box.center;
+        let (ux, uy) = crop_box.axis_u;
+        let (vx, vy) = crop_box.axis_v;
+        let inv_w = 1.0 / crop_box.width;
+        let inv_h = 1.0 / crop_box.height;
+        let a = ux * w * inv_w;
+        let b = uy * h * inv_w;
+        let c = 0.5 - (cx * ux + cy * uy) * inv_w;
+        let d = vx * w * inv_h;
+        let e = vy * h * inv_h;
+        let f = 0.5 - (cx * vx + cy * vy) * inv_h;
+        Self([a, b, c, d, e, f])
     }
 
     /// Returns `next(self(point))`.

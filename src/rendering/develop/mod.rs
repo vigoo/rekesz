@@ -35,9 +35,20 @@ pub mod warnings {
     pub const APPROXIMATED: u64 = 1 << 0;
 }
 
+pub(in crate::rendering) use operations::resolve_display_crop_box;
+
 pub fn apply(
     source: &DynamicImage,
     recipe: &DevelopRecipe,
+    cancelled: &AtomicBool,
+) -> image::ImageResult<(DynamicImage, u64, u64)> {
+    apply_with_orientation(source, recipe, None, cancelled)
+}
+
+pub fn apply_with_orientation(
+    source: &DynamicImage,
+    recipe: &DevelopRecipe,
+    orientation_applied: Option<u8>,
     cancelled: &AtomicBool,
 ) -> image::ImageResult<(DynamicImage, u64, u64)> {
     check(cancelled)?;
@@ -127,7 +138,10 @@ pub fn apply(
     }
     if let Some(parameters) = recipe.crop {
         execute(
-            &CropAction { parameters },
+            &CropAction {
+                parameters,
+                orientation_applied,
+            },
             &mut image,
             cancelled,
             &mut applied,
@@ -208,33 +222,6 @@ fn cancellable_box_blur(
                 count += 1;
             }
             output.put_pixel(x, y, Rgba(sum.map(|value| (value / count) as u8)));
-        }
-    }
-    Ok(output)
-}
-
-fn rotate_same_bounds(
-    image: &RgbaImage,
-    angle_degrees: f32,
-    cancelled: &AtomicBool,
-) -> image::ImageResult<RgbaImage> {
-    let mut output = RgbaImage::new(image.width(), image.height());
-    let angle = angle_degrees.to_radians();
-    let (sin, cos) = angle.sin_cos();
-    let cx = (image.width() as f32 - 1.0) * 0.5;
-    let cy = (image.height() as f32 - 1.0) * 0.5;
-    for y in 0..image.height() {
-        if y % 16 == 0 {
-            check(cancelled)?;
-        }
-        for x in 0..image.width() {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let sx = cos * dx + sin * dy + cx;
-            let sy = -sin * dx + cos * dy + cy;
-            if sx >= 0.0 && sy >= 0.0 && sx < image.width() as f32 && sy < image.height() as f32 {
-                output.put_pixel(x, y, bilinear_sample(image, sx, sy));
-            }
         }
     }
     Ok(output)

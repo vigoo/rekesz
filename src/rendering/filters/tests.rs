@@ -223,15 +223,21 @@ fn every_pass_reports_cancellation() {
 #[test]
 fn guided_smooth_working_resolution_path_stays_exact_on_constant_planes() {
     let cancelled = not_cancelled();
-    // Short edge above the 1080 working reference forces the downsample /
-    // upsample coefficient path.
-    let width = 64;
-    let height = 1200;
-    let plane = vec![2.5; width * height];
-    let smoothed =
-        guided_smooth(&plane, width, height, 8.0, 0.25, &cancelled).expect("guided succeeds");
-    for value in &smoothed {
-        assert!((value - 2.5).abs() < 1e-3, "{value}");
+    // Both dimensions above the 1080 working reference force the downsample /
+    // upsample coefficient path. Test both > 1.0 and negative log-luma planes
+    // so clamping to [0, 1] is caught immediately.
+    let width = 1120;
+    let height = 1120;
+    for constant in [2.5_f32, -3.75_f32] {
+        let plane = vec![constant; width * height];
+        let smoothed =
+            guided_smooth(&plane, width, height, 8.0, 0.25, &cancelled).expect("guided succeeds");
+        for &value in &smoothed {
+            assert!(
+                (value - constant).abs() < 1e-3,
+                "constant={constant} got {value}"
+            );
+        }
     }
 }
 
@@ -283,4 +289,18 @@ fn filters_handle_single_column_and_single_row_planes() {
     }
     let single = box_blur(&[7.0], 1, 1, 3, &cancelled).expect("single pixel blur succeeds");
     assert!((single[0] - 7.0).abs() < 1e-6);
+}
+
+#[test]
+fn box_min_handles_empty_planes_and_resize_sanitizes_and_cancels() {
+    let ok = not_cancelled();
+    assert!(box_min(&[], 0, 0, 3, &ok).unwrap().is_empty());
+
+    let mut dirty = vec![1.0_f32; 16 * 16];
+    dirty[0] = f32::NAN;
+    let resized = super::resize_plane(&dirty, 16, 16, 8, 8, &ok).unwrap();
+    assert!(resized.iter().all(|v| v.is_finite()));
+
+    let cancelled = AtomicBool::new(true);
+    assert!(super::resize_plane(&dirty, 16, 16, 8, 8, &cancelled).is_err());
 }

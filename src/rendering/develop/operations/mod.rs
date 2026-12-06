@@ -20,6 +20,7 @@ mod vignette;
 
 pub(super) use clarity::Clarity;
 pub(super) use crop::CropAction;
+pub(in crate::rendering) use crop::resolve_display_crop_box;
 pub(super) use detail::Detail;
 pub(super) use global::Global;
 pub(super) use grain::Grain;

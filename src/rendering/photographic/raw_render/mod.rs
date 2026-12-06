@@ -61,7 +61,32 @@ pub(in crate::rendering) fn render_raw_bounded(
             &entry.vignette,
         );
     }
-    let mut precomputed_automatic = None;
+    // DNG 1.6 ProfileGainTableMap (0xCD2D) operates on scene-linear RGB right
+    // after BaselineExposure and before any develop-recipe or auto-exposure
+    // pass, bringing HDR camera DNGs (Apple ProRAW, Pixel RAW, etc.) into
+    // standard display-ready dynamic range.
+    let pre_applied_dng_baseline = if let Some(gain_map) = &decoded.dng_gain_table_map {
+        let baseline_ev = decoded.dng_baseline_exposure.unwrap_or(0.0);
+        let pre_exposure = 2.0_f32.powf(baseline_ev);
+        gain_map.apply_with_exposure(
+            &mut linear.pixels,
+            linear.width,
+            linear.height,
+            pre_exposure,
+            cancelled,
+        )?;
+        Some(baseline_ev)
+    } else {
+        None
+    };
+    // When ProfileGainTableMap already brought an unedited DNG into display
+    // dynamic range, keep automatic exposure at identity (1.0) instead of
+    // stacking Rekesz's aesthetic auto-exposure on top of the camera's tone map.
+    let mut precomputed_automatic = if recipe.is_none() && pre_applied_dng_baseline.is_some() {
+        Some(1.0)
+    } else {
+        None
+    };
     if let Some(limit) = max_dimension
         && limit > 0
         && linear.width.max(linear.height) > limit
@@ -69,7 +94,7 @@ pub(in crate::rendering) fn render_raw_bounded(
         // Meter auto-exposure on the full-resolution linear frame before box
         // downsampling so baseline thumbnails match full-resolution Preview and
         // Full exposure stops even on noisy or letterboxed frames.
-        if recipe.is_none() {
+        if recipe.is_none() && precomputed_automatic.is_none() {
             precomputed_automatic = Some(super::exposure::exposure_multiplier(
                 &linear.pixels,
                 settings.auto_exposure,
@@ -78,12 +103,18 @@ pub(in crate::rendering) fn render_raw_bounded(
         }
         linear = downsample_linear(linear, limit, cancelled)?;
     }
+    let options = LinearRenderOptions {
+        dng_baseline_exposure: decoded.dng_baseline_exposure,
+        pre_applied_dng_baseline,
+        dng_profile_tone_curve: decoded.dng_profile_tone_curve.as_ref(),
+        precomputed_automatic,
+    };
     render_linear_with_exposure(
         linear,
         decoded.orientation,
         settings,
         recipe,
-        precomputed_automatic,
+        &options,
         cancelled,
     )
 }
@@ -147,6 +178,16 @@ fn downsample_linear(
     })
 }
 
+#[derive(Default)]
+struct LinearRenderOptions<'a> {
+    dng_baseline_exposure: Option<f32>,
+    /// Baseline EV already applied prior to `ProfileGainTableMap`, so it is
+    /// reported in `AppliedPhotographicTransform` without being applied twice.
+    pre_applied_dng_baseline: Option<f32>,
+    dng_profile_tone_curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
+    precomputed_automatic: Option<f32>,
+}
+
 #[cfg(test)]
 fn render_linear(
     linear: rawler_stage::LinearRgb,
@@ -155,7 +196,14 @@ fn render_linear(
     recipe: Option<&DevelopRecipe>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<(DynamicImage, AppliedPhotographicTransform), String> {
-    render_linear_with_exposure(linear, orientation, settings, recipe, None, cancelled)
+    render_linear_with_exposure(
+        linear,
+        orientation,
+        settings,
+        recipe,
+        &LinearRenderOptions::default(),
+        cancelled,
+    )
 }
 
 fn render_linear_with_exposure(
@@ -163,12 +211,19 @@ fn render_linear_with_exposure(
     orientation: Option<image::metadata::Orientation>,
     settings: &PhotographicSettings,
     recipe: Option<&DevelopRecipe>,
-    precomputed_automatic: Option<f32>,
+    options: &LinearRenderOptions<'_>,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<(DynamicImage, AppliedPhotographicTransform), String> {
     let recipe_exposure = recipe.and_then(|recipe| recipe.exposure_ev).unwrap_or(0.0);
-    let developed_baseline = if recipe.is_some() { 0.75 } else { 0.0 };
-    let automatic = match (recipe, precomputed_automatic) {
+    let scene_baseline = if options.pre_applied_dng_baseline.is_some() {
+        0.0
+    } else if recipe.is_some() {
+        options.dng_baseline_exposure.unwrap_or(0.75)
+    } else {
+        0.0
+    };
+    let reported_baseline = options.pre_applied_dng_baseline.unwrap_or(scene_baseline);
+    let automatic = match (recipe, options.precomputed_automatic) {
         (None, Some(automatic)) => automatic,
         _ => apply_recipe_scene_linear(
             &mut linear.pixels,
@@ -176,7 +231,7 @@ fn render_linear_with_exposure(
             linear.height,
             settings,
             recipe,
-            developed_baseline,
+            scene_baseline,
             cancelled,
         )?,
     };
@@ -187,6 +242,7 @@ fn render_linear_with_exposure(
         linear.pixels,
         &adjusted,
         automatic,
+        options.dng_profile_tone_curve,
         cancelled,
     )?;
     let mut image = DynamicImage::ImageRgb8(image);
@@ -194,7 +250,7 @@ fn render_linear_with_exposure(
         image.apply_orientation(orientation);
     }
     adjusted.exposure_compensation_stops += recipe_exposure;
-    adjusted.exposure_compensation_stops += developed_baseline;
+    adjusted.exposure_compensation_stops += reported_baseline;
     Ok((
         image,
         AppliedPhotographicTransform {
@@ -203,7 +259,7 @@ fn render_linear_with_exposure(
             total_exposure_stops: automatic_exposure_stops
                 + settings.exposure_compensation_stops
                 + recipe_exposure
-                + developed_baseline,
+                + reported_baseline,
             output_encoding: OutputEncoding::Srgb,
             orientation_applied: orientation.map(|value| value.to_exif()),
         },

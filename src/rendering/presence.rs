@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::rendering::filters::{box_min, guided_smooth, scaled_radius};
 
-/// Texture extracts a fine mid-frequency band; finer than Clarity's band,
-/// coarser than sharpening.
-/// Clarity band radius (matches the u8-domain operator's BASE_RADIUS).
-const CLARITY_RADIUS: f32 = 8.0;
+/// Clarity band radius referenced to a 1080-pixel short edge. Lightroom's
+/// Clarity is a broad midtone local-contrast operator (~2% of short edge)
+/// distinct from Texture's fine band.
+const CLARITY_RADIUS: f32 = 24.0;
 const CLARITY_EPSILON: f32 = 0.25;
 const CLARITY_POSITIVE_GAIN: f32 = 1.8;
 const CLARITY_SHAPE_SIGMA_POSITIVE: f32 = 0.8;
@@ -34,26 +34,29 @@ const TEXTURE_HIGHLIGHT_PROTECT_HIGH: f32 = 0.98;
 /// Log-luma samples below this floor are clamped before the logarithm.
 const LOG_LUMA_FLOOR: f32 = 1.0e-4;
 
+/// Dark-channel patch radius (referenced to 1080p short edge). Large enough
+/// to reject sensor speckles and fine texture without letting distant dark
+/// objects collapse the haze map across a uniform hazy ridge or sea.
+const DEHAZE_PATCH_RADIUS: f32 = 3.0;
 /// Dehaze transmission is refined with an edge-aware fit of the min-channel
 /// ratio; epsilon regularizes in that bounded ratio domain.
-const DEHAZE_RATIO_RADIUS: f32 = 8.0;
+const DEHAZE_RATIO_RADIUS: f32 = 14.0;
 const DEHAZE_RATIO_EPSILON: f32 = 0.05;
-/// Strength multiplier mapping the −100..100 slider onto transmission
-/// removal, and the floor that keeps recovery from exploding in dense haze.
-const DEHAZE_STRENGTH: f32 = 1.5;
-const DEHAZE_MIN_TRANSMISSION: f32 = 0.08;
-/// Recovery results this dark are partially rolled back toward the input so
-/// positive dehaze does not crush shadows it cannot see through; the floor
-/// keeps part of the effect even there.
-const DEHAZE_SHADOW_PROTECT_HIGH: f32 = 0.08;
-const DEHAZE_SHADOW_PROTECT_FLOOR: f32 = 0.35;
+/// Dark-channel removal factor (`omega` in He et al.) and scalar transmission
+/// floor in perceptual (gamma-compressed) space. Operating in perceptual space
+/// prevents RAW highlight headroom (> 1.0) from dwarfing the atmospheric veil
+/// while one scalar transmission across RGB eliminates neon hue artifacts.
+const DEHAZE_OMEGA: f32 = 0.90;
+const DEHAZE_MIN_TRANSMISSION: f32 = 0.34;
+const DEHAZE_GAMMA: f32 = 2.2;
 /// Saturation lift per unit of positive strength; haze removal genuinely
 /// desaturates the veiling light, so the recovered scene regains chroma.
-const DEHAZE_SATURATION_GAIN: f32 = 0.3;
-/// Adding haze weights the mix toward the atmospheric light by at least this
-/// much in already-hazy regions and at most this much plus the mapped depth.
-const DEHAZE_ADD_MIN_DEPTH: f32 = 0.4;
-const DEHAZE_ADD_MAX_STRENGTH: f32 = 0.7;
+const DEHAZE_SATURATION_GAIN: f32 = 0.28;
+/// Adding haze weights the mix toward the atmospheric light with a gentle
+/// convex curve in perceptual space so small negative amounts stay subtle.
+const DEHAZE_ADD_MIN_DEPTH: f32 = 0.30;
+const DEHAZE_ADD_MAX_STRENGTH: f32 = 0.55;
+const DEHAZE_ADD_EXPONENT: f32 = 1.3;
 const ATMOSPHERIC_HAZY_FRACTION: f32 = 0.95;
 const ATMOSPHERIC_BRIGHT_FRACTION: f32 = 0.95;
 const HISTOGRAM_BINS: usize = 1024;
@@ -92,13 +95,23 @@ pub fn apply_clarity(
     normalize_tone: fn(f32) -> f32,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let strength = amount.clamp(-100.0, 100.0) / 100.0;
-    if strength == 0.0 {
+    let strength = if amount.is_finite() {
+        amount.clamp(-100.0, 100.0) / 100.0
+    } else {
         return Ok(());
+    };
+    if strength == 0.0 || width == 0 || height == 0 || pixels.is_empty() {
+        return Ok(());
+    }
+    if pixels.len() != width.saturating_mul(height) {
+        return Err("apply_clarity buffer length does not match dimensions".to_owned());
     }
     let mut log_luma = vec![0.0_f32; pixels.len()];
     let mut tones = vec![0.0_f32; pixels.len()];
     for (index, pixel) in pixels.iter().enumerate() {
+        if index % 16_384 == 0 {
+            check_cancelled(cancelled)?;
+        }
         let luma = luminance(*pixel);
         tones[index] = normalize_tone(luma);
         log_luma[index] = luma.max(LOG_LUMA_FLOOR).log2();
@@ -150,13 +163,23 @@ pub fn apply_texture(
     normalize_tone: fn(f32) -> f32,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let strength = amount.clamp(-100.0, 100.0) / 100.0;
-    if strength == 0.0 {
+    let strength = if amount.is_finite() {
+        amount.clamp(-100.0, 100.0) / 100.0
+    } else {
         return Ok(());
+    };
+    if strength == 0.0 || width == 0 || height == 0 || pixels.is_empty() {
+        return Ok(());
+    }
+    if pixels.len() != width.saturating_mul(height) {
+        return Err("apply_texture buffer length does not match dimensions".to_owned());
     }
     let mut log_luma = vec![0.0_f32; pixels.len()];
     let mut tones = vec![0.0_f32; pixels.len()];
     for (index, pixel) in pixels.iter().enumerate() {
+        if index % 16_384 == 0 {
+            check_cancelled(cancelled)?;
+        }
         let luma = luminance(*pixel);
         tones[index] = normalize_tone(luma);
         log_luma[index] = luma.max(LOG_LUMA_FLOOR).log2();
@@ -211,50 +234,67 @@ fn shape_detail(detail: f32, sigma_positive: f32, sigma_negative: f32) -> f32 {
 }
 
 /// Removes haze for positive amounts by inverting the atmospheric scattering
-/// model with a dark-channel-prior transmission estimate, or adds haze for
-/// negative amounts by mixing toward the estimated atmospheric light.
+/// model in perceptual (gamma-compressed) space with a dark-channel-prior
+/// transmission estimate, or adds haze for negative amounts by mixing toward
+/// the estimated atmospheric light.
 pub fn apply_dehaze(
     pixels: &mut [[f32; 3]],
     width: usize,
     height: usize,
     amount: f32,
-    normalize_tone: fn(f32) -> f32,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let strength = amount.clamp(-100.0, 100.0) / 100.0;
-    if strength == 0.0 {
+    let strength = if amount.is_finite() {
+        amount.clamp(-100.0, 100.0) / 100.0
+    } else {
+        return Ok(());
+    };
+    if strength == 0.0 || width == 0 || height == 0 || pixels.is_empty() {
         return Ok(());
     }
+    if pixels.len() != width.saturating_mul(height) {
+        return Err("apply_dehaze buffer length does not match dimensions".to_owned());
+    }
+    let inv_gamma = 1.0 / DEHAZE_GAMMA;
+    // Build a perceptual-space copy capped at 1.0 for atmospheric-light and
+    // dark-channel estimation so RAW specular/cloud headroom (> 1.0) cannot
+    // dwarf the actual atmospheric veil.
+    let mut perc_pixels: Vec<[f32; 3]> = Vec::with_capacity(pixels.len());
     let mut dark_channel: Vec<f32> = Vec::with_capacity(pixels.len());
     for (index, pixel) in pixels.iter().enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
-        dark_channel.push(pixel[0].min(pixel[1]).min(pixel[2]));
+        let p = [
+            pixel[0].clamp(0.0, 1.0).powf(inv_gamma),
+            pixel[1].clamp(0.0, 1.0).powf(inv_gamma),
+            pixel[2].clamp(0.0, 1.0).powf(inv_gamma),
+        ];
+        dark_channel.push(p[0].min(p[1]).min(p[2]));
+        perc_pixels.push(p);
     }
-    let atmospheric_light = estimate_atmospheric_light(pixels, &dark_channel, cancelled)?;
+    let atmospheric_light = estimate_atmospheric_light(&perc_pixels, &dark_channel, cancelled)?;
     drop(dark_channel);
-    // True per-channel minimum of I_c / A_c; with a tinted atmospheric light
-    // this differs from the dark channel over its brightest channel.
     let light = [
         atmospheric_light[0].max(f32::EPSILON),
         atmospheric_light[1].max(f32::EPSILON),
         atmospheric_light[2].max(f32::EPSILON),
     ];
-    let mut ratio: Vec<f32> = Vec::with_capacity(pixels.len());
-    for (index, pixel) in pixels.iter().enumerate() {
+    let mut ratio: Vec<f32> = Vec::with_capacity(perc_pixels.len());
+    for (index, p) in perc_pixels.iter().enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
         ratio.push(
-            (pixel[0] / light[0])
-                .min(pixel[1] / light[1])
-                .min(pixel[2] / light[2])
-                .max(0.0),
+            (p[0] / light[0])
+                .min(p[1] / light[1])
+                .min(p[2] / light[2])
+                .clamp(0.0, 1.0),
         );
     }
-    let speckle_radius = scaled_radius(2.0, width, height);
-    let filtered = box_min(&ratio, width, height, speckle_radius, cancelled)?;
+    drop(perc_pixels);
+    let patch_radius = scaled_radius(DEHAZE_PATCH_RADIUS, width, height);
+    let filtered = box_min(&ratio, width, height, patch_radius, cancelled)?;
     drop(ratio);
     let haziness = guided_smooth(
         &filtered,
@@ -265,14 +305,7 @@ pub fn apply_dehaze(
         cancelled,
     )?;
     if strength > 0.0 {
-        remove_haze(
-            pixels,
-            strength,
-            &haziness,
-            &atmospheric_light,
-            normalize_tone,
-            cancelled,
-        )
+        remove_haze(pixels, strength, &haziness, &atmospheric_light, cancelled)
     } else {
         add_haze(pixels, -strength, &haziness, &atmospheric_light, cancelled)
     }
@@ -283,47 +316,62 @@ fn remove_haze(
     strength: f32,
     haziness: &[f32],
     atmospheric_light: &[f32; 3],
-    normalize_tone: fn(f32) -> f32,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    let inv_gamma = 1.0 / DEHAZE_GAMMA;
+    // Use achromatic atmospheric light so scenes without sky whose brightest
+    // patch is warm (rocks, dappled forest sun, skin) never inject strong
+    // complementary blue casts when dividing by transmission `t`.
+    let a_luma = luminance(*atmospheric_light).max(f32::EPSILON);
+    let light = [a_luma, a_luma, a_luma];
+
+    // Measure the global atmospheric veil floor (5th percentile of haziness).
+    // Clear scenes with true shadows have veil_floor near 0 and get gentle
+    // removal; genuinely fog-veiled scenes have a high global dark-channel
+    // floor and receive stronger, crisp haze clearing.
+    let veil_floor = estimate_veil_floor(haziness, cancelled)?;
+    let exponent = 1.35 + (veil_floor * 2.5).min(1.0) * 0.90;
+    let effective_strength = 1.0 - (1.0 - strength).powf(exponent);
+
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
-        let h = haziness[index].max(0.0);
-        let mapped = h / (h + 0.2);
-        let transmission = (1.0 - strength * DEHAZE_STRENGTH * mapped).max(DEHAZE_MIN_TRANSMISSION);
+        let perc = [
+            pixel[0].max(0.0).powf(inv_gamma),
+            pixel[1].max(0.0).powf(inv_gamma),
+            pixel[2].max(0.0).powf(inv_gamma),
+        ];
+        // Smoothly fade dehaze toward identity only for pixels at or above
+        // the veiling light so hazy skies (< A) dehaze cleanly while bright
+        // clouds and specular RAW headroom (> A) are never amplified.
+        let max_ratio = (perc[0] / light[0])
+            .max(perc[1] / light[1])
+            .max(perc[2] / light[2]);
+        let glint_fade = 1.0 - smoothstep(0.98, 1.08, max_ratio);
+        if glint_fade <= 1e-5 {
+            continue;
+        }
+
+        let h = haziness[index].clamp(0.0, 1.0);
+        let t_raw = (1.0 - effective_strength * DEHAZE_OMEGA * h).max(DEHAZE_MIN_TRANSMISSION);
+        let t = 1.0 - (1.0 - t_raw) * glint_fade;
+
+        // Invert atmospheric scattering in perceptual space with ONE scalar `t`
+        // across all three channels, then return to linear radiance.
         let mut recovered = [0.0_f32; 3];
         for channel in 0..3 {
-            let light = atmospheric_light[channel].max(f32::EPSILON);
-            let ratio = pixel[channel] / light;
-            // The inversion is physically bounded: channels at or above the
-            // veiling light cannot be amplified, and darker ones cannot
-            // recover past black.
-            let physical_floor = if ratio >= 1.0 {
-                1.0
-            } else {
-                (1.0 - ratio).max(DEHAZE_MIN_TRANSMISSION)
-            };
-            let bounded = transmission.max(physical_floor);
-            recovered[channel] = (pixel[channel] - light) / bounded + light;
+            let p_rec = ((perc[channel] - light[channel]) / t + light[channel]).max(0.0);
+            recovered[channel] = p_rec.powf(DEHAZE_GAMMA);
         }
-        let recovered_luma = normalize_tone(luminance(recovered).max(0.0));
-        let protect = DEHAZE_SHADOW_PROTECT_FLOOR
-            + (1.0 - DEHAZE_SHADOW_PROTECT_FLOOR)
-                * smoothstep(0.0, DEHAZE_SHADOW_PROTECT_HIGH, recovered_luma);
-        let mut blended = [0.0_f32; 3];
+
+        // Pivot chroma lift around the recovered pixel's luminance so neutral
+        // grays stay neutral and never go negative.
+        let final_luma = luminance(recovered).max(0.0);
+        let sat_boost = 1.0 + effective_strength * DEHAZE_SATURATION_GAIN * glint_fade;
         for channel in 0..3 {
-            let target = recovered[channel].max(0.0);
-            blended[channel] = (pixel[channel] + (target - pixel[channel]) * protect).max(0.0);
-        }
-        // Pivot the chroma lift around the recovered pixel's own luminance so
-        // neutral grays stay neutral and never go negative.
-        let blended_luma = luminance(blended).max(0.0);
-        for channel in 0..3 {
-            let chroma = blended[channel] - blended_luma;
-            pixel[channel] =
-                (blended_luma + chroma * (1.0 + strength * DEHAZE_SATURATION_GAIN)).max(0.0);
+            let chroma = recovered[channel] - final_luma;
+            pixel[channel] = (final_luma + chroma * sat_boost).max(0.0);
         }
     }
     Ok(())
@@ -336,19 +384,47 @@ fn add_haze(
     atmospheric_light: &[f32; 3],
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    let inv_gamma = 1.0 / DEHAZE_GAMMA;
+    let curved = strength.powf(DEHAZE_ADD_EXPONENT);
+    // Match `remove_haze`'s achromatic atmospheric light so negative dehaze
+    // adds a clean neutral veil instead of tinting warm sky-less scenes.
+    let a_luma = luminance(*atmospheric_light).max(f32::EPSILON);
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
-        let h = haziness[index].max(0.0);
-        let mapped = h / (h + 0.2);
-        let depth = DEHAZE_ADD_MIN_DEPTH + (1.0 - DEHAZE_ADD_MIN_DEPTH) * mapped;
-        let mix = (strength * DEHAZE_ADD_MAX_STRENGTH * depth).min(1.0);
-        for channel in 0..3 {
-            pixel[channel] = pixel[channel] * (1.0 - mix) + atmospheric_light[channel] * mix;
+        let h = haziness[index].clamp(0.0, 1.0);
+        let depth = DEHAZE_ADD_MIN_DEPTH + (1.0 - DEHAZE_ADD_MIN_DEPTH) * h;
+        let mix = (curved * DEHAZE_ADD_MAX_STRENGTH * depth).min(0.75);
+        for channel in pixel.iter_mut() {
+            let p = channel.max(0.0).powf(inv_gamma);
+            let target = p * (1.0 - mix) + a_luma * mix;
+            *channel = target.max(0.0).powf(DEHAZE_GAMMA);
         }
     }
     Ok(())
+}
+
+/// Computes the 5th-percentile global atmospheric veil floor of `haziness` in
+/// O(N) time via a fixed histogram.
+fn estimate_veil_floor(haziness: &[f32], cancelled: &AtomicBool) -> Result<f32, String> {
+    let mut histogram = [0_u32; HISTOGRAM_BINS];
+    for (index, &value) in haziness.iter().enumerate() {
+        if index % 16_384 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bin = (clamped * (HISTOGRAM_BINS - 1) as f32) as usize;
+        histogram[bin.min(HISTOGRAM_BINS - 1)] += 1;
+    }
+    let Some(bin) = percentile_bin(&histogram, 0.05) else {
+        return Ok(0.0);
+    };
+    Ok(bin as f32 / (HISTOGRAM_BINS - 1) as f32)
 }
 
 /// Estimates the atmospheric light as the mean color of the brightest pixels
@@ -408,24 +484,25 @@ fn estimate_atmospheric_light(
     };
     let bright_threshold = bright_bin as f32 / (HISTOGRAM_BINS - 1) as f32 * luma_max;
 
-    let mut mean = [0.0_f32; 3];
-    let mut count = 0.0_f32;
+    let mut mean = [0.0_f64; 3];
+    let mut count = 0_u64;
     for (index, (pixel, &dark)) in pixels.iter().zip(dark_channel).enumerate() {
         if index % 16_384 == 0 {
             check_cancelled(cancelled)?;
         }
         if dark >= hazy_threshold && luminance(*pixel) >= bright_threshold {
             for channel in 0..3 {
-                mean[channel] += pixel[channel];
+                mean[channel] += f64::from(pixel[channel]);
             }
-            count += 1.0;
+            count += 1;
         }
     }
     check_cancelled(cancelled)?;
-    if count < total * 1.0e-4 {
+    if (count as f64) < f64::from(total) * 1.0e-4 {
         return Ok([1.0, 1.0, 1.0]);
     }
-    Ok(mean.map(|value| value / count))
+    let inv_count = 1.0 / count as f64;
+    Ok(mean.map(|value| (value * inv_count) as f32))
 }
 
 /// Returns the lowest bin whose cumulative count reaches `fraction` of the
@@ -541,8 +618,7 @@ mod tests {
         let cancelled = not_cancelled();
         let (width, height, mut pixels) = gray_with_dark_square(0.25);
         let before = region_luma(&pixels, width, 128, 64);
-        apply_dehaze(&mut pixels, width, height, 40.0, identity_tone, &cancelled)
-            .expect("dehaze succeeds");
+        apply_dehaze(&mut pixels, width, height, 40.0, &cancelled).expect("dehaze succeeds");
         let after = region_luma(&pixels, width, 128, 64);
         assert!(
             after < before,
@@ -555,8 +631,7 @@ mod tests {
         let cancelled = not_cancelled();
         let (width, height, mut pixels) = gray_with_dark_square(0.25);
         let before = region_luma(&pixels, width, 128, 64);
-        apply_dehaze(&mut pixels, width, height, -60.0, identity_tone, &cancelled)
-            .expect("dehaze succeeds");
+        apply_dehaze(&mut pixels, width, height, -60.0, &cancelled).expect("dehaze succeeds");
         let after = region_luma(&pixels, width, 128, 64);
         assert!(
             after > before,
@@ -570,22 +645,32 @@ mod tests {
         let width = 128;
         let height = 128;
         let mut pixels = vec![[0.35_f32, 0.3, 0.2]; width * height];
-        apply_dehaze(&mut pixels, width, height, 50.0, identity_tone, &cancelled)
-            .expect("dehaze succeeds");
+        apply_dehaze(&mut pixels, width, height, 50.0, &cancelled).expect("dehaze succeeds");
         for pixel in &pixels {
             assert!(pixel.iter().all(|value| value.is_finite() && *value >= 0.0));
         }
     }
 
     #[test]
-    fn presence_cores_report_cancellation() {
+    fn presence_cores_handle_empty_images_and_report_cancellation() {
+        let ok = not_cancelled();
+        let mut empty: Vec<[f32; 3]> = Vec::new();
+        super::apply_clarity(&mut empty, 0, 0, 50.0, identity_tone, &ok).unwrap();
+        apply_texture(&mut empty, 0, 0, 50.0, identity_tone, &ok).unwrap();
+        apply_dehaze(&mut empty, 0, 0, 50.0, &ok).unwrap();
+
         let cancelled = AtomicBool::new(true);
+        let (width, height, mut pixels) = gray_with_dark_square(0.25);
+        assert!(
+            super::apply_clarity(&mut pixels, width, height, 50.0, identity_tone, &cancelled)
+                .is_err()
+        );
         let (width, height, mut pixels) = gray_with_dark_square(0.25);
         assert!(
             apply_texture(&mut pixels, width, height, 50.0, identity_tone, &cancelled).is_err()
         );
         let (width, height, mut pixels) = gray_with_dark_square(0.25);
-        assert!(apply_dehaze(&mut pixels, width, height, 50.0, identity_tone, &cancelled).is_err());
+        assert!(apply_dehaze(&mut pixels, width, height, 50.0, &cancelled).is_err());
     }
 }
 
@@ -598,10 +683,6 @@ mod recovery_bounds_tests {
 
     fn not_cancelled() -> AtomicBool {
         AtomicBool::new(false)
-    }
-
-    fn identity_tone(luma: f32) -> f32 {
-        luma
     }
 
     #[test]
@@ -628,8 +709,7 @@ mod recovery_bounds_tests {
             }
         }
         let glint_before = pixels[44 * width + 56];
-        apply_dehaze(&mut pixels, width, height, 100.0, identity_tone, &cancelled)
-            .expect("dehaze succeeds");
+        apply_dehaze(&mut pixels, width, height, 100.0, &cancelled).expect("dehaze succeeds");
         let glint_after = pixels[44 * width + 56];
         for channel in 0..3 {
             assert!(
@@ -644,5 +724,62 @@ mod recovery_bounds_tests {
                 assert!(value.is_finite() && *value >= 0.0, "{value}");
             }
         }
+    }
+
+    #[test]
+    fn dehaze_preserves_warm_highlight_hue_without_channel_clipping() {
+        let cancelled = not_cancelled();
+        let width = 128;
+        let height = 128;
+        // Cool atmospheric veil + warm bright rock patch + dark hazy background.
+        let mut pixels = vec![[0.18_f32, 0.20, 0.23]; width * height];
+        for y in 0..24 {
+            for x in 0..width {
+                pixels[y * width + x] = [0.68, 0.74, 0.80];
+            }
+        }
+        for y in 48..80 {
+            for x in 48..80 {
+                pixels[y * width + x] = [0.75, 0.70, 0.64];
+            }
+        }
+        apply_dehaze(&mut pixels, width, height, 85.0, &cancelled).expect("dehaze succeeds");
+        let rock = pixels[64 * width + 64];
+        assert!(
+            rock[0] >= rock[1] && rock[1] >= rock[2] && rock[2] > 0.45,
+            "warm bright highlight must stay warm without neon channel clipping: {rock:?}"
+        );
+    }
+
+    #[test]
+    fn dehaze_stays_achromatic_on_neutral_surfaces_in_warm_skyless_scenes() {
+        let cancelled = not_cancelled();
+        let width = 128;
+        let height = 128;
+        // Warm forest scene with no sky + neutral metallic patch.
+        let mut pixels = vec![[0.20_f32, 0.14, 0.08]; width * height];
+        for y in 0..32 {
+            for x in 0..width {
+                pixels[y * width + x] = [0.85, 0.72, 0.48];
+            }
+        }
+        for y in 56..88 {
+            for x in 48..80 {
+                pixels[y * width + x] = [0.60, 0.60, 0.60];
+            }
+        }
+        let mut dehazed = pixels.clone();
+        apply_dehaze(&mut dehazed, width, height, 100.0, &cancelled).unwrap();
+        let metal = dehazed[72 * width + 64];
+        assert!(
+            (metal[0] - metal[2]).abs() < 1e-3,
+            "neutral surface must not acquire a blue cast: {metal:?}"
+        );
+        apply_dehaze(&mut pixels, width, height, -60.0, &cancelled).unwrap();
+        let hazy_metal = pixels[72 * width + 64];
+        assert!(
+            (hazy_metal[0] - hazy_metal[2]).abs() < 1e-3,
+            "negative dehaze must stay neutral on gray surfaces: {hazy_metal:?}"
+        );
     }
 }

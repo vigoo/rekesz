@@ -189,3 +189,66 @@ fn every_scene_linear_recipe_group_changes_pixels() {
         );
     }
 }
+
+#[test]
+fn perceptual_srgb_tone_curve_preserves_midgray_headroom_and_lifted_blacks() {
+    // S-curve pinned at perceptual mid-gray (0.5, 0.5) must not darken linear
+    // mid-gray (0.5^2.2 ~= 0.2176) and must preserve linear headroom > 1.0.
+    let s_curve = vec![
+        [0.0, 0.0],
+        [0.25, 0.20],
+        [0.5, 0.5],
+        [0.75, 0.80],
+        [1.0, 1.0],
+    ];
+    let mid_linear = 0.5_f32.powf(2.2);
+    let recipe = crate::catalog::DevelopRecipe {
+        tone_curve: Some(s_curve),
+        ..Default::default()
+    };
+    let mut pixels = vec![[mid_linear; 3], [2.25; 3]];
+    apply_recipe_scene_linear(
+        &mut pixels,
+        2,
+        1,
+        &PhotographicSettings::default(),
+        Some(&recipe),
+        0.0,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(
+        (pixels[0][0] - mid_linear).abs() < 1e-4,
+        "mid-gray shifted: {} vs {mid_linear}",
+        pixels[0][0]
+    );
+    assert!(
+        (pixels[1][0] - 2.25).abs() < 1e-4,
+        "highlight headroom lost: {}",
+        pixels[1][0]
+    );
+
+    // Lifted-black curve lifts pure black [0, 0, 0] smoothly instead of
+    // leaving zero-valued black speckles.
+    let faded = crate::catalog::DevelopRecipe {
+        tone_curve: Some(vec![[0.0, 0.1], [1.0, 1.0]]),
+        ..Default::default()
+    };
+    let mut black = vec![[0.0; 3]];
+    apply_recipe_scene_linear(
+        &mut black,
+        1,
+        1,
+        &PhotographicSettings::default(),
+        Some(&faded),
+        0.0,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let expected_lift = 0.1_f32.powf(2.2);
+    assert!(
+        (black[0][0] - expected_lift).abs() < 1e-5,
+        "black lift failed: {:?}",
+        black[0]
+    );
+}
