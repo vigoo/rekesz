@@ -49,9 +49,6 @@ const DEHAZE_RATIO_EPSILON: f32 = 0.05;
 const DEHAZE_OMEGA: f32 = 0.90;
 const DEHAZE_MIN_TRANSMISSION: f32 = 0.34;
 const DEHAZE_GAMMA: f32 = 2.2;
-/// Saturation lift per unit of positive strength; haze removal genuinely
-/// desaturates the veiling light, so the recovered scene regains chroma.
-const DEHAZE_SATURATION_GAIN: f32 = 0.28;
 /// Adding haze weights the mix toward the atmospheric light with a gentle
 /// convex curve in perceptual space so small negative amounts stay subtle.
 const DEHAZE_ADD_MIN_DEPTH: f32 = 0.30;
@@ -357,21 +354,32 @@ fn remove_haze(
         let t_raw = (1.0 - effective_strength * DEHAZE_OMEGA * h).max(DEHAZE_MIN_TRANSMISSION);
         let t = 1.0 - (1.0 - t_raw) * glint_fade;
 
-        // Invert atmospheric scattering in perceptual space with ONE scalar `t`
-        // across all three channels, then return to linear radiance.
-        let mut recovered = [0.0_f32; 3];
+        // Invert atmospheric scattering in perceptual luminance + gamut-safe
+        // chroma. Unconstrained per-channel `(perc - A) / t + A` at small `t`
+        // clips two channels to zero and turns cool dark shadows electric blue;
+        // capping chroma gain smoothly by the shadow-gamut margin preserves
+        // rich dehazed midtones and skies while keeping dark shadows natural.
+        let p_luma = luminance(perc).max(0.0);
+        let p_luma_rec = ((p_luma - a_luma) / t + a_luma).max(0.0);
+        let excess = (1.0 / t - 1.0).max(0.0);
+        // Saturating chroma gain: preserves rich dehaze color at moderate
+        // strengths while preventing runaway neon saturation at extreme
+        // Dehaze (+80..+100).
+        let raw_chroma_gain = 1.0 + (1.50 * excess) / (1.0 + 1.45 * excess);
+        let min_p = perc[0].min(perc[1]).min(perc[2]);
+        let chroma_gain = if p_luma - min_p > 1e-4 {
+            let gamut_limit = (p_luma_rec / (p_luma - min_p)).max(0.0);
+            // Only let the shadow-gamut cap pull chroma below 1.0 in deep
+            // shadows (p_luma_rec < 0.20) so vivid midtone skies and sunlit
+            // surfaces are never desaturated by dehaze.
+            let floor_gain = smoothstep(0.0, 0.20, p_luma_rec);
+            raw_chroma_gain.min((gamut_limit * 0.90).max(floor_gain))
+        } else {
+            raw_chroma_gain
+        };
         for channel in 0..3 {
-            let p_rec = ((perc[channel] - light[channel]) / t + light[channel]).max(0.0);
-            recovered[channel] = p_rec.powf(DEHAZE_GAMMA);
-        }
-
-        // Pivot chroma lift around the recovered pixel's luminance so neutral
-        // grays stay neutral and never go negative.
-        let final_luma = luminance(recovered).max(0.0);
-        let sat_boost = 1.0 + effective_strength * DEHAZE_SATURATION_GAIN * glint_fade;
-        for channel in 0..3 {
-            let chroma = recovered[channel] - final_luma;
-            pixel[channel] = (final_luma + chroma * sat_boost).max(0.0);
+            let p_rec = (p_luma_rec + (perc[channel] - p_luma) * chroma_gain).max(0.0);
+            pixel[channel] = p_rec.powf(DEHAZE_GAMMA);
         }
     }
     Ok(())

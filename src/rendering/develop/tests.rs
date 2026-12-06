@@ -493,3 +493,116 @@ fn oriented_crop_maps_sensor_coordinates_through_exif_orientation_8() {
         "expected 2:3 portrait aspect ratio, got {aspect:.5}"
     );
 }
+
+#[test]
+fn color_runs_after_presence_so_negative_saturation_controls_dehazed_chroma() {
+    let mut source = RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            // Hazy bluish scene with moderate contrast.
+            let base = if x < 16 { 110_u8 } else { 180_u8 };
+            source.put_pixel(
+                x,
+                y,
+                Rgba([base.saturating_sub(25), base, base.saturating_add(30), 255]),
+            );
+        }
+    }
+    let recipe = DevelopRecipe {
+        dehaze: Some(50.0),
+        saturation: Some(-100.0),
+        ..DevelopRecipe::default()
+    };
+    let (rendered, _, _) = apply(
+        &DynamicImage::ImageRgba8(source),
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rgba = rendered.to_rgba8();
+    for pixel in rgba.pixels() {
+        let spread = pixel[0].max(pixel[1]).max(pixel[2]) - pixel[0].min(pixel[1]).min(pixel[2]);
+        assert!(
+            spread <= 2,
+            "Saturation=-100 after Dehaze=+50 must stay neutral gray, got {pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn non_raw_negative_blacks_preserves_highlight_headroom_and_handles_low_key_whites() {
+    let source =
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([220, 220, 220, 255])));
+    let without_blacks = DevelopRecipe {
+        exposure_ev: Some(1.0),
+        whites: Some(-80.0),
+        ..DevelopRecipe::default()
+    };
+    let tiny_blacks = DevelopRecipe {
+        blacks: Some(-1.0),
+        ..without_blacks.clone()
+    };
+    let (a, _, _) = apply(&source, &without_blacks, &AtomicBool::new(false)).unwrap();
+    let (b, _, _) = apply(&source, &tiny_blacks, &AtomicBool::new(false)).unwrap();
+    let diff = a.to_rgba8().get_pixel(8, 8)[0].abs_diff(b.to_rgba8().get_pixel(8, 8)[0]);
+    assert!(
+        diff <= 1,
+        "Blacks=-1 must not discontinuously clip Exposure>0 headroom (diff={diff})"
+    );
+}
+
+#[test]
+fn vignette_roundness_feather_small_dimensions_and_nan_safety() {
+    // 1x1 and 2x2 must succeed and preserve alpha.
+    let mut one = RgbaImage::from_pixel(1, 1, Rgba([180, 180, 180, 123]));
+    let v = Vignette {
+        parameters: crate::catalog::VignetteRecipe {
+            amount: -60.0,
+            midpoint: 50.0,
+            feather: 50.0,
+            roundness: 0.0,
+        },
+    };
+    v.apply(&mut one, &AtomicBool::new(false)).unwrap();
+    assert_eq!(one.get_pixel(0, 0)[3], 123);
+
+    let mut two = RgbaImage::from_pixel(2, 2, Rgba([200, 200, 200, 200]));
+    v.apply(&mut two, &AtomicBool::new(false)).unwrap();
+    assert!(
+        two.get_pixel(0, 0)[0] < 160,
+        "2x2 corners must darken cleanly"
+    );
+    assert_eq!(two.get_pixel(0, 0)[3], 200);
+
+    // Negative roundness is rectangular (convex, higher exponent -> larger radius
+    // at edge midpoint (x=0, y=mid)), positive roundness is circular (smaller
+    // darkening on long-axis center vs corners on a wide frame).
+    let mut rect = RgbaImage::from_pixel(64, 32, Rgba([200, 200, 200, 255]));
+    Vignette {
+        parameters: crate::catalog::VignetteRecipe {
+            amount: -80.0,
+            midpoint: 50.0,
+            feather: 0.0,
+            roundness: -100.0,
+        },
+    }
+    .apply(&mut rect, &AtomicBool::new(false))
+    .unwrap();
+    // Center stays untouched; corners darken strongly.
+    assert_eq!(rect.get_pixel(32, 16)[0], 200);
+    assert!(rect.get_pixel(0, 0)[0] < 130);
+
+    // Non-finite parameters must be safe no-ops rather than blacking out the image.
+    let mut nan_img = RgbaImage::from_pixel(8, 8, Rgba([150, 150, 150, 255]));
+    Vignette {
+        parameters: crate::catalog::VignetteRecipe {
+            amount: f32::NAN,
+            midpoint: f32::NAN,
+            feather: f32::NAN,
+            roundness: f32::NAN,
+        },
+    }
+    .apply(&mut nan_img, &AtomicBool::new(false))
+    .unwrap();
+    assert_eq!(nan_img.get_pixel(0, 0)[0], 150);
+}

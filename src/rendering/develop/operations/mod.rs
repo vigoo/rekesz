@@ -22,7 +22,7 @@ pub(super) use clarity::Clarity;
 pub(super) use crop::CropAction;
 pub(in crate::rendering) use crop::resolve_display_crop_box;
 pub(super) use detail::Detail;
-pub(super) use global::Global;
+pub(super) use global::{Color, Global};
 pub(super) use grain::Grain;
 pub(super) use heal::Heal;
 pub(super) use homography::Homography;

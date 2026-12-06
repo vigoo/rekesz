@@ -44,16 +44,26 @@ pub(super) fn absolute_coefficients(
     let matrix = interpolated_color_matrix(raw, white_balance.temperature);
     let mut coefficients = [f32::NAN; 4];
     let components = matrix.as_ref().map_or(0, |matrix| matrix.len() / 3);
+    let mut any_positive = false;
     for channel in 0..components.min(4) {
         let row = matrix
             .as_ref()
             .map(|matrix| &matrix[channel * 3..channel * 3 + 3])
             .expect("a selected matrix has this row");
         let response = row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2];
-        if !response.is_finite() || response <= 0.0 {
+        if !response.is_finite() {
             return raw.wb_coeffs;
         }
-        coefficients[channel] = response.recip();
+        if response > 0.0 {
+            any_positive = true;
+        }
+        // Per Adobe DNG SDK `XYtoCameraNeutral`, clamp extreme out-of-cone
+        // illuminant responses (e.g. 46,000 K + Tint -120) to a positive floor
+        // rather than discarding the custom WB and reverting to As Shot.
+        coefficients[channel] = response.max(0.05).recip();
+    }
+    if !any_positive {
+        return raw.wb_coeffs;
     }
     let count = components.min(4);
     let min_coeff = coefficients[..count]
@@ -104,7 +114,7 @@ fn interpolate_matrices_by_inv_temp(
 ) -> Option<Vec<f32>> {
     let first = entries.first()?;
     let last = entries.last()?;
-    let clamped = temperature.clamp(1_667.0, 25_000.0);
+    let clamped = temperature.clamp(1_667.0, 50_000.0);
     if entries.len() == 1 || clamped <= first.0 {
         return Some(first.1.to_vec());
     }
@@ -148,7 +158,7 @@ fn interpolate_matrices_by_inv_temp(
 /// sensor RGB by the illuminant response lowers green gain and shifts the
 /// rendered image toward magenta — matching Lightroom Classic.
 fn tinted_white_point(temperature: f32, tint: f32) -> (f32, f32) {
-    let temperature = temperature.clamp(1_667.0, 25_000.0);
+    let temperature = temperature.clamp(1_667.0, 50_000.0);
     let (x, y) = planckian_locus_xy_kang2002(temperature);
     let to_uv = |x: f32, y: f32| {
         let denominator = -2.0 * x + 12.0 * y + 3.0;
@@ -157,7 +167,7 @@ fn tinted_white_point(temperature: f32, tint: f32) -> (f32, f32) {
     let (u, v) = to_uv(x, y);
     let delta = (temperature * 0.01).max(1.0);
     let (x0, y0) = planckian_locus_xy_kang2002((temperature - delta).max(1_667.0));
-    let (x1, y1) = planckian_locus_xy_kang2002((temperature + delta).min(25_000.0));
+    let (x1, y1) = planckian_locus_xy_kang2002((temperature + delta).min(50_000.0));
     let (u0, v0) = to_uv(x0, y0);
     let (u1, v1) = to_uv(x1, y1);
     let du = u1 - u0;
@@ -183,10 +193,23 @@ fn tinted_white_point(temperature: f32, tint: f32) -> (f32, f32) {
 /// Independent reference implementation:
 /// https://colour.readthedocs.io/en/master/_modules/colour/temperature/kang2002.html
 ///
-/// The published fit is valid from 1667 K through 25000 K. This function
-/// clamps inputs to that interval; it does not estimate CCT from arbitrary xy.
+/// The published fit is valid from 1667 K through 25000 K; above 25000 K (up
+/// to Lightroom's 50000 K slider ceiling) this function smoothly interpolates
+/// in inverse temperature (`1/T`) toward the CIE 1931 infinite-temperature
+/// Planckian limit. It does not estimate CCT from arbitrary xy.
 fn planckian_locus_xy_kang2002(temperature: f32) -> (f32, f32) {
-    let temperature = temperature.clamp(1_667.0, 25_000.0);
+    let clamped = temperature.clamp(1_667.0, 50_000.0);
+    if clamped > 25_000.0 {
+        // Above 25,000 K (the upper bound of Kang's polynomial fit), smoothly
+        // interpolate in inverse temperature (1/T) from the 25,000 K point
+        // toward the physical CIE 1931 infinite-temperature Planckian limit.
+        let (x25, y25) = planckian_locus_xy_kang2002(25_000.0);
+        let alpha = (25_000.0 / clamped).clamp(0.0, 1.0);
+        const X_INF: f32 = 0.2399;
+        const Y_INF: f32 = 0.2342;
+        return (X_INF + (x25 - X_INF) * alpha, Y_INF + (y25 - Y_INF) * alpha);
+    }
+    let temperature = clamped;
     let t2 = temperature * temperature;
     let t3 = t2 * temperature;
     let x = if temperature <= 4_000.0 {

@@ -84,3 +84,57 @@ fn incremental_wb_keeps_four_channel_green_planes_matched() {
     let result = coefficients(as_shot, neutral, &recipe);
     assert!((result[1] - result[3]).abs() < 1e-6, "{result:?}");
 }
+
+#[test]
+fn planckian_locus_extends_smoothly_from_25000k_to_50000k() {
+    let p25 = planckian_locus_xy_kang2002(25_000.0);
+    let p35 = planckian_locus_xy_kang2002(35_000.0);
+    let p50 = planckian_locus_xy_kang2002(50_000.0);
+    assert!(p25.0 > p35.0 && p35.0 > p50.0, "{p25:?} {p35:?} {p50:?}");
+    assert!(p25.1 > p35.1 && p35.1 > p50.1, "{p25:?} {p35:?} {p50:?}");
+    let extreme = tinted_white_point(50_000.0, -121.0);
+    assert!(extreme.0.is_finite() && extreme.1.is_finite() && extreme.1 > 0.05);
+}
+
+#[test]
+fn absolute_coefficients_stay_finite_at_extreme_temperature_and_reject_zero_matrix() {
+    let mut raw = rawler::RawImage::new(
+        rawler::decoders::Camera::new(),
+        rawler::pixarray::PixU16::new(2, 2),
+        1,
+        [1.5, 1.0, 2.5, f32::NAN],
+        rawler::rawimage::RawPhotometricInterpretation::BlackIsZero,
+        Some(rawler::rawimage::BlackLevel::new(&[0_u16], 1, 1, 1)),
+        Some(rawler::rawimage::WhiteLevel::new(vec![16_383])),
+        false,
+    );
+    raw.color_matrix.clear();
+    raw.color_matrix.insert(
+        rawler::imgop::xyz::Illuminant::D65,
+        vec![
+            0.8322, -0.3112, -0.1047, -0.6367, 1.4342, 0.2179, -0.0988, 0.1638, 0.6394,
+        ],
+    );
+    let wb = super::absolute_coefficients(
+        &raw,
+        crate::catalog::WhiteBalance {
+            temperature: 46_491.0,
+            tint: -121.0,
+        },
+    );
+    assert!(wb[..3].iter().all(|v| v.is_finite() && *v >= 1.0), "{wb:?}");
+    assert!((wb[..3].iter().copied().fold(f32::INFINITY, f32::min) - 1.0).abs() < 1e-5);
+
+    // Corrupted all-zero ColorMatrix must fall back to as-shot WB, not [1, 1, 1].
+    raw.color_matrix.clear();
+    raw.color_matrix
+        .insert(rawler::imgop::xyz::Illuminant::D65, vec![0.0; 9]);
+    let fallback = super::absolute_coefficients(
+        &raw,
+        crate::catalog::WhiteBalance {
+            temperature: 6_500.0,
+            tint: 0.0,
+        },
+    );
+    assert_eq!(fallback[..3], raw.wb_coeffs[..3]);
+}

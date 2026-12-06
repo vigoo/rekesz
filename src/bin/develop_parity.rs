@@ -86,6 +86,15 @@ enum Command {
         #[arg(long, default_value_t = false)]
         refresh_recipes: bool,
     },
+    /// Dump the raw read-only Lightroom Lua develop settings text for selected manifest IDs.
+    Dump {
+        /// Working directory containing `manifest.json`.
+        #[arg(long)]
+        workdir: PathBuf,
+        /// Manifest IDs or filename substrings to dump.
+        #[arg(long)]
+        only: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,7 +204,124 @@ fn main() -> Result<()> {
             raw_parallelism.max(1),
             refresh_recipes,
         ),
+        Command::Dump { workdir, only } => run_dump(&workdir, &only),
     }
+}
+
+fn run_dump(workdir: &Path, only: &[String]) -> Result<()> {
+    let manifest_path = workdir.join("manifest.json");
+    let manifest: ParityManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+    let mut escaped = String::new();
+    for ch in manifest.lightroom_catalog.to_string_lossy().chars() {
+        match ch {
+            '%' => escaped.push_str("%25"),
+            '?' => escaped.push_str("%3F"),
+            '#' => escaped.push_str("%23"),
+            other => escaped.push(other),
+        }
+    }
+    let uri = format!("file:{escaped}?mode=ro&immutable=1");
+    let conn = rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    let mut stmt = conn.prepare(
+        "SELECT rf.absolutePath, f.pathFromRoot, file.baseName, file.extension, ds.text \
+         FROM Adobe_images image \
+         JOIN AgLibraryFile file ON file.id_local = image.rootFile \
+         JOIN AgLibraryFolder f ON f.id_local = file.folder \
+         JOIN AgLibraryRootFolder rf ON rf.id_local = f.rootFolder \
+         JOIN Adobe_imageDevelopSettings ds ON ds.image = image.id_local \
+         WHERE file.baseName = ?1 AND lower(file.extension) = lower(?2)",
+    )?;
+    for item in &manifest.items {
+        if !matches_only_filter(item, only) {
+            continue;
+        }
+        let rel_norm = item
+            .relative_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let mut rows = stmt.query([&item.stem, &item.extension])?;
+        while let Some(row) = rows.next()? {
+            let folder: String = row.get(1)?;
+            let base: String = row.get(2)?;
+            let ext: String = row.get(3)?;
+            let text: Option<String> = row.get(4)?;
+            let cand = format!("{folder}{base}.{ext}")
+                .replace('\\', "/")
+                .to_lowercase();
+            if cand.ends_with(&rel_norm) || rel_norm.ends_with(&cand) {
+                println!("=== {} ({}) ===", item.id, item.relative_path.display());
+                if let Some(t) = text {
+                    println!("{t}");
+                }
+                if item.is_raw
+                    && let Ok(source) = rawler::rawsource::RawSource::new(&item.source_path)
+                    && let Ok(decoder) = rawler::global_loader().get_decoder(&source)
+                    && let Ok(raw) = decoder.raw_image(
+                        &source,
+                        &rawler::decoders::RawDecodeParams::default(),
+                        false,
+                    )
+                {
+                    let meta = decoder
+                        .raw_metadata(&source, &rawler::decoders::RawDecodeParams::default());
+                    println!(
+                        "--- RECIPE: {:?}\n--- RAW META: {:?}\n--- RAW DEBUG: model={:?} clean={:?} cpp={} bps={} black={:?} white={:?} as_shot_wb={:?} neutral_wb={:?} matrices={:?}",
+                        item.recipe,
+                        meta.as_ref().map(|m| &m.exif),
+                        raw.model,
+                        raw.clean_model,
+                        raw.cpp,
+                        raw.bps,
+                        raw.blacklevel.levels,
+                        raw.whitelevel.0,
+                        raw.wb_coeffs,
+                        raw.neutralwb(),
+                        raw.color_matrix
+                    );
+                    if raw.cpp == 1
+                        && let rawler::RawImageData::Integer(ref data) = raw.data
+                    {
+                        let w = raw.width;
+                        let h = raw.height;
+                        if data.len() >= w.saturating_mul(h) {
+                            for (ry, rx) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+                                let mut sample = Vec::new();
+                                let mut y = ry;
+                                while y < h {
+                                    let row = y * w;
+                                    let mut x = rx;
+                                    while x < w {
+                                        sample.push(data[row + x]);
+                                        x += 16;
+                                    }
+                                    y += 16;
+                                }
+                                if sample.is_empty() {
+                                    continue;
+                                }
+                                sample.sort_unstable();
+                                let n = sample.len();
+                                println!(
+                                    "--- BAYER ({ry},{rx}): p50={} p90={} p95={} p99={} max={}",
+                                    sample[n * 50 / 100],
+                                    sample[n * 90 / 100],
+                                    sample[n * 95 / 100],
+                                    sample[n * 99 / 100],
+                                    sample[n - 1],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_compare(

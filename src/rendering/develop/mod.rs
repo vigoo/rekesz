@@ -5,8 +5,8 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use crate::catalog::DevelopRecipe;
 
 use operations::{
-    Clarity, CropAction, Detail, DevelopAction, Global, Grain, Heal, Homography, LensDistortion,
-    Monochrome, ParametricCurve, Presence, Vignette,
+    Clarity, Color, CropAction, Detail, DevelopAction, Global, Grain, Heal, Homography,
+    LensDistortion, Monochrome, ParametricCurve, Presence, Vignette,
 };
 
 mod operations;
@@ -88,6 +88,9 @@ pub fn apply_with_orientation(
             &mut applied,
             &mut fidelity,
         )?;
+    }
+    if let Some(action) = Color::from_recipe(recipe) {
+        execute(&action, &mut image, cancelled, &mut applied, &mut fidelity)?;
     }
     if let Some(parameters) = recipe.monochrome {
         execute(
