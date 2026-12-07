@@ -65,9 +65,12 @@ fn jpeg_thumbnail_decode_uses_reduced_resolution() {
     .unwrap();
     let decoded = decode(&plan, &Arc::new(AtomicBool::new(false))).unwrap();
 
-    assert_eq!(decoded.source_dimensions, (800, 600));
-    assert!(decoded.image.width() < 800);
-    assert!(decoded.image.height() < 600);
+    assert_eq!(decoded.source_dimensions(), (800, 600));
+    let image = decoded
+        .raster_image()
+        .expect("standard decode produces raster");
+    assert!(image.width() < 800);
+    assert!(image.height() < 600);
 }
 
 #[test]
@@ -92,8 +95,11 @@ fn developed_jpeg_thumbnail_keeps_full_resolution_for_recipe_processing() {
     .unwrap();
     let decoded = decode(&plan, &Arc::new(AtomicBool::new(false))).unwrap();
 
-    assert_eq!(decoded.image.width(), 800);
-    assert_eq!(decoded.image.height(), 600);
+    let image = decoded
+        .raster_image()
+        .expect("standard decode produces raster");
+    assert_eq!(image.width(), 800);
+    assert_eq!(image.height(), 600);
 }
 
 #[test]
@@ -149,10 +155,14 @@ fn rotated_heif_reports_the_transform_applied_by_libheif() {
     )
     .unwrap();
     let decoded = decode(&plan, &Arc::new(AtomicBool::new(false))).unwrap();
-    assert_eq!(decoded.orientation_applied, Some(6));
-    assert_eq!((decoded.image.width(), decoded.image.height()), (4, 8));
+    assert_eq!(decoded.orientation_applied(), Some(6));
+    let face_transform = decoded.face_transform();
+    let (image, _) = Arc::new(decoded)
+        .into_raster()
+        .expect("HEIF decode produces raster");
+    assert_eq!((image.width(), image.height()), (4, 8));
     let crop = super::super::apply_face_variant(
-        decoded.image,
+        image,
         RenderVariant::FaceCrop {
             face_id: 1,
             face_revision: 1,
@@ -163,7 +173,7 @@ fn rotated_heif_reports_the_transform_applied_by_libheif() {
             width: 32,
             padding_percent: 0,
         },
-        decoded.face_transform,
+        face_transform,
     )
     .to_rgb8();
     let pixel = crop.get_pixel(crop.width() / 2, crop.height() / 2).0;
@@ -230,17 +240,18 @@ fn rotated_jpeg_thumbnails_report_oriented_source_dimensions() {
         let transposed = matches!(orientation, 5..=8);
         let expected = if transposed { (600, 800) } else { (800, 600) };
         assert_eq!(
-            decoded.orientation_applied,
+            decoded.orientation_applied(),
             Some(orientation),
             "{orientation}"
         );
-        assert_eq!(decoded.source_dimensions, expected, "{orientation}");
+        assert_eq!(decoded.source_dimensions(), expected, "{orientation}");
         // The buffer is reduced to the thumbnail box before the orientation is
         // applied: 800×600 scales to 100×75, a transposing rotation makes it
         // 75×100.
         let expected_buffer = if transposed { (75, 100) } else { (100, 75) };
+        let image = decoded.raster_image().expect("JPEG decode produces raster");
         assert_eq!(
-            (decoded.image.width(), decoded.image.height()),
+            (image.width(), image.height()),
             expected_buffer,
             "{orientation}"
         );

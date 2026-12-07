@@ -3,16 +3,22 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use crate::rendering::{SourceIdentity, decoded::DecodedSource};
+use crate::rendering::{SourceIdentity, cancelled_image_error, decoded::DecodedSource};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(in crate::rendering) struct DecodedSourceKey {
-    pub(in crate::rendering) path: PathBuf,
-    pub(in crate::rendering) identity: SourceIdentity,
+pub(crate) struct DecodedSourceKey {
+    path: PathBuf,
+    identity: SourceIdentity,
+}
+
+impl DecodedSourceKey {
+    pub(crate) fn new(path: PathBuf, identity: SourceIdentity) -> Self {
+        Self { path, identity }
+    }
 }
 
 enum DecodedSourceEntry {
@@ -20,50 +26,65 @@ enum DecodedSourceEntry {
     Ready(Arc<DecodedSource>),
 }
 
+struct DecodedSourceState {
+    entries: HashMap<DecodedSourceKey, DecodedSourceEntry>,
+    order: VecDeque<DecodedSourceKey>,
+    capacity: usize,
+}
+
+impl DecodedSourceState {
+    fn touch(&mut self, key: DecodedSourceKey) {
+        self.order.retain(|candidate| candidate != &key);
+        self.order.push_back(key);
+    }
+
+    fn evict_excess(&mut self, protect: Option<&DecodedSourceKey>) {
+        while self.order.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if protect != Some(&oldest) {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// RAW-only reuse of decoded linear sources. Callers consult the render plan
 /// before entering this cache, keeping variant-sensitive standard decodes out.
-pub(in crate::rendering) struct DecodedSourceCache {
-    entries: Mutex<HashMap<DecodedSourceKey, DecodedSourceEntry>>,
-    order: Mutex<VecDeque<DecodedSourceKey>>,
+pub(crate) struct DecodedSourceCache {
+    state: Mutex<DecodedSourceState>,
     wake: Condvar,
-    capacity: AtomicUsize,
     hits: AtomicU64,
 }
 
 impl DecodedSourceCache {
-    pub(in crate::rendering) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
-            order: Mutex::new(VecDeque::new()),
+            state: Mutex::new(DecodedSourceState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                capacity: capacity.max(1),
+            }),
             wake: Condvar::new(),
-            capacity: AtomicUsize::new(capacity.max(1)),
             hits: AtomicU64::new(0),
         }
     }
 
-    pub(in crate::rendering) fn hits(&self) -> u64 {
+    pub(crate) fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
 
-    pub(in crate::rendering) fn set_capacity(&self, capacity: usize) {
-        let capacity = capacity.max(1);
-        self.capacity.store(capacity, Ordering::Relaxed);
-        let mut entries = self
-            .entries
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut order = self
-            .order
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while order.len() > capacity {
-            if let Some(oldest) = order.pop_front() {
-                entries.remove(&oldest);
-            }
-        }
+        state.capacity = capacity.max(1);
+        state.evict_excess(None);
     }
 
-    pub(in crate::rendering) fn get_or_decode(
+    pub(crate) fn get_or_decode(
         &self,
         key: DecodedSourceKey,
         cancelled: &AtomicBool,
@@ -71,21 +92,15 @@ impl DecodedSourceCache {
     ) -> image::ImageResult<Arc<DecodedSource>> {
         let mut decode = Some(decode);
         loop {
-            let mut entries = self
-                .entries
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match entries.get(&key) {
+            match state.entries.get(&key) {
                 Some(DecodedSourceEntry::Ready(source)) => {
                     let source = source.clone();
-                    let mut order = self
-                        .order
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    order.retain(|candidate| candidate != &key);
-                    order.push_back(key);
-                    drop(order);
-                    drop(entries);
+                    state.touch(key);
+                    drop(state);
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(source);
                 }
@@ -95,45 +110,38 @@ impl DecodedSourceCache {
                     }
                     drop(
                         self.wake
-                            .wait_timeout(entries, std::time::Duration::from_millis(20))
+                            .wait_timeout(state, std::time::Duration::from_millis(20))
                             .unwrap_or_else(|poisoned| poisoned.into_inner()),
                     );
                 }
                 None => {
-                    entries.insert(key.clone(), DecodedSourceEntry::Loading);
-                    drop(entries);
+                    state
+                        .entries
+                        .insert(key.clone(), DecodedSourceEntry::Loading);
+                    drop(state);
                     let mut guard = LoadingGuard {
                         cache: self,
                         key: Some(key.clone()),
                     };
                     let result = decode.take().expect("decode closure used once")();
-                    let mut entries = self
-                        .entries
+                    let mut state = self
+                        .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match &result {
                         Ok(source) => {
-                            entries.insert(key.clone(), DecodedSourceEntry::Ready(source.clone()));
-                            let mut order = self
-                                .order
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            order.retain(|candidate| candidate != &key);
-                            order.push_back(key.clone());
-                            while order.len() > self.capacity.load(Ordering::Relaxed) {
-                                if let Some(oldest) = order.pop_front()
-                                    && oldest != key
-                                {
-                                    entries.remove(&oldest);
-                                }
-                            }
+                            state
+                                .entries
+                                .insert(key.clone(), DecodedSourceEntry::Ready(source.clone()));
+                            state.touch(key.clone());
+                            state.evict_excess(Some(&key));
                         }
                         Err(_) => {
-                            entries.remove(&key);
+                            state.entries.remove(&key);
                         }
                     }
                     guard.disarm();
-                    drop(entries);
+                    drop(state);
                     self.wake.notify_all();
                     return result;
                 }
@@ -158,25 +166,18 @@ impl LoadingGuard<'_> {
 impl Drop for LoadingGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let mut entries = self
+            let mut state = self
                 .cache
-                .entries
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if matches!(entries.get(&key), Some(DecodedSourceEntry::Loading)) {
-                entries.remove(&key);
+            if matches!(state.entries.get(&key), Some(DecodedSourceEntry::Loading)) {
+                state.entries.remove(&key);
             }
-            drop(entries);
+            drop(state);
             self.cache.wake.notify_all();
         }
     }
-}
-
-fn cancelled_image_error() -> image::ImageError {
-    image::ImageError::Decoding(image::error::DecodingError::new(
-        image::error::ImageFormatHint::Unknown,
-        "render cancelled",
-    ))
 }
 
 #[cfg(test)]

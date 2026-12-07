@@ -2,7 +2,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use image::GenericImageView;
 
-use super::{downsample_linear, render_linear, render_linear_with_exposure};
+use super::{LinearRenderOptions, downsample_linear, render_linear, render_linear_with_exposure};
 use crate::{
     catalog::{DetailRecipe, DevelopRecipe, MonochromeRecipe},
     rendering::photographic::{PhotographicSettings, rawler_stage::LinearRgb},
@@ -45,11 +45,7 @@ fn authored_linear_pipeline_has_stable_pixels_and_metadata() {
         ..DevelopRecipe::default()
     };
     let (image, metadata) = render_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels,
-        },
+        LinearRgb::new(width, height, pixels),
         Some(image::metadata::Orientation::Rotate90),
         &PhotographicSettings::default(),
         Some(&recipe),
@@ -64,7 +60,7 @@ fn authored_linear_pipeline_has_stable_pixels_and_metadata() {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
         });
     assert_eq!(image.dimensions(), (height, width));
-    assert_eq!(hash, 13_824_727_338_061_481_894);
+    assert_eq!(hash, 10_421_714_253_528_858_758);
     assert_eq!(metadata.automatic_exposure_stops, 0.0);
     assert!((metadata.total_exposure_stops - 1.1).abs() < f32::EPSILON);
     assert_eq!(metadata.orientation_applied, Some(6));
@@ -81,33 +77,25 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
             [x, y, 0.5]
         })
         .collect();
-    let linear = LinearRgb {
-        width,
-        height,
-        pixels: pixels.clone(),
-    };
+    let linear = LinearRgb::new(width, height, pixels.clone());
     let cancelled = AtomicBool::new(false);
     let down = downsample_linear(linear, 160, &cancelled).unwrap();
-    assert_eq!((down.width, down.height), (160, 120));
-    assert_eq!(down.pixels.len(), 160 * 120);
+    assert_eq!((down.width(), down.height()), (160, 120));
+    assert_eq!(down.pixels().len(), 160 * 120);
     // Constant channel stays 0.5 everywhere; linear ramp stays monotonic.
-    for px in &down.pixels {
+    for px in down.pixels() {
         assert!(
             (px[2] - 0.5).abs() < 1e-5,
             "constant channel drifted: {px:?}"
         );
     }
-    assert!(down.pixels[0][0] < down.pixels[159][0]);
-    assert!(down.pixels[0][1] < down.pixels[119 * 160][1]);
+    assert!(down.pixels()[0][0] < down.pixels()[159][0]);
+    assert!(down.pixels()[0][1] < down.pixels()[119 * 160][1]);
 
     // Cancelled request fails promptly.
     let cancelled = AtomicBool::new(true);
     let err = downsample_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels: pixels.clone(),
-        },
+        LinearRgb::new(width, height, pixels.clone()),
         160,
         &cancelled,
     );
@@ -124,11 +112,7 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
     )
     .unwrap();
     let (_, full_meta) = render_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels,
-        },
+        LinearRgb::new(width, height, pixels),
         None,
         &settings,
         None,
@@ -140,7 +124,10 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
         None,
         &settings,
         None,
-        Some(full_exposure),
+        &LinearRenderOptions {
+            precomputed_automatic: Some(full_exposure),
+            ..LinearRenderOptions::default()
+        },
         &not_cancelled,
     )
     .unwrap();

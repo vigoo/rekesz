@@ -5,8 +5,14 @@ use image::RgbaImage;
 use super::DevelopAction;
 use crate::rendering::develop::{actions, bilinear_sample, check, decode_error};
 
-pub(in crate::rendering::develop) struct Homography {
-    pub matrix: [f32; 9],
+pub(crate) struct Homography {
+    matrix: [f32; 9],
+}
+
+impl Homography {
+    pub(crate) fn new(matrix: [f32; 9]) -> Self {
+        Self { matrix }
+    }
 }
 
 impl DevelopAction for Homography {

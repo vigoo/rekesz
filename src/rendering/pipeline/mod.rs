@@ -20,9 +20,11 @@ use crate::{
     rendering::{
         RenderBackend, RenderIdentity, RenderRequest, RenderVariant, RenderedImage, SourceIdentity,
         cache::{DecodedSourceCache, DecodedSourceKey},
-        plan::{RenderPlan, RenderStage},
+        cancelled_image_error, check_cancelled_image,
+        decoded::DecodedSource,
+        plan::{RenderPlan, RenderPlanOptions, RenderStage},
     },
-    scheduler::{PromotionCell, ResourceBroker, ResourceKind, TaskPriority},
+    scheduler::{PromotionCell, ResourceBroker, ResourceKind, ResourcePermit, TaskPriority},
 };
 
 pub struct RenderInvocation<'a> {
@@ -387,11 +389,7 @@ impl RenderPipeline {
         if matches!(variant, RenderVariant::Full) {
             return false;
         }
-        let request = RenderRequest {
-            path: path.to_path_buf(),
-            variant,
-            identity: render_identity,
-        };
+        let request = RenderRequest::with_identity(path.to_path_buf(), variant, render_identity);
         let Ok(identity) = self.backend.source_identity(&request) else {
             return false;
         };
@@ -444,7 +442,11 @@ impl RenderPipeline {
         invocation: RenderInvocation<'_>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Arc<RenderedImage>, Arc<str>> {
-        self.render_with_decode_cache(invocation, None, cancelled, true, None)
+        self.execute(
+            invocation,
+            ExecutionMode::Display { promotion: None },
+            cancelled,
+        )
     }
 
     pub fn render_with_recipe_promotable(
@@ -453,7 +455,7 @@ impl RenderPipeline {
         promotion: Option<&PromotionCell>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Arc<RenderedImage>, Arc<str>> {
-        self.render_with_decode_cache(invocation, promotion, cancelled, true, None)
+        self.execute(invocation, ExecutionMode::Display { promotion }, cancelled)
     }
 
     pub fn render_analysis(
@@ -461,143 +463,143 @@ impl RenderPipeline {
         invocation: RenderInvocation<'_>,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Arc<RenderedImage>, Arc<str>> {
-        self.render_with_decode_cache(
+        self.execute(
             invocation,
-            None,
+            ExecutionMode::Analysis {
+                memory_budget: crate::rendering::analysis_memory_budget(),
+            },
             cancelled,
-            false,
-            Some(crate::rendering::analysis_memory_budget()),
         )
     }
 
-    fn render_with_decode_cache(
+    fn acquire_permit(
         &self,
-        invocation: RenderInvocation<'_>,
+        kind: ResourceKind,
+        priority: TaskPriority,
         promotion: Option<&PromotionCell>,
-        cancelled: &Arc<AtomicBool>,
-        cache_decoded_source: bool,
-        analysis_memory_budget: Option<usize>,
-    ) -> Result<Arc<RenderedImage>, Arc<str>> {
-        let RenderInvocation {
-            path,
-            variant,
-            render_identity,
-            recipe,
-            priority,
-            durable_cache_write,
-        } = invocation;
-        let acquire_permit = |kind: ResourceKind| match promotion {
+        cancelled: &AtomicBool,
+    ) -> Option<ResourcePermit> {
+        match promotion {
             Some(cell) => self
                 .broker
                 .acquire_promotable(kind, cell.clone(), cancelled)
                 .map(|(permit, _)| permit),
             None => self.broker.acquire(kind, priority, cancelled),
-        };
-        let mut plan = RenderPlan::compile(path.clone(), variant, render_identity, recipe)
-            .map_err(Arc::from)?;
-        if let Some(budget) = analysis_memory_budget {
-            plan.set_analysis_memory_budget(budget);
         }
-        plan.set_lens_correction(
-            analysis_memory_budget.is_none() && !matches!(variant, RenderVariant::FaceCrop { .. }),
-        );
-        let request = plan.request().clone();
+    }
+
+    fn acquire_compute_permits(
+        &self,
+        needs_raw_permit: bool,
+        priority: TaskPriority,
+        promotion: Option<&PromotionCell>,
+        cancelled: &AtomicBool,
+    ) -> image::ImageResult<(ResourcePermit, Option<ResourcePermit>)> {
+        let cpu = self
+            .acquire_permit(ResourceKind::Cpu, priority, promotion, cancelled)
+            .ok_or_else(cancelled_image_error)?;
+        let raw = if needs_raw_permit {
+            Some(
+                self.acquire_permit(ResourceKind::RawDecode, priority, promotion, cancelled)
+                    .ok_or_else(cancelled_image_error)?,
+            )
+        } else {
+            None
+        };
+        check_cancelled_image(cancelled)?;
+        Ok((cpu, raw))
+    }
+
+    fn probe_disk_cache(
+        &self,
+        request: &RenderRequest,
+        mode: ExecutionMode<'_>,
+        priority: TaskPriority,
+        durable_cache_write: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<DiskCacheProbe, Arc<str>> {
+        if !durable_cache_write && matches!(mode, ExecutionMode::Analysis { .. }) {
+            // Face analysis uses transient previews and never writes or reads
+            // durable disk derivatives; skip disk cache probes completely.
+            if request.variant() == RenderVariant::Full {
+                self.metrics.cache_bypasses.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(DiskCacheProbe::Miss { identity: None });
+        }
+        let Some(_permit) =
+            self.acquire_permit(ResourceKind::DiskIo, priority, mode.promotion(), cancelled)
+        else {
+            return Err("render cancelled".into());
+        };
         if cancelled.load(Ordering::Acquire) {
             return Err("render cancelled".into());
         }
-        let (identity, cached) = if !durable_cache_write && analysis_memory_budget.is_some() {
-            // Face analysis uses transient previews and never writes or reads
-            // durable disk derivatives; skip disk cache probes completely.
-            (None, Ok(None))
+        let started = Instant::now();
+        let identity = self.backend.source_identity(request).unwrap_or(None);
+        self.metrics.source_identity.record(started);
+        let started = Instant::now();
+        let cached = if matches!(request.variant(), RenderVariant::FaceCrop { .. })
+            && !durable_cache_write
+        {
+            Ok(None)
         } else {
-            let Some(_permit) = acquire_permit(ResourceKind::DiskIo) else {
-                return Err("render cancelled".into());
-            };
-            if cancelled.load(Ordering::Acquire) {
-                return Err("render cancelled".into());
-            }
-            let started = Instant::now();
-            let identity = self.backend.source_identity(&request).unwrap_or(None);
-            self.metrics.source_identity.record(started);
-            let started = Instant::now();
-            let cached =
-                if matches!(variant, RenderVariant::FaceCrop { .. }) && !durable_cache_write {
-                    Ok(None)
-                } else {
-                    self.backend.lookup_cache(&request, identity.as_ref())
-                };
-            self.metrics.cache_lookup.record(started);
-            (identity, cached)
+            self.backend.lookup_cache(request, identity.as_ref())
         };
+        self.metrics.cache_lookup.record(started);
         match cached {
             Ok(Some(rendered)) => {
                 self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::new(rendered));
+                Ok(DiskCacheProbe::Hit(Arc::new(rendered)))
             }
-            Ok(None) if variant == RenderVariant::Full => {
+            Ok(None) if request.variant() == RenderVariant::Full => {
                 self.metrics.cache_bypasses.fetch_add(1, Ordering::Relaxed);
+                Ok(DiskCacheProbe::Miss { identity })
             }
             Ok(None) => {
                 self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+                Ok(DiskCacheProbe::Miss { identity })
             }
             Err(_) => {
                 self.metrics
                     .cache_read_failures
                     .fetch_add(1, Ordering::Relaxed);
+                Ok(DiskCacheProbe::Miss { identity })
             }
         }
-        if cancelled.load(Ordering::Acquire) {
-            return Err("render cancelled".into());
-        }
+    }
+
+    fn decode_stage(
+        &self,
+        plan: &RenderPlan,
+        identity: Option<&SourceIdentity>,
+        mode: ExecutionMode<'_>,
+        priority: TaskPriority,
+        cancelled: &Arc<AtomicBool>,
+    ) -> image::ImageResult<Arc<DecodedSource>> {
         let decode_started = Instant::now();
         let is_raw = plan.is_raw_decode();
         let decode_with_permits = || {
-            let Some(_permit) = acquire_permit(ResourceKind::Cpu) else {
-                return Err(image::ImageError::Decoding(
-                    image::error::DecodingError::new(
-                        image::error::ImageFormatHint::Unknown,
-                        "render cancelled",
-                    ),
-                ));
-            };
-            let _raw_permit = if is_raw {
-                let Some(permit) = acquire_permit(ResourceKind::RawDecode) else {
-                    return Err(image::ImageError::Decoding(
-                        image::error::DecodingError::new(
-                            image::error::ImageFormatHint::Unknown,
-                            "render cancelled",
-                        ),
-                    ));
-                };
-                Some(permit)
-            } else {
-                None
-            };
-            if cancelled.load(Ordering::Acquire) {
-                return Err(image::ImageError::Decoding(
-                    image::error::DecodingError::new(
-                        image::error::ImageFormatHint::Unknown,
-                        "render cancelled",
-                    ),
-                ));
-            }
+            let (_cpu, _raw) =
+                self.acquire_compute_permits(is_raw, priority, mode.promotion(), cancelled)?;
             if is_raw {
                 crate::scheduler::shared_compute_pool()
-                    .install(|| self.backend.decode_source(&plan, cancelled))
+                    .install(|| self.backend.decode_source(plan, cancelled))
             } else {
-                self.backend.decode_source(&plan, cancelled)
+                self.backend.decode_source(plan, cancelled)
             }
         };
         // Acquire CPU/RAW decode permits ONLY inside the miss closure so
         // concurrent waiters on `DecodedSourceCache::Loading` and cache hits
         // never pin decode permits while waiting.
-        let decoded = if cache_decoded_source && plan.caches_decoded_source() {
-            let key = identity.clone().map(|identity| DecodedSourceKey {
-                path: path.clone(),
-                identity,
-            });
-            match key {
-                Some(key) => {
+        let decoded = if mode.caches_decoded_source() && plan.caches_decoded_source() {
+            match identity {
+                Some(identity) => {
+                    let key = DecodedSourceKey::new(
+                        plan.request().path().to_path_buf(),
+                        identity.clone(),
+                    );
                     self.decoded_sources
                         .get_or_decode(key, cancelled, decode_with_permits)
                 }
@@ -607,39 +609,72 @@ impl RenderPipeline {
             decode_with_permits()
         };
         self.metrics.source_decode.record(decode_started);
-        let rendered = decoded.and_then(|decoded| {
-            let Some(_permit) = acquire_permit(ResourceKind::Cpu) else {
-                return Err(image::ImageError::Decoding(
-                    image::error::DecodingError::new(
-                        image::error::ImageFormatHint::Unknown,
-                        "render cancelled",
-                    ),
-                ));
-            };
-            let needs_raw_pool = decoded.raw_linear.is_some();
-            let _raw_permit = if needs_raw_pool {
-                let Some(permit) = acquire_permit(ResourceKind::RawDecode) else {
-                    return Err(image::ImageError::Decoding(
-                        image::error::DecodingError::new(
-                            image::error::ImageFormatHint::Unknown,
-                            "render cancelled",
-                        ),
-                    ));
-                };
-                Some(permit)
-            } else {
-                None
-            };
-            let transform_started = Instant::now();
-            let result = if needs_raw_pool {
-                crate::scheduler::shared_compute_pool()
-                    .install(|| self.backend.render_source(&plan, decoded, cancelled))
-            } else {
-                self.backend.render_source(&plan, decoded, cancelled)
-            };
-            self.metrics.derivative_transform.record(transform_started);
-            result
-        });
+        decoded
+    }
+
+    fn transform_stage(
+        &self,
+        plan: &RenderPlan,
+        decoded: Arc<DecodedSource>,
+        mode: ExecutionMode<'_>,
+        priority: TaskPriority,
+        cancelled: &Arc<AtomicBool>,
+    ) -> image::ImageResult<RenderedImage> {
+        let needs_raw_pool = decoded.is_raw();
+        let (_cpu, _raw) =
+            self.acquire_compute_permits(needs_raw_pool, priority, mode.promotion(), cancelled)?;
+        let transform_started = Instant::now();
+        let result = if needs_raw_pool {
+            crate::scheduler::shared_compute_pool()
+                .install(|| self.backend.render_source(plan, decoded, cancelled))
+        } else {
+            self.backend.render_source(plan, decoded, cancelled)
+        };
+        self.metrics.derivative_transform.record(transform_started);
+        result
+    }
+
+    fn execute(
+        &self,
+        invocation: RenderInvocation<'_>,
+        mode: ExecutionMode<'_>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Arc<RenderedImage>, Arc<str>> {
+        let RenderInvocation {
+            path,
+            variant,
+            render_identity,
+            recipe,
+            priority,
+            durable_cache_write,
+        } = invocation;
+        let plan = RenderPlan::compile_with_options(
+            path.clone(),
+            variant,
+            render_identity,
+            recipe,
+            mode.plan_options(variant),
+        )
+        .map_err(Arc::from)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("render cancelled".into());
+        }
+        let identity = match self.probe_disk_cache(
+            plan.request(),
+            mode,
+            priority,
+            durable_cache_write,
+            cancelled,
+        )? {
+            DiskCacheProbe::Hit(rendered) => return Ok(rendered),
+            DiskCacheProbe::Miss { identity } => identity,
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err("render cancelled".into());
+        }
+        let rendered = self
+            .decode_stage(&plan, identity.as_ref(), mode, priority, cancelled)
+            .and_then(|decoded| self.transform_stage(&plan, decoded, mode, priority, cancelled));
         match rendered {
             Ok(rendered) => {
                 // Once pixels are already computed, return them so the
@@ -647,14 +682,16 @@ impl RenderPipeline {
                 // discarding completed work; if cancelled or promoted to
                 // foreground mid-render, never block on a full cache-writer queue.
                 let was_cancelled = cancelled.load(Ordering::Acquire);
-                let promoted_foreground = promotion.is_some_and(|cell| cell.get().is_foreground());
+                let promoted_foreground = mode
+                    .promotion()
+                    .is_some_and(|cell| cell.get().is_foreground());
                 let rendered = Arc::new(rendered);
                 let cache_write_allowed = plan.includes(RenderStage::CacheWriteEligible)
                     && (!matches!(variant, RenderVariant::FaceCrop { .. }) || durable_cache_write);
                 if cache_write_allowed && let Some(identity) = identity {
                     self.cache_writer.write(
                         CacheWrite {
-                            request,
+                            request: plan.request().clone(),
                             identity,
                             rendered: rendered.clone(),
                         },
@@ -667,4 +704,39 @@ impl RenderPipeline {
             Err(error) => Err(format!("Cannot decode {}: {error}", path.display()).into()),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ExecutionMode<'a> {
+    Display {
+        promotion: Option<&'a PromotionCell>,
+    },
+    Analysis {
+        memory_budget: usize,
+    },
+}
+
+impl<'a> ExecutionMode<'a> {
+    fn promotion(self) -> Option<&'a PromotionCell> {
+        match self {
+            Self::Display { promotion } => promotion,
+            Self::Analysis { .. } => None,
+        }
+    }
+
+    fn caches_decoded_source(self) -> bool {
+        matches!(self, Self::Display { .. })
+    }
+
+    fn plan_options(self, variant: RenderVariant) -> RenderPlanOptions {
+        match self {
+            Self::Display { .. } => RenderPlanOptions::for_display(variant),
+            Self::Analysis { memory_budget } => RenderPlanOptions::for_analysis(memory_budget),
+        }
+    }
+}
+
+enum DiskCacheProbe {
+    Hit(Arc<RenderedImage>),
+    Miss { identity: Option<SourceIdentity> },
 }

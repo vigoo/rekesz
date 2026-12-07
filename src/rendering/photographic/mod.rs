@@ -1,6 +1,6 @@
 //! Camera-independent photographic rendering of scene-linear RGB.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,9 +45,5 @@ pub struct PhotographicSettings {
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
-    if cancelled.load(Ordering::Acquire) {
-        Err("render cancelled".into())
-    } else {
-        Ok(())
-    }
+    super::check_cancelled(cancelled)
 }

@@ -12,6 +12,27 @@ use super::exposure::exposure_multiplier;
 const PARALLEL_PIXEL_THRESHOLD: usize = 16_384;
 const CHUNK_PIXELS: usize = 4096;
 
+#[derive(Default, Copy, Clone)]
+pub(super) struct ColourToneOptions<'a> {
+    dng_profile_tone_curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
+    parametric_curve: Option<[f32; 4]>,
+}
+
+impl<'a> ColourToneOptions<'a> {
+    pub(super) fn with_dng_profile_tone_curve(
+        mut self,
+        curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
+    ) -> Self {
+        self.dng_profile_tone_curve = curve;
+        self
+    }
+
+    pub(super) fn with_parametric_curve(mut self, controls: Option<[f32; 4]>) -> Self {
+        self.parametric_curve = controls;
+        self
+    }
+}
+
 #[cfg(test)]
 pub(super) fn render_linear_rgb(
     width: u32,
@@ -21,7 +42,15 @@ pub(super) fn render_linear_rgb(
     cancelled: &AtomicBool,
 ) -> Result<(RgbImage, f32), String> {
     let automatic = exposure_multiplier(&pixels, settings.auto_exposure, cancelled)?;
-    render_linear_rgb_with_exposure(width, height, pixels, settings, automatic, cancelled)
+    render_linear_rgb_with_exposure(
+        width,
+        height,
+        pixels,
+        settings,
+        automatic,
+        ColourToneOptions::default(),
+        cancelled,
+    )
 }
 
 pub(super) fn render_linear_rgb_with_exposure(
@@ -30,12 +59,17 @@ pub(super) fn render_linear_rgb_with_exposure(
     pixels: Vec<[f32; 3]>,
     settings: &PhotographicSettings,
     automatic: f32,
+    tone: ColourToneOptions<'_>,
     cancelled: &AtomicBool,
 ) -> Result<(RgbImage, f32), String> {
     check_cancelled(cancelled)?;
     let exposure = automatic * 2.0_f32.powf(settings.exposure_compensation_stops);
     let tone_mapper = settings.tone_mapper;
     let srgb_lut = LinearToSrgbLut::get();
+    let parametric_lut = tone
+        .parametric_curve
+        .and_then(crate::rendering::develop::ParametricLut::from_controls);
+    let dng_profile_tone_curve = tone.dng_profile_tone_curve;
     let byte_len = pixels.len().saturating_mul(3);
     let mut bytes = vec![0_u8; byte_len];
 
@@ -47,10 +81,25 @@ pub(super) fn render_linear_rgb_with_exposure(
             .iter_mut()
             .zip(src_chunk.iter())
         {
+            let exposed = [
+                (pixel[0].max(0.0) * exposure).max(0.0),
+                (pixel[1].max(0.0) * exposure).max(0.0),
+                (pixel[2].max(0.0) * exposure).max(0.0),
+            ];
+            let mut mapped = if let Some(curve) = dng_profile_tone_curve {
+                curve.map_rgb(exposed)
+            } else {
+                tone_mapping::map_rgb(tone_mapper, exposed)
+            };
+            // Evaluate Lightroom's post-Basic Parametric Tone Curve in
+            // display-linear [0, 1] space so all four tonal zones (including
+            // ParametricHighlights on bright sky/highlights) map consistently
+            // with non-RAW renders.
+            if let Some(ref lut) = parametric_lut {
+                mapped = lut.apply_linear_rgb(mapped);
+            }
             for c in 0..3 {
-                let linear = (pixel[c].max(0.0) * exposure).max(0.0);
-                let mapped = tone_mapping::map(tone_mapper, linear);
-                dst[c] = srgb_lut.encode(mapped);
+                dst[c] = srgb_lut.encode(mapped[c]);
             }
         }
         Ok(())

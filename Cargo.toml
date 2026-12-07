@@ -140,5 +140,11 @@ path = "src/bin/scanner_probe.rs"
 harness = false
 test = false
 
+[[bin]]
+name = "develop-parity"
+path = "src/bin/develop_parity.rs"
+harness = false
+test = false
+
 [dev-dependencies]
 test-r = { version = "3.0.12", default-features = false }

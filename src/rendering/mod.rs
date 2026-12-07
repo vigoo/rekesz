@@ -73,14 +73,14 @@ pub(crate) fn analysis_memory_budget() -> usize {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RenderRequest {
-    pub path: PathBuf,
-    pub variant: RenderVariant,
-    pub identity: RenderIdentity,
+    path: PathBuf,
+    variant: RenderVariant,
+    identity: RenderIdentity,
 }
 
 impl RenderRequest {
     #[cfg(test)]
-    pub fn new(path: PathBuf, variant: RenderVariant) -> Self {
+    pub(crate) fn new(path: PathBuf, variant: RenderVariant) -> Self {
         Self {
             path,
             variant,
@@ -88,12 +88,55 @@ impl RenderRequest {
         }
     }
 
-    pub fn with_identity(path: PathBuf, variant: RenderVariant, identity: RenderIdentity) -> Self {
+    pub(crate) fn with_identity(
+        path: PathBuf,
+        variant: RenderVariant,
+        identity: RenderIdentity,
+    ) -> Self {
         Self {
             path,
             variant,
             identity,
         }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn variant(&self) -> RenderVariant {
+        self.variant
+    }
+
+    pub(crate) fn identity(&self) -> RenderIdentity {
+        self.identity
+    }
+}
+
+fn decoding_image_error(message: impl Into<String>) -> image::ImageError {
+    image::ImageError::Decoding(image::error::DecodingError::new(
+        image::error::ImageFormatHint::Unknown,
+        message.into(),
+    ))
+}
+
+fn cancelled_image_error() -> image::ImageError {
+    decoding_image_error("render cancelled")
+}
+
+fn check_cancelled_image(cancelled: &AtomicBool) -> image::ImageResult<()> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(cancelled_image_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("render cancelled".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -272,7 +315,7 @@ pub struct SourceIdentity {
 
 #[derive(Clone, Debug)]
 struct RenderBackend {
-    pub raw: PhotographicSettings,
+    raw: PhotographicSettings,
     disk_cache: cache::DiskRenderCache,
 }
 
@@ -294,7 +337,7 @@ impl RenderBackend {
         request: &RenderRequest,
         identity: Option<&SourceIdentity>,
     ) -> Result<Option<RenderedImage>, String> {
-        if matches!(request.variant, RenderVariant::Full) {
+        if matches!(request.variant(), RenderVariant::Full) {
             return Ok(None);
         }
         let Some(identity) = identity else {
@@ -304,7 +347,7 @@ impl RenderBackend {
     }
 
     fn has_disk_cache(&self, request: &RenderRequest, identity: Option<&SourceIdentity>) -> bool {
-        if matches!(request.variant, RenderVariant::Full) {
+        if matches!(request.variant(), RenderVariant::Full) {
             return false;
         }
         let Some(identity) = identity else {
@@ -322,7 +365,7 @@ impl RenderBackend {
     }
 
     /// Source decode stage. This may be CPU and memory intensive.
-    pub(crate) fn decode_source(
+    fn decode_source(
         &self,
         plan: &plan::RenderPlan,
         cancelled: &Arc<AtomicBool>,
@@ -330,69 +373,43 @@ impl RenderBackend {
         decode::decode(plan, cancelled).map(Arc::new)
     }
 
-    pub(crate) fn render_source(
+    fn render_source(
         &self,
         plan: &plan::RenderPlan,
         decoded: Arc<decoded::DecodedSource>,
         cancelled: &Arc<AtomicBool>,
     ) -> image::ImageResult<RenderedImage> {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(image::ImageError::Decoding(
-                image::error::DecodingError::new(
-                    image::error::ImageFormatHint::Unknown,
-                    "render cancelled",
-                ),
-            ));
-        }
-        let request_identity = plan.request().identity;
+        check_cancelled_image(cancelled)?;
+        let request_identity = plan.request().identity();
         let recipe = plan.recipe();
-        let source_dimensions = decoded.source_dimensions;
-        let source_pipeline = decoded.source_pipeline;
-        let orientation_applied = decoded.orientation_applied;
-        let face_transform = decoded.face_transform;
-        let (source_image, photographic, raw_preapplied, raw_fidelity) = match &decoded.raw_linear {
+        let source_dimensions = decoded.source_dimensions();
+        let source_pipeline = decoded.source_pipeline();
+        let orientation_applied = decoded.orientation_applied();
+        let face_transform = decoded.face_transform();
+        let (source_image, photographic, raw_preapplied, raw_fidelity) = match decoded.raw_linear()
+        {
             Some(raw) => {
-                let raw_max_dim = match (plan.analysis_memory_budget(), plan.request().variant) {
-                    (
-                        Some(_),
-                        RenderVariant::Preview {
-                            max_width,
-                            max_height,
-                        },
-                    ) => Some(max_width.max(max_height)),
-                    // Baseline grid thumbnails resize to `width` immediately after
-                    // RAW rendering; downsampling scene-linear pixels to 2x target
-                    // width right after demosaic/lens-correction keeps 2x linear
-                    // supersampling while skipping 99%+ of post-demosaic pixel work.
-                    (None, RenderVariant::Thumbnail { width }) if plan.recipe().is_none() => {
-                        Some(width.saturating_mul(2).max(512))
-                    }
-                    _ => None,
-                };
                 let (image, metadata) = photographic::render_raw_bounded(
                     raw,
                     &self.raw,
                     plan.raw_recipe(),
                     plan.lens_correction(),
-                    raw_max_dim,
+                    plan.raw_downsample_limit(),
                     cancelled,
                 )
-                .map_err(|error| {
-                    image::ImageError::Decoding(image::error::DecodingError::new(
-                        image::error::ImageFormatHint::Unknown,
-                        error,
-                    ))
-                })?;
+                .map_err(decoding_image_error)?;
                 let (actions, warnings) = plan.raw_metadata();
                 (image, Some(metadata), actions, warnings)
             }
-            None => match Arc::try_unwrap(decoded) {
-                Ok(owned) => (owned.image, owned.photographic, 0, 0),
-                Err(shared) => (shared.image.clone(), shared.photographic, 0, 0),
-            },
+            None => {
+                let (image, photographic) = decoded
+                    .into_raster()
+                    .expect("non-RAW decoded source carries a raster payload");
+                (image, photographic, 0, 0)
+            }
         };
         let source_image = resize::before_develop(source_image, plan.resize());
-        let is_face_crop = matches!(plan.request().variant, RenderVariant::FaceCrop { .. });
+        let is_face_crop = matches!(plan.request().variant(), RenderVariant::FaceCrop { .. });
         let mut effective_face_transform = face_transform;
         let (developed, mut applied_actions, mut fidelity_warnings) = match plan.post_recipe() {
             Some(recipe) if request_identity.mode == RenderMode::Developed => {
@@ -409,26 +426,33 @@ impl RenderBackend {
                     let pre_w = source_image.width();
                     let pre_h = source_image.height();
                     if let Some(crop) = recipe.crop {
-                        effective_face_transform = effective_face_transform
-                            .then(FaceTransform::develop_crop(crop, pre_w, pre_h));
+                        effective_face_transform = effective_face_transform.then(
+                            FaceTransform::develop_crop_with_orientation(
+                                crop,
+                                pre_w,
+                                pre_h,
+                                orientation_applied,
+                            ),
+                        );
                     }
-                    develop::apply(&source_image, recipe, cancelled)?
+                    develop::apply_with_orientation(
+                        &source_image,
+                        recipe,
+                        orientation_applied,
+                        cancelled,
+                    )?
                 }
             }
             _ => (source_image, 0, 0),
         };
         applied_actions |= raw_preapplied;
         fidelity_warnings |= raw_fidelity;
-        let developed =
-            apply_face_variant(developed, plan.request().variant, effective_face_transform);
-        if cancelled.load(Ordering::Acquire) {
-            return Err(image::ImageError::Decoding(
-                image::error::DecodingError::new(
-                    image::error::ImageFormatHint::Unknown,
-                    "render cancelled",
-                ),
-            ));
-        }
+        let developed = apply_face_variant(
+            developed,
+            plan.request().variant(),
+            effective_face_transform,
+        );
+        check_cancelled_image(cancelled)?;
         let image = resize::output(developed, plan.resize());
         let output_dimensions = (image.width(), image.height());
         Ok(RenderedImage {
@@ -438,7 +462,7 @@ impl RenderBackend {
                 photographic,
                 source_dimensions,
                 output_dimensions,
-                variant: plan.request().variant,
+                variant: plan.request().variant(),
                 orientation_applied,
                 face_transform: Some(effective_face_transform),
                 develop: (request_identity.mode == RenderMode::Developed).then_some(
@@ -460,7 +484,7 @@ impl RenderBackend {
         identity: &SourceIdentity,
         rendered: &RenderedImage,
     ) -> Result<bool, String> {
-        if matches!(request.variant, RenderVariant::Full) {
+        if matches!(request.variant(), RenderVariant::Full) {
             return Ok(false);
         }
         if self.source_identity(request)?.as_ref() != Some(identity) {
@@ -562,30 +586,43 @@ impl FaceTransform {
         ])
     }
 
-    /// Affine transform matching `CropAction`: optional same-bounds straighten
-    /// rotation around the image center followed by normalized crop `[left, top, right, bottom]`.
+    /// Affine transform matching `CropAction` for a display-oriented image
+    /// whose stored EXIF orientation was `orientation_applied`.
     pub fn develop_crop(crop: crate::catalog::Crop, width: u32, height: u32) -> Self {
-        let rotation = if crop.angle_degrees.abs() > 0.001 && width > 0 && height > 0 {
-            let aspect = width as f32 / height as f32;
-            let (sin, cos) = crop.angle_degrees.to_radians().sin_cos();
-            let a = cos;
-            let b = -sin / aspect;
-            let c = 0.5 - 0.5 * a - 0.5 * b;
-            let d = sin * aspect;
-            let e = cos;
-            let f = 0.5 - 0.5 * d - 0.5 * e;
-            Self([a, b, c, d, e, f])
-        } else {
-            Self::IDENTITY
+        Self::develop_crop_with_orientation(crop, width, height, None)
+    }
+
+    /// Affine transform matching `CropAction` with pre-EXIF-orientation crop
+    /// coordinates mapped into display space.
+    pub fn develop_crop_with_orientation(
+        crop: crate::catalog::Crop,
+        width: u32,
+        height: u32,
+        orientation_applied: Option<u8>,
+    ) -> Self {
+        let Some(crop_box) =
+            develop::resolve_display_crop_box(crop, width, height, orientation_applied)
+        else {
+            return Self::IDENTITY;
         };
-        let left = crop.left.clamp(0.0, 1.0);
-        let top = crop.top.clamp(0.0, 1.0);
-        let right = crop.right.clamp(0.0, 1.0);
-        let bottom = crop.bottom.clamp(0.0, 1.0);
-        if right <= left || bottom <= top {
-            return rotation;
-        }
-        rotation.then(Self::crop(left, top, 1.0 - right, 1.0 - bottom))
+        let w = width as f32;
+        let h = height as f32;
+        // Forward map from normalized display coords (nx, ny) -> normalized crop coords (ox, oy):
+        // px = nx * w, py = ny * h
+        // ox = ((px - cx) * u.x + (py - cy) * u.y) / out_w + 0.5
+        // oy = ((px - cx) * v.x + (py - cy) * v.y) / out_h + 0.5
+        let (cx, cy) = crop_box.center();
+        let (ux, uy) = crop_box.axis_u();
+        let (vx, vy) = crop_box.axis_v();
+        let inv_w = 1.0 / crop_box.width();
+        let inv_h = 1.0 / crop_box.height();
+        let a = ux * w * inv_w;
+        let b = uy * h * inv_w;
+        let c = 0.5 - (cx * ux + cy * uy) * inv_w;
+        let d = vx * w * inv_h;
+        let e = vy * h * inv_h;
+        let f = 0.5 - (cx * vx + cy * vy) * inv_h;
+        Self([a, b, c, d, e, f])
     }
 
     /// Returns `next(self(point))`.

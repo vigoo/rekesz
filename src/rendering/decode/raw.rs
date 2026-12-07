@@ -8,7 +8,7 @@ use image::DynamicImage;
 use super::decoding_error;
 use crate::rendering::{
     SourcePipeline,
-    decoded::{DecodedRaw, DecodedSource},
+    decoded::{DecodedRaw, DecodedSource, DngMetadata},
 };
 
 pub(super) fn decode(
@@ -20,24 +20,8 @@ pub(super) fn decode(
         return decode_raw_for_analysis(path, cancelled, budget).map_err(decoding_error);
     }
     decode_raw(path, cancelled, None)
-        .map(decoded_source_from_raw)
+        .map(DecodedSource::raw)
         .map_err(decoding_error)
-}
-
-fn decoded_source_from_raw(raw: DecodedRaw) -> DecodedSource {
-    DecodedSource {
-        source_dimensions: raw.oriented_dimensions(),
-        image: DynamicImage::new_rgb8(1, 1),
-        source_pipeline: SourcePipeline::Raw,
-        orientation_applied: raw.orientation.map(|value| value.to_exif()),
-        face_transform: raw
-            .orientation
-            .map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
-                crate::rendering::FaceTransform::orientation(value.to_exif())
-            }),
-        raw_linear: Some(raw),
-        photographic: None,
-    }
 }
 
 fn decode_raw_for_analysis(
@@ -94,15 +78,13 @@ fn decode_raw_for_analysis(
             .map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
                 crate::rendering::FaceTransform::orientation(value.to_exif())
             });
-        return Ok(DecodedSource {
-            source_dimensions: oriented_dims,
-            image: preview,
-            source_pipeline: SourcePipeline::Standard,
-            orientation_applied: orientation.map(|value| value.to_exif()),
+        return Ok(DecodedSource::raster(
+            preview,
+            oriented_dims,
+            SourcePipeline::Standard,
+            orientation.map(|value| value.to_exif()),
             face_transform,
-            raw_linear: None,
-            photographic: None,
-        });
+        ));
     }
 
     if !raw_decode_admitted(probe.width, probe.height, probe.cpp, Some(budget)) {
@@ -113,22 +95,12 @@ fn decode_raw_for_analysis(
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
-    let orientation = orientation.or_else(|| {
-        u8::try_from(raw.orientation.to_u16())
-            .ok()
-            .and_then(image::metadata::Orientation::from_exif)
-    });
-    let focal_length = metadata
-        .exif
-        .focal_length
-        .filter(|rational| rational.d > 0)
-        .map(|rational| rational.n as f32 / rational.d as f32)
-        .filter(|value| value.is_finite() && *value > 0.0);
-    Ok(decoded_source_from_raw(DecodedRaw {
-        raw,
+    Ok(DecodedSource::raw(build_decoded_raw(
+        &*decoder,
+        &metadata,
         orientation,
-        focal_length,
-    }))
+        raw,
+    )))
 }
 
 fn try_usable_raw_preview(
@@ -217,23 +189,194 @@ fn decode_raw(
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
-    let orientation = metadata
-        .exif
-        .orientation
-        .and_then(|value| u8::try_from(value).ok())
-        .or_else(|| u8::try_from(raw.orientation.to_u16()).ok())
-        .and_then(image::metadata::Orientation::from_exif);
+    Ok(build_decoded_raw(&*decoder, &metadata, None, raw))
+}
+
+fn build_decoded_raw(
+    decoder: &dyn rawler::decoders::Decoder,
+    metadata: &rawler::decoders::RawMetadata,
+    probed_orientation: Option<image::metadata::Orientation>,
+    mut raw: rawler::RawImage,
+) -> DecodedRaw {
+    apply_dng_analog_balance(decoder, &mut raw);
+    let orientation = probed_orientation
+        .or_else(|| {
+            metadata
+                .exif
+                .orientation
+                .and_then(|value| u8::try_from(value).ok())
+                .and_then(image::metadata::Orientation::from_exif)
+        })
+        .or_else(|| {
+            u8::try_from(raw.orientation.to_u16())
+                .ok()
+                .and_then(image::metadata::Orientation::from_exif)
+        });
     let focal_length = metadata
         .exif
         .focal_length
         .filter(|rational| rational.d > 0)
         .map(|rational| rational.n as f32 / rational.d as f32)
         .filter(|value| value.is_finite() && *value > 0.0);
-    Ok(DecodedRaw {
-        raw,
-        orientation,
-        focal_length,
-    })
+    let dng = DngMetadata::new(
+        dng_baseline_exposure(decoder),
+        dng_gain_table_map(decoder),
+        dng_profile_tone_curve(decoder),
+    );
+    DecodedRaw::new(raw, orientation, focal_length, dng)
+}
+
+/// Folds DNG `AnalogBalance` (`0xC627`) into `raw.color_matrix` per DNG
+/// Specification §6 (`XYZtoCamera = AnalogBalance * CameraCalibration * ColorMatrix`).
+///
+/// Rawler's DNG decoder reads `ColorMatrix1/2` and `AsShotNeutral` verbatim
+/// without applying `AnalogBalance`. On linear DNGs like Apple ProRAW where
+/// `AnalogBalance` carries the camera's channel gains (`~[2.2, 1.0, 1.8]`) and
+/// `AsShotNeutral` is `[1, 1, 1]`, omitting `AnalogBalance` makes
+/// `inv(ColorMatrix) * AsShotNeutral` see a false magenta illuminant white
+/// point and breaks both illuminant interpolation and Bradford adaptation.
+fn apply_dng_analog_balance(decoder: &dyn rawler::decoders::Decoder, raw: &mut rawler::RawImage) {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let Some(root) = decoder.ifd(WellKnownIFD::Root).ok().flatten() else {
+        return;
+    };
+    let Some(entry) = root.get_entry(DngTag::AnalogBalance) else {
+        return;
+    };
+    let ab: Vec<f32> = match &entry.value {
+        Value::Rational(values) => values
+            .iter()
+            .filter_map(|r| {
+                (r.d > 0)
+                    .then(|| r.n as f32 / r.d as f32)
+                    .filter(|v| v.is_finite() && *v > 1e-6 && *v <= 1e6)
+            })
+            .collect(),
+        Value::SRational(values) => values
+            .iter()
+            .filter_map(|r| {
+                (r.d != 0)
+                    .then(|| r.n as f32 / r.d as f32)
+                    .filter(|v| v.is_finite() && *v > 1e-6 && *v <= 1e6)
+            })
+            .collect(),
+        _ => return,
+    };
+    if !matches!(ab.len(), 3 | 4) || ab.len() != entry.count() as usize {
+        return;
+    }
+    if ab.iter().all(|&v| (v - 1.0).abs() <= 1e-5) {
+        return;
+    }
+    for matrix in raw.color_matrix.values_mut() {
+        if matrix.len() != ab.len() * 3 {
+            continue;
+        }
+        for (row, &scale) in ab.iter().enumerate() {
+            matrix[row * 3] *= scale;
+            matrix[row * 3 + 1] *= scale;
+            matrix[row * 3 + 2] *= scale;
+        }
+    }
+    // `AsShotNeutral` is already expressed in post-AnalogBalance coordinates,
+    // whereas Rawler's `AsShotWhiteXY` path computes `1 / (CM * XYZ)` without
+    // AnalogBalance; scale those coefficients so `wb_coeffs` matches the
+    // updated `XYZtoCamera` matrix.
+    if root.get_entry(DngTag::AsShotNeutral).is_none()
+        && root.get_entry(DngTag::AsShotWhiteXY).is_some()
+    {
+        for (ch, &scale) in ab.iter().enumerate() {
+            if raw.wb_coeffs[ch].is_finite() {
+                raw.wb_coeffs[ch] /= scale;
+            }
+        }
+    }
+}
+
+/// Reads the DNG `ProfileToneCurve` (`0xC6FC`) from the decoder's already-parsed
+/// root IFD without re-opening the file.
+fn dng_profile_tone_curve(
+    decoder: &dyn rawler::decoders::Decoder,
+) -> Option<crate::rendering::decoded::DngToneCurve> {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let root = decoder.ifd(WellKnownIFD::Root).ok().flatten()?;
+    let entry = root.get_entry(DngTag::ProfileToneCurve)?;
+    match &entry.value {
+        Value::Float(values) => crate::rendering::decoded::DngToneCurve::from_flat_pairs(values),
+        _ => None,
+    }
+}
+
+/// Reads the DNG 1.6 `ProfileGainTableMap` (`0xCD2D`) from the decoder's
+/// already-parsed raw IFD (with root IFD fallback) without re-opening the file.
+fn dng_gain_table_map(
+    decoder: &dyn rawler::decoders::Decoder,
+) -> Option<crate::rendering::decoded::DngGainTableMap> {
+    use rawler::{decoders::WellKnownIFD, formats::tiff::Value, tags::DngTag};
+
+    let entry_bytes = |wk: WellKnownIFD| -> Option<Vec<u8>> {
+        let ifd = decoder.ifd(wk).ok().flatten()?;
+        let entry = ifd.get_entry(DngTag::ProfileGainTableMap)?;
+        match &entry.value {
+            Value::Undefined(bytes) | Value::Byte(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
+    };
+    let bytes = entry_bytes(WellKnownIFD::Raw).or_else(|| entry_bytes(WellKnownIFD::Root))?;
+    crate::rendering::decoded::DngGainTableMap::parse(&bytes)
+}
+
+/// Reads the DNG `BaselineExposure` (`0xC62A`) plus optional
+/// `BaselineExposureOffset` (`0xC7A5`) tags directly from the decoder's
+/// already-parsed root IFD without re-opening the file.
+///
+/// Per DNG spec, either tag defaults to `0.0` EV when omitted in a DNG file;
+/// non-DNG cameras return `None` so the proprietary RAW baseline heuristic
+/// applies.
+fn dng_baseline_exposure(decoder: &dyn rawler::decoders::Decoder) -> Option<f32> {
+    use rawler::{
+        decoders::{FormatHint, WellKnownIFD},
+        formats::tiff::Value,
+        tags::DngTag,
+    };
+
+    let root = decoder.ifd(WellKnownIFD::Root).ok().flatten();
+    let read_ev = |tag: DngTag| -> Option<f32> {
+        let entry = root.as_ref()?.get_entry(tag)?;
+        match &entry.value {
+            Value::SRational(values) => {
+                let rational = values.first()?;
+                if rational.d == 0 {
+                    return None;
+                }
+                let ev = rational.n as f32 / rational.d as f32;
+                ev.is_finite().then_some(ev)
+            }
+            Value::Rational(values) => {
+                let rational = values.first()?;
+                if rational.d == 0 {
+                    return None;
+                }
+                let ev = rational.n as f32 / rational.d as f32;
+                ev.is_finite().then_some(ev)
+            }
+            _ => None,
+        }
+    };
+    let base = read_ev(DngTag::BaselineExposure);
+    let offset = read_ev(DngTag::BaselineExposureOffset);
+    match (base, offset) {
+        (Some(base), offset) => combine_dng_baseline_exposure(base, offset.unwrap_or(0.0)),
+        (None, Some(offset)) => combine_dng_baseline_exposure(0.0, offset),
+        (None, None) => (decoder.format_hint() == FormatHint::DNG).then_some(0.0),
+    }
+}
+
+fn combine_dng_baseline_exposure(base: f32, offset: f32) -> Option<f32> {
+    let total = base + offset;
+    total.is_finite().then(|| total.clamp(-6.0, 6.0))
 }
 
 fn raw_decode_admitted(
@@ -275,12 +418,7 @@ fn raw_allocation_within_budget(
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Acquire) {
-        Err("render cancelled".into())
-    } else {
-        Ok(())
-    }
+    crate::rendering::check_cancelled(cancelled)
 }
 
 #[cfg(test)]

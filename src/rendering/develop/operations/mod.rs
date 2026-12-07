@@ -20,14 +20,17 @@ mod vignette;
 
 pub(super) use clarity::Clarity;
 pub(super) use crop::CropAction;
+pub(crate) use crop::resolve_display_crop_box;
 pub(super) use detail::Detail;
-pub(super) use global::Global;
+pub(crate) use detail::DetailNoiseParams;
+pub(super) use global::{Color, Global};
 pub(super) use grain::Grain;
 pub(super) use heal::Heal;
 pub(super) use homography::Homography;
 pub(super) use lens_distortion::LensDistortion;
 pub(super) use monochrome::Monochrome;
 pub(super) use parametric_curve::ParametricCurve;
+pub(crate) use parametric_curve::ParametricLut;
 pub(super) use presence::Presence;
 pub(super) use vignette::Vignette;
 

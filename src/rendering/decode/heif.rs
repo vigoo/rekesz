@@ -19,14 +19,15 @@ pub(super) fn decode(
     analysis_memory_budget: Option<usize>,
 ) -> image::ImageResult<DecodedSource> {
     decode_image(path, cancelled, analysis_memory_budget)
-        .map(|(image, orientation, face_transform)| DecodedSource {
-            source_dimensions: (image.width(), image.height()),
-            image,
-            raw_linear: None,
-            source_pipeline: SourcePipeline::Heif,
-            photographic: None,
-            orientation_applied: Some(orientation),
-            face_transform,
+        .map(|(image, orientation, face_transform)| {
+            let dimensions = (image.width(), image.height());
+            DecodedSource::raster(
+                image,
+                dimensions,
+                SourcePipeline::Heif,
+                Some(orientation),
+                face_transform,
+            )
         })
         .map_err(decoding_error)
 }

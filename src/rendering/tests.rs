@@ -30,14 +30,18 @@ fn developed_render_applies_recipe_and_records_identity() {
     let request = RenderRequest::with_identity(source, RenderVariant::Full, identity);
     let cancelled = Arc::new(AtomicBool::new(false));
     let plan = plan::RenderPlan::compile(
-        request.path.clone(),
-        request.variant,
+        request.path().to_path_buf(),
+        request.variant(),
         identity,
         Some(&recipe),
     )
     .unwrap();
     let decoded = backend.decode_source(&plan, &cancelled).unwrap();
-    let baseline = decoded.image.to_rgb8().get_pixel(0, 0)[0];
+    let baseline = decoded
+        .raster_image()
+        .expect("standard decode produces raster")
+        .to_rgb8()
+        .get_pixel(0, 0)[0];
 
     let rendered = backend.render_source(&plan, decoded, &cancelled).unwrap();
 
@@ -62,7 +66,7 @@ fn stale_render_is_not_stored_under_a_changed_source_identity() {
             photographic: None,
             source_dimensions: (1, 1),
             output_dimensions: (1, 1),
-            variant: request.variant,
+            variant: request.variant(),
             orientation_applied: None,
             face_transform: None,
             develop: None,

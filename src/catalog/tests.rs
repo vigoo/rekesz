@@ -657,14 +657,17 @@ fn non_default_curve_via_look_parameters_survives() {
 }
 
 #[test]
-fn grain_frequency_without_size_stays_an_edit() {
-    // 44 is deliberately not the unwrap_or fill (50): only key presence may
-    // produce the grain recipe here.
-    let values = Parser::new("s={GrainFrequency=44,ToneCurvePV2012={0,0,255,255}}")
+fn grain_size_or_frequency_without_positive_amount_does_not_fabricate_grain() {
+    // Lightroom omits GrainAmount when grain is disabled (amount == 0), even if
+    // non-default GrainSize/GrainFrequency values remain in the table.
+    let values = Parser::new("s={GrainSize=57,GrainFrequency=44,ToneCurvePV2012={0,0,255,255}}")
         .parse_assignment()
         .unwrap();
-    let (recipe, _, _) = normalize_recipe("15.4", &values, true, ImportCapabilities::ALL);
-    assert_eq!(recipe.grain.unwrap().roughness, 44.0);
+    let (recipe, unsupported, warnings) =
+        normalize_recipe("15.4", &values, true, ImportCapabilities::ALL);
+    assert!(recipe.grain.is_none());
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
@@ -1143,7 +1146,7 @@ fn phase_c_controls_are_normalized_without_adobe_profile_payloads() {
 #[test]
 fn phase_d_omits_unselected_upright_and_normalizes_heal_manual_lens_and_grain() {
     let values = Parser::new(
-            "s={UprightTransform_4='1,0,0.1,0,1,0,0,0,1',LensManualDistortionAmount=12,RetouchInfo={{spotType='heal',centerX=0.5,centerY=0.5,sourceX=0.25,sourceY=0.25,radius=0.1,opacity=0.8}},GrainSize=57,GrainFrequency=81}",
+            "s={UprightTransform_4='1,0,0.1,0,1,0,0,0,1',LensManualDistortionAmount=12,RetouchInfo={{spotType='heal',centerX=0.5,centerY=0.5,sourceX=0.25,sourceY=0.25,radius=0.1,opacity=0.8}},GrainAmount=30,GrainSize=57,GrainFrequency=81}",
         )
         .parse_assignment()
         .unwrap();
@@ -1155,17 +1158,15 @@ fn phase_d_omits_unselected_upright_and_normalizes_heal_manual_lens_and_grain() 
     assert_eq!(recipe.heal_spots.len(), 1);
     assert_eq!(recipe.heal_spots[0].kind, HealKind::Heal);
     assert_eq!(recipe.heal_spots[0].opacity, 0.8);
-    assert_eq!(recipe.grain.unwrap().roughness, 81.0);
+    let grain = recipe.grain.unwrap();
+    assert_eq!(grain.amount, 30.0);
+    assert_eq!(grain.size, 57.0);
+    assert_eq!(grain.roughness, 81.0);
     assert!(unsupported.is_empty(), "{unsupported:?}");
     assert!(
         warnings
             .iter()
             .any(|warning| warning.contains("active-mode"))
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("grain amount"))
     );
 }
 
@@ -7749,4 +7750,20 @@ fn decode_relative_path_rejects_traversal_and_absolute_paths() {
             PathBuf::from("album").join("photo.jpg")
         );
     }
+}
+
+#[test]
+fn partial_lightroom_crop_edges_default_omitted_sides() {
+    let mut values = BTreeMap::new();
+    values.insert("CropLeft".to_owned(), Value::Number(0.25));
+    values.insert("CropRight".to_owned(), Value::Number(0.85));
+    values.insert("CropBottom".to_owned(), Value::Number(0.90));
+    let (recipe, _unsupported, _warnings) =
+        normalize_recipe("15.4", &values, true, CURRENT_IMPORT_CAPABILITIES);
+    let crop = recipe.crop.expect("partial crop must not be discarded");
+    assert!((crop.left - 0.25).abs() < 1e-6);
+    assert!((crop.top - 0.0).abs() < 1e-6);
+    assert!((crop.right - 0.85).abs() < 1e-6);
+    assert!((crop.bottom - 0.90).abs() < 1e-6);
+    assert!((crop.angle_degrees - 0.0).abs() < 1e-6);
 }

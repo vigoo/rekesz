@@ -8,8 +8,14 @@ use crate::{
     rendering::develop::{actions, check},
 };
 
-pub(in crate::rendering::develop) struct Monochrome {
-    pub parameters: MonochromeRecipe,
+pub(crate) struct Monochrome {
+    parameters: MonochromeRecipe,
+}
+
+impl Monochrome {
+    pub(crate) fn new(parameters: MonochromeRecipe) -> Self {
+        Self { parameters }
+    }
 }
 
 impl DevelopAction for Monochrome {
