@@ -8,7 +8,7 @@ use image::DynamicImage;
 use super::decoding_error;
 use crate::rendering::{
     SourcePipeline,
-    decoded::{DecodedRaw, DecodedSource},
+    decoded::{DecodedRaw, DecodedSource, DngMetadata},
 };
 
 pub(super) fn decode(
@@ -20,24 +20,8 @@ pub(super) fn decode(
         return decode_raw_for_analysis(path, cancelled, budget).map_err(decoding_error);
     }
     decode_raw(path, cancelled, None)
-        .map(decoded_source_from_raw)
+        .map(DecodedSource::raw)
         .map_err(decoding_error)
-}
-
-fn decoded_source_from_raw(raw: DecodedRaw) -> DecodedSource {
-    DecodedSource {
-        source_dimensions: raw.oriented_dimensions(),
-        image: DynamicImage::new_rgb8(1, 1),
-        source_pipeline: SourcePipeline::Raw,
-        orientation_applied: raw.orientation.map(|value| value.to_exif()),
-        face_transform: raw
-            .orientation
-            .map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
-                crate::rendering::FaceTransform::orientation(value.to_exif())
-            }),
-        raw_linear: Some(raw),
-        photographic: None,
-    }
 }
 
 fn decode_raw_for_analysis(
@@ -94,48 +78,29 @@ fn decode_raw_for_analysis(
             .map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
                 crate::rendering::FaceTransform::orientation(value.to_exif())
             });
-        return Ok(DecodedSource {
-            source_dimensions: oriented_dims,
-            image: preview,
-            source_pipeline: SourcePipeline::Standard,
-            orientation_applied: orientation.map(|value| value.to_exif()),
+        return Ok(DecodedSource::raster(
+            preview,
+            oriented_dims,
+            SourcePipeline::Standard,
+            orientation.map(|value| value.to_exif()),
             face_transform,
-            raw_linear: None,
-            photographic: None,
-        });
+        ));
     }
 
     if !raw_decode_admitted(probe.width, probe.height, probe.cpp, Some(budget)) {
         return Err("RAW dimensions exceed the decoder allocation budget".into());
     }
     check_cancelled(cancelled)?;
-    let mut raw = decoder
+    let raw = decoder
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
-    apply_dng_analog_balance(&*decoder, &mut raw);
-    let orientation = orientation.or_else(|| {
-        u8::try_from(raw.orientation.to_u16())
-            .ok()
-            .and_then(image::metadata::Orientation::from_exif)
-    });
-    let focal_length = metadata
-        .exif
-        .focal_length
-        .filter(|rational| rational.d > 0)
-        .map(|rational| rational.n as f32 / rational.d as f32)
-        .filter(|value| value.is_finite() && *value > 0.0);
-    let dng_baseline_exposure = dng_baseline_exposure(&*decoder);
-    let dng_gain_table_map = dng_gain_table_map(&*decoder);
-    let dng_profile_tone_curve = dng_profile_tone_curve(&*decoder);
-    Ok(decoded_source_from_raw(DecodedRaw {
-        raw,
+    Ok(DecodedSource::raw(build_decoded_raw(
+        &*decoder,
+        &metadata,
         orientation,
-        focal_length,
-        dng_baseline_exposure,
-        dng_gain_table_map,
-        dng_profile_tone_curve,
-    }))
+        raw,
+    )))
 }
 
 fn try_usable_raw_preview(
@@ -220,34 +185,45 @@ fn decode_raw(
         }
         check_cancelled(cancelled)?;
     }
-    let mut raw = decoder
+    let raw = decoder
         .raw_image_cancellable(&source, &params, false, &rawler_cancellation)
         .map_err(|error| error.to_string())?;
     check_cancelled(cancelled)?;
-    apply_dng_analog_balance(&*decoder, &mut raw);
-    let orientation = metadata
-        .exif
-        .orientation
-        .and_then(|value| u8::try_from(value).ok())
-        .or_else(|| u8::try_from(raw.orientation.to_u16()).ok())
-        .and_then(image::metadata::Orientation::from_exif);
+    Ok(build_decoded_raw(&*decoder, &metadata, None, raw))
+}
+
+fn build_decoded_raw(
+    decoder: &dyn rawler::decoders::Decoder,
+    metadata: &rawler::decoders::RawMetadata,
+    probed_orientation: Option<image::metadata::Orientation>,
+    mut raw: rawler::RawImage,
+) -> DecodedRaw {
+    apply_dng_analog_balance(decoder, &mut raw);
+    let orientation = probed_orientation
+        .or_else(|| {
+            metadata
+                .exif
+                .orientation
+                .and_then(|value| u8::try_from(value).ok())
+                .and_then(image::metadata::Orientation::from_exif)
+        })
+        .or_else(|| {
+            u8::try_from(raw.orientation.to_u16())
+                .ok()
+                .and_then(image::metadata::Orientation::from_exif)
+        });
     let focal_length = metadata
         .exif
         .focal_length
         .filter(|rational| rational.d > 0)
         .map(|rational| rational.n as f32 / rational.d as f32)
         .filter(|value| value.is_finite() && *value > 0.0);
-    let dng_baseline_exposure = dng_baseline_exposure(&*decoder);
-    let dng_gain_table_map = dng_gain_table_map(&*decoder);
-    let dng_profile_tone_curve = dng_profile_tone_curve(&*decoder);
-    Ok(DecodedRaw {
-        raw,
-        orientation,
-        focal_length,
-        dng_baseline_exposure,
-        dng_gain_table_map,
-        dng_profile_tone_curve,
-    })
+    let dng = DngMetadata::new(
+        dng_baseline_exposure(decoder),
+        dng_gain_table_map(decoder),
+        dng_profile_tone_curve(decoder),
+    );
+    DecodedRaw::new(raw, orientation, focal_length, dng)
 }
 
 /// Folds DNG `AnalogBalance` (`0xC627`) into `raw.color_matrix` per DNG
@@ -442,12 +418,7 @@ fn raw_allocation_within_budget(
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Acquire) {
-        Err("render cancelled".into())
-    } else {
-        Ok(())
-    }
+    crate::rendering::check_cancelled(cancelled)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use crate::{catalog::DevelopRecipe, rendering::decoded::DecodedRaw};
 /// Coordinates the decoded RAW source, Rawler's compound stage, and Rekesz-owned
 /// scene-linear, exposure, colour, tone, and orientation stages.
 #[cfg(test)]
-pub(in crate::rendering) fn render_raw(
+pub(crate) fn render_raw(
     decoded: &DecodedRaw,
     settings: &PhotographicSettings,
     recipe: Option<&DevelopRecipe>,
@@ -28,7 +28,7 @@ pub(in crate::rendering) fn render_raw(
 /// Renders a decoded RAW image, optionally downsampling the scene-linear RGB
 /// buffer to `max_dimension` right after demosaic/lens-correction to bound
 /// working-set RAM and CPU time for baseline thumbnails and face analysis.
-pub(in crate::rendering) fn render_raw_bounded(
+pub(crate) fn render_raw_bounded(
     decoded: &DecodedRaw,
     settings: &PhotographicSettings,
     recipe: Option<&DevelopRecipe>,
@@ -40,11 +40,11 @@ pub(in crate::rendering) fn render_raw_bounded(
     let raw = if let Some(recipe) = recipe
         && (recipe.white_balance.is_some() || recipe.white_balance_increment.is_some())
     {
-        overridden = decoded.raw.clone();
-        overridden.wb_coeffs = white_balance::normalized_coefficients(&decoded.raw, recipe);
+        overridden = decoded.raw().clone();
+        overridden.wb_coeffs = white_balance::normalized_coefficients(decoded.raw(), recipe);
         &overridden
     } else {
-        &decoded.raw
+        decoded.raw()
     };
     let mut linear = rawler_stage::develop_linear(raw, cancelled)?;
     // Lens correction runs first, in sensor space: before any metering and
@@ -53,27 +53,27 @@ pub(in crate::rendering) fn render_raw_bounded(
     // the warped geometry.
     if lens_correction
         && let Some(entry) =
-            super::embedded_lens_entry(raw.clean_model.as_str(), decoded.focal_length)
+            super::embedded_lens_entry(raw.clean_model.as_str(), decoded.focal_length())
     {
-        lens::apply_geometry(&mut linear.pixels, linear.width, linear.height, &entry);
-        lens::apply_vignette(
-            &mut linear.pixels,
-            linear.width,
-            linear.height,
-            &entry.vignette,
-        );
+        let width = linear.width();
+        let height = linear.height();
+        lens::apply_geometry(linear.pixels_mut(), width, height, &entry);
+        lens::apply_vignette(linear.pixels_mut(), width, height, &entry.vignette);
     }
     // DNG 1.6 ProfileGainTableMap (0xCD2D) operates on scene-linear RGB right
     // after BaselineExposure and before any develop-recipe or auto-exposure
     // pass, bringing HDR camera DNGs (Apple ProRAW, Pixel RAW, etc.) into
     // standard display-ready dynamic range.
-    let pre_applied_dng_baseline = if let Some(gain_map) = &decoded.dng_gain_table_map {
-        let baseline_ev = decoded.dng_baseline_exposure.unwrap_or(0.0);
+    let dng = decoded.dng();
+    let pre_applied_dng_baseline = if let Some(gain_map) = dng.gain_table_map() {
+        let baseline_ev = dng.baseline_exposure().unwrap_or(0.0);
         let pre_exposure = 2.0_f32.powf(baseline_ev);
+        let width = linear.width();
+        let height = linear.height();
         gain_map.apply_with_exposure(
-            &mut linear.pixels,
-            linear.width,
-            linear.height,
+            linear.pixels_mut(),
+            width,
+            height,
             pre_exposure,
             cancelled,
         )?;
@@ -91,14 +91,14 @@ pub(in crate::rendering) fn render_raw_bounded(
     };
     if let Some(limit) = max_dimension
         && limit > 0
-        && linear.width.max(linear.height) > limit
+        && linear.width().max(linear.height()) > limit
     {
         // Meter auto-exposure on the full-resolution linear frame before box
         // downsampling so baseline thumbnails match full-resolution Preview and
         // Full exposure stops even on noisy or letterboxed frames.
         if recipe.is_none() && precomputed_automatic.is_none() {
             precomputed_automatic = Some(super::exposure::exposure_multiplier(
-                &linear.pixels,
+                linear.pixels(),
                 settings.auto_exposure,
                 cancelled,
             )?);
@@ -106,14 +106,14 @@ pub(in crate::rendering) fn render_raw_bounded(
         linear = downsample_linear(linear, limit, cancelled)?;
     }
     let options = LinearRenderOptions {
-        dng_baseline_exposure: decoded.dng_baseline_exposure,
+        dng_baseline_exposure: dng.baseline_exposure(),
         pre_applied_dng_baseline,
-        dng_profile_tone_curve: decoded.dng_profile_tone_curve.as_ref(),
+        dng_profile_tone_curve: dng.profile_tone_curve(),
         precomputed_automatic,
     };
     render_linear_with_exposure(
         linear,
-        decoded.orientation,
+        decoded.orientation(),
         settings,
         recipe,
         &options,
@@ -126,15 +126,15 @@ fn downsample_linear(
     max_dimension: u32,
     cancelled: &AtomicBool,
 ) -> Result<rawler_stage::LinearRgb, String> {
-    let src_w = linear.width as usize;
-    let src_h = linear.height as usize;
+    let src_w = linear.width() as usize;
+    let src_h = linear.height() as usize;
     if src_w == 0 || src_h == 0 {
         return Ok(linear);
     }
     let scale = max_dimension as f64 / src_w.max(src_h) as f64;
     let dst_w = ((src_w as f64 * scale).round() as usize).max(1);
     let dst_h = ((src_h as f64 * scale).round() as usize).max(1);
-    let src = &linear.pixels;
+    let src = linear.pixels();
     let mut out = vec![[0.0_f32; 3]; dst_w * dst_h];
 
     let process_row = |(dy, out_row): (usize, &mut [[f32; 3]])| -> Result<(), String> {
@@ -173,11 +173,11 @@ fn downsample_linear(
             .enumerate()
             .try_for_each(process_row)?;
     }
-    Ok(rawler_stage::LinearRgb {
-        width: dst_w as u32,
-        height: dst_h as u32,
-        pixels: out,
-    })
+    Ok(rawler_stage::LinearRgb::new(
+        dst_w as u32,
+        dst_h as u32,
+        out,
+    ))
 }
 
 #[derive(Default)]
@@ -227,28 +227,27 @@ fn render_linear_with_exposure(
     let reported_baseline = options.pre_applied_dng_baseline.unwrap_or(scene_baseline);
     let automatic = match (recipe, options.precomputed_automatic) {
         (None, Some(automatic)) => automatic,
-        _ => apply_recipe_scene_linear(
-            &mut linear.pixels,
-            linear.width,
-            linear.height,
-            settings,
-            recipe,
-            scene_baseline,
-            cancelled,
-        )?,
+        _ => {
+            let width = linear.width();
+            let height = linear.height();
+            apply_recipe_scene_linear(
+                linear.pixels_mut(),
+                width,
+                height,
+                settings,
+                recipe,
+                scene_baseline,
+                cancelled,
+            )?
+        }
     };
+    let (width, height, pixels) = linear.into_parts();
     let mut adjusted = *settings;
+    let tone = ColourToneOptions::default()
+        .with_dng_profile_tone_curve(options.dng_profile_tone_curve)
+        .with_parametric_curve(recipe.and_then(|recipe| recipe.parametric_curve));
     let (image, automatic_exposure_stops) = render_linear_rgb_with_exposure(
-        linear.width,
-        linear.height,
-        linear.pixels,
-        &adjusted,
-        automatic,
-        ColourToneOptions {
-            dng_profile_tone_curve: options.dng_profile_tone_curve,
-            parametric_curve: recipe.and_then(|recipe| recipe.parametric_curve),
-        },
-        cancelled,
+        width, height, pixels, &adjusted, automatic, tone, cancelled,
     )?;
     let mut image = DynamicImage::ImageRgb8(image);
     if let Some(orientation) = orientation {

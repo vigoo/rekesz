@@ -18,9 +18,39 @@ const PARALLEL_PIXEL_THRESHOLD: usize = 16_384;
 const CHUNK_PIXELS: usize = 4096;
 
 pub(super) struct LinearRgb {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<[f32; 3]>,
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 3]>,
+}
+
+impl LinearRgb {
+    pub(super) fn new(width: u32, height: u32, pixels: Vec<[f32; 3]>) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    pub(super) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(super) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(super) fn pixels(&self) -> &[[f32; 3]] {
+        &self.pixels
+    }
+
+    pub(super) fn pixels_mut(&mut self) -> &mut Vec<[f32; 3]> {
+        &mut self.pixels
+    }
+
+    pub(super) fn into_parts(self) -> (u32, u32, Vec<[f32; 3]>) {
+        (self.width, self.height, self.pixels)
+    }
 }
 
 /// Runs the Rawler demosaic/geometry stages and then performs unclamped

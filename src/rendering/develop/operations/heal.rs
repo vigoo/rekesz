@@ -8,8 +8,14 @@ use crate::{
     rendering::develop::{actions, bilinear_sample, check},
 };
 
-pub(in crate::rendering::develop) struct Heal<'a> {
-    pub spots: &'a [HealSpot],
+pub(crate) struct Heal<'a> {
+    spots: &'a [HealSpot],
+}
+
+impl<'a> Heal<'a> {
+    pub(crate) fn new(spots: &'a [HealSpot]) -> Self {
+        Self { spots }
+    }
 }
 
 impl DevelopAction for Heal<'_> {

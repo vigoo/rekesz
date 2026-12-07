@@ -32,27 +32,78 @@ pub(super) enum ResizePlan {
     },
 }
 
-/// Validated, ordered execution decisions compiled once per render request.
-pub(super) struct RenderPlan {
-    request: RenderRequest,
-    decode: DecodePlan,
-    resize: ResizePlan,
-    recipe: Option<DevelopRecipe>,
-    raw_recipe: Option<DevelopRecipe>,
-    post_recipe: Option<DevelopRecipe>,
-    raw_applied_actions: u64,
-    raw_fidelity_warnings: u64,
-    stages: Vec<RenderStage>,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct RenderPlanOptions {
     analysis_memory_budget: Option<usize>,
     lens_correction: bool,
 }
 
+impl RenderPlanOptions {
+    /// Options for photo display renders (lens correction enabled except for
+    /// face crops, which must stay in uncorrected analysis geometry).
+    pub(super) fn for_display(variant: RenderVariant) -> Self {
+        Self {
+            analysis_memory_budget: None,
+            lens_correction: !matches!(variant, RenderVariant::FaceCrop { .. }),
+        }
+    }
+
+    /// Options for face/catalog analysis renders (bounded memory budget and no
+    /// lens warp so canonical face coordinates remain consistent).
+    pub(super) fn for_analysis(memory_budget: usize) -> Self {
+        Self {
+            analysis_memory_budget: Some(memory_budget),
+            lens_correction: false,
+        }
+    }
+}
+
+struct RawDevelopPlan {
+    recipe: DevelopRecipe,
+    post_recipe: DevelopRecipe,
+    applied_actions: u64,
+    fidelity_warnings: u64,
+}
+
+enum DevelopPlan {
+    None,
+    Display(Box<DevelopRecipe>),
+    Raw(Box<RawDevelopPlan>),
+}
+
+/// Validated, immutable execution decisions compiled once per render request.
+pub(super) struct RenderPlan {
+    request: RenderRequest,
+    decode: DecodePlan,
+    resize: ResizePlan,
+    develop: DevelopPlan,
+    stages: Vec<RenderStage>,
+    options: RenderPlanOptions,
+}
+
 impl RenderPlan {
+    #[cfg(test)]
     pub(super) fn compile(
         path: std::path::PathBuf,
         variant: RenderVariant,
         identity: RenderIdentity,
         recipe: Option<&DevelopRecipe>,
+    ) -> Result<Self, String> {
+        Self::compile_with_options(
+            path,
+            variant,
+            identity,
+            recipe,
+            RenderPlanOptions::default(),
+        )
+    }
+
+    pub(super) fn compile_with_options(
+        path: std::path::PathBuf,
+        variant: RenderVariant,
+        identity: RenderIdentity,
+        recipe: Option<&DevelopRecipe>,
+        options: RenderPlanOptions,
     ) -> Result<Self, String> {
         validate_variant(variant)?;
         let developed_recipe = if identity.mode == RenderMode::Developed {
@@ -105,64 +156,46 @@ impl RenderPlan {
                 before_develop: developed_recipe.is_none(),
             },
         };
-        let (raw_recipe, post_recipe, raw_applied_actions, raw_fidelity_warnings) =
-            match (raw, developed_recipe.as_ref()) {
-                (true, Some(recipe)) => {
-                    let partition = partition_raw_recipe(recipe);
-                    (
-                        Some(recipe.clone()),
-                        Some(partition.post_recipe),
-                        partition.applied_actions,
-                        partition.fidelity_warnings,
-                    )
-                }
-                (false, Some(recipe)) => (None, Some(recipe.clone()), 0, 0),
-                (_, None) => (None, None, 0, 0),
-            };
+        let develop = match (raw, developed_recipe) {
+            (true, Some(recipe)) => {
+                let partition = partition_raw_recipe(&recipe);
+                DevelopPlan::Raw(Box::new(RawDevelopPlan {
+                    recipe,
+                    post_recipe: partition.post_recipe,
+                    applied_actions: partition.applied_actions,
+                    fidelity_warnings: partition.fidelity_warnings,
+                }))
+            }
+            (false, Some(recipe)) => DevelopPlan::Display(Box::new(recipe)),
+            (_, None) => DevelopPlan::None,
+        };
         let mut stages = vec![RenderStage::CacheLookup, RenderStage::Decode];
         if raw {
             stages.push(RenderStage::RawPhotographic);
         }
-        if developed_recipe.is_some() {
+        if !matches!(develop, DevelopPlan::None) {
             stages.push(RenderStage::PostDevelop);
         }
         if variant != RenderVariant::Full {
             stages.push(RenderStage::Resize);
-        }
-        if variant != RenderVariant::Full {
             stages.push(RenderStage::CacheWriteEligible);
         }
         Ok(Self {
             request: RenderRequest::with_identity(path, variant, identity),
             decode,
             resize,
-            recipe: developed_recipe,
-            raw_recipe,
-            post_recipe,
-            raw_applied_actions,
-            raw_fidelity_warnings,
+            develop,
             stages,
-            analysis_memory_budget: None,
-            lens_correction: false,
+            options,
         })
     }
 
-    pub(super) fn set_analysis_memory_budget(&mut self, budget: usize) {
-        self.analysis_memory_budget = Some(budget);
-    }
-
-    /// Lens correction engages for photo renders; analysis and face crops
-    /// must stay in the uncorrected (analysis-geometry) space.
-    pub(super) fn set_lens_correction(&mut self, enabled: bool) {
-        self.lens_correction = enabled;
-    }
-
     pub(super) fn lens_correction(&self) -> bool {
-        self.lens_correction
+        self.options.lens_correction
     }
 
     pub(super) fn analysis_memory_budget(&self) -> Option<usize> {
-        self.analysis_memory_budget
+        self.options.analysis_memory_budget
     }
 
     pub(super) fn request(&self) -> &RenderRequest {
@@ -184,25 +217,58 @@ impl RenderPlan {
     pub(super) fn caches_decoded_source(&self) -> bool {
         self.decode == DecodePlan::Raw
             || matches!(
-                self.request.variant,
+                self.request.variant(),
                 RenderVariant::FaceCrop { .. } | RenderVariant::FaceContext { .. }
             )
     }
 
+    /// Optional scene-linear downsampling ceiling right after demosaic/lens
+    /// correction so analysis previews and baseline thumbnails avoid full-res
+    /// post-demosaic pixel work.
+    pub(super) fn raw_downsample_limit(&self) -> Option<u32> {
+        match (self.options.analysis_memory_budget, self.request.variant()) {
+            (
+                Some(_),
+                RenderVariant::Preview {
+                    max_width,
+                    max_height,
+                },
+            ) => Some(max_width.max(max_height)),
+            (None, RenderVariant::Thumbnail { width }) if self.recipe().is_none() => {
+                Some(width.saturating_mul(2).max(512))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn raw_recipe(&self) -> Option<&DevelopRecipe> {
-        self.raw_recipe.as_ref()
+        match &self.develop {
+            DevelopPlan::Raw(raw) => Some(&raw.recipe),
+            DevelopPlan::None | DevelopPlan::Display(_) => None,
+        }
     }
 
     pub(super) fn recipe(&self) -> Option<&DevelopRecipe> {
-        self.recipe.as_ref()
+        match &self.develop {
+            DevelopPlan::Display(recipe) => Some(recipe),
+            DevelopPlan::Raw(raw) => Some(&raw.recipe),
+            DevelopPlan::None => None,
+        }
     }
 
     pub(super) fn post_recipe(&self) -> Option<&DevelopRecipe> {
-        self.post_recipe.as_ref()
+        match &self.develop {
+            DevelopPlan::Display(recipe) => Some(recipe),
+            DevelopPlan::Raw(raw) => Some(&raw.post_recipe),
+            DevelopPlan::None => None,
+        }
     }
 
     pub(super) fn raw_metadata(&self) -> (u64, u64) {
-        (self.raw_applied_actions, self.raw_fidelity_warnings)
+        match &self.develop {
+            DevelopPlan::Raw(raw) => (raw.applied_actions, raw.fidelity_warnings),
+            DevelopPlan::None | DevelopPlan::Display(_) => (0, 0),
+        }
     }
 
     pub(super) fn includes(&self, stage: RenderStage) -> bool {

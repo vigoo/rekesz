@@ -10,33 +10,202 @@ use rayon::prelude::*;
 
 use super::{AppliedPhotographicTransform, FaceTransform, SourcePipeline};
 
+/// Decoded pixel payload separating raster sources from scene-linear RAW data
+/// so the two states cannot coexist with placeholder buffers.
+pub(super) enum DecodedPayload {
+    Raster {
+        image: DynamicImage,
+        photographic: Option<AppliedPhotographicTransform>,
+    },
+    Raw(Box<DecodedRaw>),
+}
+
 pub(super) struct DecodedSource {
-    pub(super) image: DynamicImage,
-    pub(super) raw_linear: Option<DecodedRaw>,
-    pub(super) source_dimensions: (u32, u32),
-    pub(super) source_pipeline: SourcePipeline,
-    pub(super) photographic: Option<AppliedPhotographicTransform>,
-    pub(super) orientation_applied: Option<u8>,
-    pub(super) face_transform: FaceTransform,
+    payload: DecodedPayload,
+    source_dimensions: (u32, u32),
+    source_pipeline: SourcePipeline,
+    orientation_applied: Option<u8>,
+    face_transform: FaceTransform,
+}
+
+impl DecodedSource {
+    pub(super) fn raster(
+        image: DynamicImage,
+        source_dimensions: (u32, u32),
+        source_pipeline: SourcePipeline,
+        orientation_applied: Option<u8>,
+        face_transform: FaceTransform,
+    ) -> Self {
+        Self {
+            payload: DecodedPayload::Raster {
+                image,
+                photographic: None,
+            },
+            source_dimensions,
+            source_pipeline,
+            orientation_applied,
+            face_transform,
+        }
+    }
+
+    pub(super) fn raw(raw: DecodedRaw) -> Self {
+        let source_dimensions = raw.oriented_dimensions();
+        let orientation_applied = raw.orientation().map(image::metadata::Orientation::to_exif);
+        let face_transform = orientation_applied.map_or(FaceTransform::IDENTITY, |exif| {
+            FaceTransform::orientation(exif)
+        });
+        Self {
+            payload: DecodedPayload::Raw(Box::new(raw)),
+            source_dimensions,
+            source_pipeline: SourcePipeline::Raw,
+            orientation_applied,
+            face_transform,
+        }
+    }
+
+    pub(super) fn source_dimensions(&self) -> (u32, u32) {
+        self.source_dimensions
+    }
+
+    pub(super) fn source_pipeline(&self) -> SourcePipeline {
+        self.source_pipeline
+    }
+
+    pub(super) fn orientation_applied(&self) -> Option<u8> {
+        self.orientation_applied
+    }
+
+    pub(super) fn face_transform(&self) -> FaceTransform {
+        self.face_transform
+    }
+
+    pub(super) fn is_raw(&self) -> bool {
+        matches!(self.payload, DecodedPayload::Raw(_))
+    }
+
+    pub(super) fn raw_linear(&self) -> Option<&DecodedRaw> {
+        match &self.payload {
+            DecodedPayload::Raw(raw) => Some(raw.as_ref()),
+            DecodedPayload::Raster { .. } => None,
+        }
+    }
+
+    /// Consumes a raster payload without cloning when this `Arc` is uniquely
+    /// owned, falling back to cloning when shared with the decoded-source cache.
+    pub(super) fn into_raster(
+        self: Arc<Self>,
+    ) -> Option<(DynamicImage, Option<AppliedPhotographicTransform>)> {
+        if self.is_raw() {
+            return None;
+        }
+        match Arc::try_unwrap(self) {
+            Ok(owned) => match owned.payload {
+                DecodedPayload::Raster {
+                    image,
+                    photographic,
+                } => Some((image, photographic)),
+                DecodedPayload::Raw(_) => None,
+            },
+            Err(shared) => match &shared.payload {
+                DecodedPayload::Raster {
+                    image,
+                    photographic,
+                } => Some((image.clone(), *photographic)),
+                DecodedPayload::Raw(_) => None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn raster_image(&self) -> Option<&DynamicImage> {
+        match &self.payload {
+            DecodedPayload::Raster { image, .. } => Some(image),
+            DecodedPayload::Raw(_) => None,
+        }
+    }
+}
+
+/// Optional DNG container metadata parsed alongside a decoded RAW image.
+#[derive(Clone, Default)]
+pub(super) struct DngMetadata {
+    /// Effective DNG baseline exposure (`BaselineExposure` + optional
+    /// `BaselineExposureOffset`) in EV, when declared by the container.
+    baseline_exposure: Option<f32>,
+    /// DNG 1.6 `ProfileGainTableMap` (`0xCD2D`) spatially-varying tone-mapping
+    /// gain table, when embedded by the camera/converter (e.g. Apple ProRAW,
+    /// Pixel RAW, Samsung Expert RAW, HDR DNGs).
+    gain_table_map: Option<DngGainTableMap>,
+    /// DNG `ProfileToneCurve` (`0xC6FC`) linear `[0, 1] -> [0, 1]` profile
+    /// tone curve, when embedded by the container.
+    profile_tone_curve: Option<DngToneCurve>,
+}
+
+impl DngMetadata {
+    pub(super) fn new(
+        baseline_exposure: Option<f32>,
+        gain_table_map: Option<DngGainTableMap>,
+        profile_tone_curve: Option<DngToneCurve>,
+    ) -> Self {
+        Self {
+            baseline_exposure,
+            gain_table_map,
+            profile_tone_curve,
+        }
+    }
+
+    pub(super) fn baseline_exposure(&self) -> Option<f32> {
+        self.baseline_exposure
+    }
+
+    pub(super) fn gain_table_map(&self) -> Option<&DngGainTableMap> {
+        self.gain_table_map.as_ref()
+    }
+
+    pub(super) fn profile_tone_curve(&self) -> Option<&DngToneCurve> {
+        self.profile_tone_curve.as_ref()
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct DecodedRaw {
-    pub(super) raw: rawler::RawImage,
-    pub(super) orientation: Option<image::metadata::Orientation>,
+    raw: rawler::RawImage,
+    orientation: Option<image::metadata::Orientation>,
     /// EXIF focal length in millimeters; selects the lens-correction
     /// profile entry.
-    pub(super) focal_length: Option<f32>,
-    /// Effective DNG baseline exposure (`BaselineExposure` + optional
-    /// `BaselineExposureOffset`) in EV, when declared by the container.
-    pub(super) dng_baseline_exposure: Option<f32>,
-    /// DNG 1.6 `ProfileGainTableMap` (`0xCD2D`) spatially-varying tone-mapping
-    /// gain table, when embedded by the camera/converter (e.g. Apple ProRAW,
-    /// Pixel RAW, Samsung Expert RAW, HDR DNGs).
-    pub(super) dng_gain_table_map: Option<DngGainTableMap>,
-    /// DNG `ProfileToneCurve` (`0xC6FC`) linear `[0, 1] -> [0, 1]` profile
-    /// tone curve, when embedded by the container.
-    pub(super) dng_profile_tone_curve: Option<DngToneCurve>,
+    focal_length: Option<f32>,
+    dng: DngMetadata,
+}
+
+impl DecodedRaw {
+    pub(super) fn new(
+        raw: rawler::RawImage,
+        orientation: Option<image::metadata::Orientation>,
+        focal_length: Option<f32>,
+        dng: DngMetadata,
+    ) -> Self {
+        Self {
+            raw,
+            orientation,
+            focal_length,
+            dng,
+        }
+    }
+
+    pub(super) fn raw(&self) -> &rawler::RawImage {
+        &self.raw
+    }
+
+    pub(super) fn orientation(&self) -> Option<image::metadata::Orientation> {
+        self.orientation
+    }
+
+    pub(super) fn focal_length(&self) -> Option<f32> {
+        self.focal_length
+    }
+
+    pub(super) fn dng(&self) -> &DngMetadata {
+        &self.dng
+    }
 }
 
 /// Parsed DNG `ProfileToneCurve` (`0xC6FC`) piecewise-linear curve over linear

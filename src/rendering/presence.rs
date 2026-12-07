@@ -95,7 +95,7 @@ fn smoothstep(low: f32, high: f32, value: f32) -> f32 {
 /// detail band from log2(luma) re-applied as a multiplicative gain. The
 /// same algorithm as the u8-domain clarity operator, expressed for the
 /// scene-linear stage (before tone mapping).
-pub fn apply_clarity(
+pub(super) fn apply_clarity(
     pixels: &mut [[f32; 3]],
     width: usize,
     height: usize,
@@ -163,7 +163,7 @@ pub fn apply_clarity(
     Ok(())
 }
 
-pub fn apply_texture(
+pub(super) fn apply_texture(
     pixels: &mut [[f32; 3]],
     width: usize,
     height: usize,
@@ -245,7 +245,7 @@ fn shape_detail(detail: f32, sigma_positive: f32, sigma_negative: f32) -> f32 {
 /// model in perceptual (gamma-compressed) space with a dark-channel-prior
 /// transmission estimate, or adds haze for negative amounts by mixing toward
 /// the estimated atmospheric light.
-pub fn apply_dehaze(
+pub(super) fn apply_dehaze(
     pixels: &mut [[f32; 3]],
     width: usize,
     height: usize,

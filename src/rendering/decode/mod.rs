@@ -13,18 +13,18 @@ pub(super) fn decode(
     check_cancelled(cancelled)?;
     match plan.decode() {
         super::plan::DecodePlan::Heif => heif::decode(
-            plan.request().path.as_path(),
+            plan.request().path(),
             cancelled,
             plan.analysis_memory_budget(),
         ),
         super::plan::DecodePlan::Raw => raw::decode(
-            plan.request().path.as_path(),
+            plan.request().path(),
             cancelled,
             plan.analysis_memory_budget(),
         ),
         super::plan::DecodePlan::Standard { scaled_jpeg } => standard::decode(
-            plan.request().path.as_path(),
-            plan.request().variant,
+            plan.request().path(),
+            plan.request().variant(),
             scaled_jpeg,
             cancelled,
             plan.analysis_memory_budget(),
@@ -33,19 +33,11 @@ pub(super) fn decode(
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> image::ImageResult<()> {
-    use std::sync::atomic::Ordering;
-    if cancelled.load(Ordering::Acquire) {
-        Err(decoding_error("render cancelled".into()))
-    } else {
-        Ok(())
-    }
+    super::check_cancelled_image(cancelled)
 }
 
 fn decoding_error(error: String) -> image::ImageError {
-    image::ImageError::Decoding(image::error::DecodingError::new(
-        image::error::ImageFormatHint::Unknown,
-        error,
-    ))
+    super::decoding_image_error(error)
 }
 
 #[cfg(test)]

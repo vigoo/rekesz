@@ -7,8 +7,14 @@ use super::log_detail::{srgb_to_linear_table, to_image_error};
 use crate::rendering::develop::{actions, check, linear_to_srgb};
 use crate::rendering::presence as core;
 
-pub(in crate::rendering::develop) struct Clarity {
-    pub amount: f32,
+pub(crate) struct Clarity {
+    amount: f32,
+}
+
+impl Clarity {
+    pub(crate) fn new(amount: f32) -> Self {
+        Self { amount }
+    }
 }
 
 impl DevelopAction for Clarity {

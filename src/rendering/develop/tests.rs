@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::catalog::Crop;
 use image::ImageBuffer;
@@ -93,18 +95,14 @@ fn every_monochrome_hue_sector_changes_its_matching_colour() {
     for (sector, colour) in colours.into_iter().enumerate() {
         let mut baseline = RgbaImage::from_pixel(1, 1, Rgba(colour));
         let mut adjusted = baseline.clone();
-        Monochrome {
-            parameters: crate::catalog::MonochromeRecipe { mixer: [0.0; 8] },
-        }
-        .apply(&mut baseline, &AtomicBool::new(false))
-        .unwrap();
+        Monochrome::new(crate::catalog::MonochromeRecipe { mixer: [0.0; 8] })
+            .apply(&mut baseline, &AtomicBool::new(false))
+            .unwrap();
         let mut mixer = [0.0; 8];
         mixer[sector] = 50.0;
-        Monochrome {
-            parameters: crate::catalog::MonochromeRecipe { mixer },
-        }
-        .apply(&mut adjusted, &AtomicBool::new(false))
-        .unwrap();
+        Monochrome::new(crate::catalog::MonochromeRecipe { mixer })
+            .apply(&mut adjusted, &AtomicBool::new(false))
+            .unwrap();
         assert_ne!(baseline, adjusted, "sector {sector} was ignored");
     }
 }
@@ -114,11 +112,9 @@ fn parametric_curve_is_continuous_across_old_region_boundaries() {
     let mut image = RgbaImage::new(2, 1);
     image.put_pixel(0, 0, Rgba([127, 127, 127, 255]));
     image.put_pixel(1, 0, Rgba([128, 128, 128, 255]));
-    ParametricCurve {
-        controls: [100.0, -100.0, 100.0, -100.0],
-    }
-    .apply(&mut image, &AtomicBool::new(false))
-    .unwrap();
+    ParametricCurve::new([100.0, -100.0, 100.0, -100.0])
+        .apply(&mut image, &AtomicBool::new(false))
+        .unwrap();
     assert!((i16::from(image.get_pixel(0, 0)[0]) - i16::from(image.get_pixel(1, 0)[0])).abs() < 8);
 }
 
@@ -172,11 +168,9 @@ fn phase_d_geometry_heal_and_grain_are_deterministic_and_reported() {
 fn singular_homography_is_rejected() {
     let image = RgbaImage::from_pixel(2, 2, Rgba([0, 0, 0, 255]));
     assert!(
-        Homography {
-            matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-        }
-        .apply(&mut image.clone(), &AtomicBool::new(false))
-        .is_err()
+        Homography::new([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+            .apply(&mut image.clone(), &AtomicBool::new(false))
+            .is_err()
     );
 }
 
@@ -194,16 +188,14 @@ fn clone_and_heal_have_distinct_semantics() {
         feather: 0.0,
     };
     let mut cloned = source.clone();
-    Heal { spots: &[base] }
+    Heal::new(&[base])
         .apply(&mut cloned, &AtomicBool::new(false))
         .unwrap();
     let mut healed = source;
-    Heal {
-        spots: &[crate::catalog::HealSpot {
-            kind: crate::catalog::HealKind::Heal,
-            ..base
-        }],
-    }
+    Heal::new(&[crate::catalog::HealSpot {
+        kind: crate::catalog::HealKind::Heal,
+        ..base
+    }])
     .apply(&mut healed, &AtomicBool::new(false))
     .unwrap();
 
@@ -215,26 +207,24 @@ fn clone_and_heal_have_distinct_semantics() {
 fn heal_accepts_normalized_image_boundaries() {
     let mut image = RgbaImage::from_pixel(8, 8, Rgba([20, 30, 40, 255]));
     image.put_pixel(0, 0, Rgba([200, 100, 50, 255]));
-    Heal {
-        spots: &[
-            crate::catalog::HealSpot {
-                kind: crate::catalog::HealKind::Clone,
-                destination: [1.0, 1.0],
-                source: [0.0, 0.0],
-                radius: 0.01,
-                opacity: 1.0,
-                feather: 0.0,
-            },
-            crate::catalog::HealSpot {
-                kind: crate::catalog::HealKind::Clone,
-                destination: [0.0, 0.0],
-                source: [1.0, 1.0],
-                radius: 0.01,
-                opacity: 1.0,
-                feather: 0.0,
-            },
-        ],
-    }
+    Heal::new(&[
+        crate::catalog::HealSpot {
+            kind: crate::catalog::HealKind::Clone,
+            destination: [1.0, 1.0],
+            source: [0.0, 0.0],
+            radius: 0.01,
+            opacity: 1.0,
+            feather: 0.0,
+        },
+        crate::catalog::HealSpot {
+            kind: crate::catalog::HealKind::Clone,
+            destination: [0.0, 0.0],
+            source: [1.0, 1.0],
+            radius: 0.01,
+            opacity: 1.0,
+            feather: 0.0,
+        },
+    ])
     .apply(&mut image, &AtomicBool::new(false))
     .unwrap();
 }
@@ -254,37 +244,31 @@ fn phase_d_pixel_passes_observe_active_cancellation() {
 
     cancelled_during(|cancelled| {
         let mut image = RgbaImage::from_pixel(2_000, 2_000, Rgba([80, 90, 100, 255]));
-        Heal {
-            spots: &[crate::catalog::HealSpot {
-                kind: crate::catalog::HealKind::Clone,
-                destination: [0.5, 0.5],
-                source: [0.25, 0.25],
-                radius: 0.5,
-                opacity: 1.0,
-                feather: 0.5,
-            }],
-        }
+        Heal::new(&[crate::catalog::HealSpot {
+            kind: crate::catalog::HealKind::Clone,
+            destination: [0.5, 0.5],
+            source: [0.25, 0.25],
+            radius: 0.5,
+            opacity: 1.0,
+            feather: 0.5,
+        }])
         .apply(&mut image, cancelled)
     });
     cancelled_during(|cancelled| {
-        LensDistortion { amount: 20.0 }.apply(&mut RgbaImage::new(2_000, 2_000), cancelled)
+        LensDistortion::new(20.0).apply(&mut RgbaImage::new(2_000, 2_000), cancelled)
     });
     cancelled_during(|cancelled| {
-        Homography {
-            matrix: [1.0, 0.0, 0.05, 0.0, 1.0, 0.05, 0.0, 0.0, 1.0],
-        }
-        .apply(&mut RgbaImage::new(2_000, 2_000), cancelled)
+        Homography::new([1.0, 0.0, 0.05, 0.0, 1.0, 0.05, 0.0, 0.0, 1.0])
+            .apply(&mut RgbaImage::new(2_000, 2_000), cancelled)
     });
     cancelled_during(|cancelled| {
         let mut image = RgbaImage::new(2_000, 2_000);
-        Grain {
-            parameters: crate::catalog::GrainRecipe {
-                amount: 20.0,
-                size: 30.0,
-                roughness: 50.0,
-                seed: 1,
-            },
-        }
+        Grain::new(crate::catalog::GrainRecipe {
+            amount: 20.0,
+            size: 30.0,
+            roughness: 50.0,
+            seed: 1,
+        })
         .apply(&mut image, cancelled)
     });
 }
@@ -301,17 +285,15 @@ fn grain_is_deterministic_per_asset_seed() {
     let mut first = source.clone();
     let mut repeat = source.clone();
     let mut other = source;
-    Grain { parameters: grain }
+    Grain::new(grain)
         .apply(&mut first, &AtomicBool::new(false))
         .unwrap();
-    Grain { parameters: grain }
+    Grain::new(grain)
         .apply(&mut repeat, &AtomicBool::new(false))
         .unwrap();
-    Grain {
-        parameters: crate::catalog::GrainRecipe { seed: 2, ..grain },
-    }
-    .apply(&mut other, &AtomicBool::new(false))
-    .unwrap();
+    Grain::new(crate::catalog::GrainRecipe { seed: 2, ..grain })
+        .apply(&mut other, &AtomicBool::new(false))
+        .unwrap();
     assert_eq!(first, repeat);
     assert_ne!(first, other);
 }
@@ -320,7 +302,7 @@ fn grain_is_deterministic_per_asset_seed() {
 fn clarity_at_zero_is_a_pixel_identical_noop() {
     let image = RgbaImage::from_pixel(16, 16, Rgba([90, 140, 200, 255]));
     let mut result = image.clone();
-    Clarity { amount: 0.0 }
+    Clarity::new(0.0)
         .apply(&mut result, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(result, image);
@@ -336,7 +318,7 @@ fn clarity_keeps_neutral_gradients_neutral() {
         }
     }
     let mut result = image.clone();
-    Clarity { amount: 100.0 }
+    Clarity::new(100.0)
         .apply(&mut result, &AtomicBool::new(false))
         .unwrap();
     for (original, adjusted) in image.pixels().zip(result.pixels()) {
@@ -362,7 +344,7 @@ fn positive_clarity_increases_edge_contrast_and_negative_reduces_it() {
     };
     let baseline = edge_difference(&image);
     let mut boosted = image.clone();
-    Clarity { amount: 100.0 }
+    Clarity::new(100.0)
         .apply(&mut boosted, &AtomicBool::new(false))
         .unwrap();
     assert!(
@@ -372,7 +354,7 @@ fn positive_clarity_increases_edge_contrast_and_negative_reduces_it() {
         edge_difference(&boosted)
     );
     let mut flattened = image.clone();
-    Clarity { amount: -100.0 }
+    Clarity::new(-100.0)
         .apply(&mut flattened, &AtomicBool::new(false))
         .unwrap();
     assert!(
@@ -399,7 +381,7 @@ fn clarity_leaves_saturated_blacks_and_whites_untouched() {
         }
     }
     let mut result = image.clone();
-    Clarity { amount: 100.0 }
+    Clarity::new(100.0)
         .apply(&mut result, &AtomicBool::new(false))
         .unwrap();
     for y in [0, 179, 360, 539] {
@@ -417,12 +399,9 @@ fn clarity_leaves_saturated_blacks_and_whites_untouched() {
 fn presence_at_zero_is_a_pixel_identical_noop() {
     let image = RgbaImage::from_pixel(16, 16, Rgba([90, 140, 200, 255]));
     let mut round_trip = image.clone();
-    Presence {
-        texture: Some(0.0),
-        dehaze: Some(0.0),
-    }
-    .apply(&mut round_trip, &AtomicBool::new(false))
-    .unwrap();
+    Presence::new(Some(0.0), Some(0.0))
+        .apply(&mut round_trip, &AtomicBool::new(false))
+        .unwrap();
     assert_eq!(
         round_trip, image,
         "u8 to linear to u8 must round-trip exactly"
@@ -441,7 +420,7 @@ fn rotated_crop_preserves_lightroom_aspect_ratio_and_straightens_horizon() {
         constrain_aspect: true,
     };
     let crop_box = resolve_display_crop_box(crop, 300, 400, Some(1)).expect("valid crop box");
-    let aspect = crop_box.width / crop_box.height;
+    let aspect = crop_box.width() / crop_box.height();
     assert!(
         (aspect - 0.75).abs() < 1e-3,
         "expected 3:4 aspect ratio, got {aspect:.5}"
@@ -460,12 +439,9 @@ fn rotated_crop_preserves_lightroom_aspect_ratio_and_straightens_horizon() {
         }
     }
     let mut cropped = image;
-    CropAction {
-        parameters: crop,
-        orientation_applied: Some(1),
-    }
-    .apply(&mut cropped, &AtomicBool::new(false))
-    .unwrap();
+    CropAction::new(crop, Some(1))
+        .apply(&mut cropped, &AtomicBool::new(false))
+        .unwrap();
     let mid_y = cropped.height() / 2;
     for x in [20, cropped.width() / 2, cropped.width() - 20] {
         let bright = (mid_y - 2..=mid_y + 2).any(|y| cropped.get_pixel(x, y)[0] > 180);
@@ -487,7 +463,7 @@ fn oriented_crop_maps_sensor_coordinates_through_exif_orientation_8() {
         constrain_aspect: true,
     };
     let crop_box = resolve_display_crop_box(crop, 400, 600, Some(8)).expect("valid crop box");
-    let aspect = crop_box.width / crop_box.height;
+    let aspect = crop_box.width() / crop_box.height();
     assert!(
         (aspect - (2.0 / 3.0)).abs() < 1e-3,
         "expected 2:3 portrait aspect ratio, got {aspect:.5}"
@@ -555,14 +531,12 @@ fn non_raw_negative_blacks_preserves_highlight_headroom_and_handles_low_key_whit
 fn vignette_roundness_feather_small_dimensions_and_nan_safety() {
     // 1x1 and 2x2 must succeed and preserve alpha.
     let mut one = RgbaImage::from_pixel(1, 1, Rgba([180, 180, 180, 123]));
-    let v = Vignette {
-        parameters: crate::catalog::VignetteRecipe {
-            amount: -60.0,
-            midpoint: 50.0,
-            feather: 50.0,
-            roundness: 0.0,
-        },
-    };
+    let v = Vignette::new(crate::catalog::VignetteRecipe {
+        amount: -60.0,
+        midpoint: 50.0,
+        feather: 50.0,
+        roundness: 0.0,
+    });
     v.apply(&mut one, &AtomicBool::new(false)).unwrap();
     assert_eq!(one.get_pixel(0, 0)[3], 123);
 
@@ -578,14 +552,12 @@ fn vignette_roundness_feather_small_dimensions_and_nan_safety() {
     // at edge midpoint (x=0, y=mid)), positive roundness is circular (smaller
     // darkening on long-axis center vs corners on a wide frame).
     let mut rect = RgbaImage::from_pixel(64, 32, Rgba([200, 200, 200, 255]));
-    Vignette {
-        parameters: crate::catalog::VignetteRecipe {
-            amount: -80.0,
-            midpoint: 50.0,
-            feather: 0.0,
-            roundness: -100.0,
-        },
-    }
+    Vignette::new(crate::catalog::VignetteRecipe {
+        amount: -80.0,
+        midpoint: 50.0,
+        feather: 0.0,
+        roundness: -100.0,
+    })
     .apply(&mut rect, &AtomicBool::new(false))
     .unwrap();
     // Center stays untouched; corners darken strongly.
@@ -594,14 +566,12 @@ fn vignette_roundness_feather_small_dimensions_and_nan_safety() {
 
     // Non-finite parameters must be safe no-ops rather than blacking out the image.
     let mut nan_img = RgbaImage::from_pixel(8, 8, Rgba([150, 150, 150, 255]));
-    Vignette {
-        parameters: crate::catalog::VignetteRecipe {
-            amount: f32::NAN,
-            midpoint: f32::NAN,
-            feather: f32::NAN,
-            roundness: f32::NAN,
-        },
-    }
+    Vignette::new(crate::catalog::VignetteRecipe {
+        amount: f32::NAN,
+        midpoint: f32::NAN,
+        feather: f32::NAN,
+        roundness: f32::NAN,
+    })
     .apply(&mut nan_img, &AtomicBool::new(false))
     .unwrap();
     assert_eq!(nan_img.get_pixel(0, 0)[0], 150);
@@ -618,14 +588,12 @@ fn non_raw_detail_guided_nr_preserves_edges_and_observes_cancellation() {
             source.put_pixel(x, y, Rgba([v, v, v, 255]));
         }
     }
-    let detail = Detail {
-        parameters: crate::catalog::DetailRecipe {
-            luminance_noise_reduction: 80.0,
-            luminance_detail: 50.0,
-            color_noise_reduction: 25.0,
-            ..Default::default()
-        },
-    };
+    let detail = Detail::new(crate::catalog::DetailRecipe {
+        luminance_noise_reduction: 80.0,
+        luminance_detail: 50.0,
+        color_noise_reduction: 25.0,
+        ..Default::default()
+    });
     let mut denoised = source.clone();
     detail
         .apply(&mut denoised, &AtomicBool::new(false))
@@ -652,18 +620,18 @@ fn non_raw_detail_guided_nr_preserves_edges_and_observes_cancellation() {
 #[test]
 fn non_raw_clarity_delegates_to_shared_presence_core_and_handles_edge_cases() {
     let mut empty = RgbaImage::new(0, 0);
-    Clarity { amount: 50.0 }
+    Clarity::new(50.0)
         .apply(&mut empty, &AtomicBool::new(false))
         .unwrap();
 
     let mut nan_img = RgbaImage::from_pixel(4, 4, Rgba([100, 120, 140, 255]));
-    Clarity { amount: f32::NAN }
+    Clarity::new(f32::NAN)
         .apply(&mut nan_img, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(nan_img.get_pixel(0, 0).0, [100, 120, 140, 255]);
 
     assert!(
-        Clarity { amount: 50.0 }
+        Clarity::new(50.0)
             .apply(&mut nan_img, &AtomicBool::new(true))
             .is_err()
     );
@@ -671,16 +639,17 @@ fn non_raw_clarity_delegates_to_shared_presence_core_and_handles_edge_cases() {
 
 #[test]
 fn parametric_lut_stays_monotonic_and_endpoint_pinned_under_extreme_opposing_controls() {
-    let lut = build_parametric_lut([100.0, -100.0, 100.0, -100.0]);
-    assert_eq!(lut[0], 0.0);
-    assert_eq!(lut[255], 1.0);
+    let lut = ParametricLut::from_controls([100.0, -100.0, 100.0, -100.0])
+        .expect("non-zero controls build a LUT");
+    let entries = lut.entries();
+    assert_eq!(entries[0], 0.0);
+    assert_eq!(entries[255], 1.0);
     for i in 1..256 {
-        assert!(lut[i] >= lut[i - 1], "non-monotonic LUT at {i}");
+        assert!(entries[i] >= entries[i - 1], "non-monotonic LUT at {i}");
     }
-    let identity = build_parametric_lut([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]);
-    for (i, &val) in identity.iter().enumerate() {
-        assert!((val - i as f32 / 255.0).abs() < 1e-6);
-    }
+    assert!(
+        ParametricLut::from_controls([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]).is_none()
+    );
 }
 
 #[test]
@@ -718,17 +687,15 @@ fn non_raw_highlights_and_rgb_contrast_behave_physically() {
 #[test]
 fn non_raw_detail_handles_nan_sharpen_parameters_without_blackout() {
     let mut img = RgbaImage::from_pixel(8, 8, Rgba([120, 140, 160, 255]));
-    Detail {
-        parameters: crate::catalog::DetailRecipe {
-            sharpening: 50.0,
-            sharpen_radius: f32::NAN,
-            sharpen_detail: f32::NAN,
-            edge_masking: f32::NAN,
-            luminance_noise_reduction: 15.0,
-            luminance_contrast: 100.0,
-            ..Default::default()
-        },
-    }
+    Detail::new(crate::catalog::DetailRecipe {
+        sharpening: 50.0,
+        sharpen_radius: f32::NAN,
+        sharpen_detail: f32::NAN,
+        edge_masking: f32::NAN,
+        luminance_noise_reduction: 15.0,
+        luminance_contrast: 100.0,
+        ..Default::default()
+    })
     .apply(&mut img, &AtomicBool::new(false))
     .unwrap();
     let px = img.get_pixel(4, 4).0;

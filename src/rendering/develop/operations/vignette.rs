@@ -8,8 +8,14 @@ use crate::{
     rendering::develop::{actions, check, linear_to_srgb, srgb_to_linear},
 };
 
-pub(in crate::rendering::develop) struct Vignette {
-    pub parameters: VignetteRecipe,
+pub(crate) struct Vignette {
+    parameters: VignetteRecipe,
+}
+
+impl Vignette {
+    pub(crate) fn new(parameters: VignetteRecipe) -> Self {
+        Self { parameters }
+    }
 }
 
 fn smoothstep(low: f32, high: f32, value: f32) -> f32 {

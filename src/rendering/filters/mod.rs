@@ -9,13 +9,13 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Short-edge fraction relative to the 1080-pixel reference size.
-pub fn size_scale(width: usize, height: usize) -> f32 {
+pub(super) fn size_scale(width: usize, height: usize) -> f32 {
     width.min(height) as f32 / 1080.0
 }
 
 /// Integer half-window radius scaled from a base value referenced to a
 /// 1080-pixel short edge.
-pub fn scaled_radius(base: f32, width: usize, height: usize) -> usize {
+pub(super) fn scaled_radius(base: f32, width: usize, height: usize) -> usize {
     ((base * size_scale(width, height)).round() as usize).max(1)
 }
 
@@ -30,7 +30,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
 /// Separable box blur. Windows near borders cover only in-range samples
 /// (shrink-window), matching the rest of the pipeline. `radius` is a
 /// half-width in pixels; the full window is `2 * radius + 1` pixels across.
-pub fn box_blur(
+pub(super) fn box_blur(
     plane: &[f32],
     width: usize,
     height: usize,
@@ -139,7 +139,7 @@ fn box_blur_vertical(
 
 /// Separable sliding-window minimum. Windows near borders cover only
 /// in-range samples, which is equivalent to edge replication for minima.
-pub fn box_min(
+pub(super) fn box_min(
     plane: &[f32],
     width: usize,
     height: usize,
@@ -295,7 +295,7 @@ fn extreme_vertical(
 ///
 /// The plane is interpreted as a guide in the caller's chosen domain (the
 /// develop operators use log2 luminance); `eps` regularizes in that domain.
-pub fn guided_smooth(
+pub(super) fn guided_smooth(
     plane: &[f32],
     width: usize,
     height: usize,

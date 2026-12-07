@@ -8,8 +8,14 @@ use crate::{
     rendering::develop::{actions, check},
 };
 
-pub(in crate::rendering::develop) struct Grain {
-    pub parameters: GrainRecipe,
+pub(crate) struct Grain {
+    parameters: GrainRecipe,
+}
+
+impl Grain {
+    pub(crate) fn new(parameters: GrainRecipe) -> Self {
+        Self { parameters }
+    }
 }
 
 impl DevelopAction for Grain {

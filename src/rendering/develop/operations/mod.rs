@@ -20,8 +20,9 @@ mod vignette;
 
 pub(super) use clarity::Clarity;
 pub(super) use crop::CropAction;
-pub(in crate::rendering) use crop::resolve_display_crop_box;
+pub(crate) use crop::resolve_display_crop_box;
 pub(super) use detail::Detail;
+pub(crate) use detail::DetailNoiseParams;
 pub(super) use global::{Color, Global};
 pub(super) use grain::Grain;
 pub(super) use heal::Heal;
@@ -29,7 +30,7 @@ pub(super) use homography::Homography;
 pub(super) use lens_distortion::LensDistortion;
 pub(super) use monochrome::Monochrome;
 pub(super) use parametric_curve::ParametricCurve;
-pub(in crate::rendering) use parametric_curve::{build_parametric_lut, sample_parametric_lut};
+pub(crate) use parametric_curve::ParametricLut;
 pub(super) use presence::Presence;
 pub(super) use vignette::Vignette;
 

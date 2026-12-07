@@ -8,9 +8,18 @@ use crate::{
     rendering::develop::{actions, bilinear_sample, check, decode_error},
 };
 
-pub(in crate::rendering::develop) struct CropAction {
-    pub parameters: Crop,
-    pub orientation_applied: Option<u8>,
+pub(crate) struct CropAction {
+    parameters: Crop,
+    orientation_applied: Option<u8>,
+}
+
+impl CropAction {
+    pub(crate) fn new(parameters: Crop, orientation_applied: Option<u8>) -> Self {
+        Self {
+            parameters,
+            orientation_applied,
+        }
+    }
 }
 
 /// Resolved crop rectangle in display-oriented pixel space (`[0..disp_w, 0..disp_h]`).
@@ -20,20 +29,42 @@ pub(in crate::rendering::develop) struct CropAction {
 /// (stored pixel buffer) normalized coordinates, with `CropAngle` giving the
 /// clockwise angle of the crop box's top edge in degrees.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::rendering) struct DisplayCropBox {
+pub(crate) struct DisplayCropBox {
     /// Center of the crop box in display pixel coordinates.
-    pub center: (f32, f32),
+    center: (f32, f32),
     /// Output width in pixels along `axis_u`.
-    pub width: f32,
+    width: f32,
     /// Output height in pixels along `axis_v`.
-    pub height: f32,
+    height: f32,
     /// Unit vector in display pixels along the output +X (top-left -> top-right) edge.
-    pub axis_u: (f32, f32),
+    axis_u: (f32, f32),
     /// Unit vector in display pixels along the output +Y (top-left -> bottom-left) edge.
-    pub axis_v: (f32, f32),
+    axis_v: (f32, f32),
 }
 
-pub(in crate::rendering) fn resolve_display_crop_box(
+impl DisplayCropBox {
+    pub(crate) fn center(self) -> (f32, f32) {
+        self.center
+    }
+
+    pub(crate) fn width(self) -> f32 {
+        self.width
+    }
+
+    pub(crate) fn height(self) -> f32 {
+        self.height
+    }
+
+    pub(crate) fn axis_u(self) -> (f32, f32) {
+        self.axis_u
+    }
+
+    pub(crate) fn axis_v(self) -> (f32, f32) {
+        self.axis_v
+    }
+}
+
+pub(crate) fn resolve_display_crop_box(
     crop: Crop,
     disp_w: u32,
     disp_h: u32,

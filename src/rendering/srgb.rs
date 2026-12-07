@@ -39,7 +39,7 @@ fn linear_to_srgb_exact(value: f64) -> f64 {
     }
 }
 
-fn srgb_to_linear_table() -> &'static [f32; 256] {
+pub(super) fn srgb_to_linear_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table = [0.0_f32; 256];
@@ -83,14 +83,14 @@ fn linear_to_srgb_tables() -> &'static LinearToSrgbTables {
 
 /// Converts an 8-bit sRGB channel `[0, 255]` to scene/display linear `[0.0, 1.0]`.
 #[inline]
-pub(crate) fn srgb_to_linear_u8(value: u8) -> f32 {
+pub(super) fn srgb_to_linear_u8(value: u8) -> f32 {
     srgb_to_linear_table()[usize::from(value)]
 }
 
 /// Converts a linear channel in `[0.0, 1.0]` to an 8-bit sRGB value `[0, 255]`,
 /// clamping out-of-range and NaN inputs to `[0, 255]`.
 #[inline]
-pub(crate) fn linear_to_srgb_u8(value: f32) -> u8 {
+pub(super) fn linear_to_srgb_u8(value: f32) -> u8 {
     let tables = linear_to_srgb_tables();
     linear_to_srgb_u8_with(tables, value)
 }
@@ -98,16 +98,16 @@ pub(crate) fn linear_to_srgb_u8(value: f32) -> u8 {
 /// Pre-fetched handle to the linear->sRGB tables for tight pixel loops so the
 /// `OnceLock` load is hoisted outside the loop.
 #[derive(Clone, Copy)]
-pub(crate) struct LinearToSrgbLut(&'static LinearToSrgbTables);
+pub(super) struct LinearToSrgbLut(&'static LinearToSrgbTables);
 
 impl LinearToSrgbLut {
     #[inline]
-    pub(crate) fn get() -> Self {
+    pub(super) fn get() -> Self {
         Self(linear_to_srgb_tables())
     }
 
     #[inline]
-    pub(crate) fn encode(self, value: f32) -> u8 {
+    pub(super) fn encode(self, value: f32) -> u8 {
         linear_to_srgb_u8_with(self.0, value)
     }
 }

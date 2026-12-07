@@ -14,8 +14,23 @@ const CHUNK_PIXELS: usize = 4096;
 
 #[derive(Default, Copy, Clone)]
 pub(super) struct ColourToneOptions<'a> {
-    pub dng_profile_tone_curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
-    pub parametric_curve: Option<[f32; 4]>,
+    dng_profile_tone_curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
+    parametric_curve: Option<[f32; 4]>,
+}
+
+impl<'a> ColourToneOptions<'a> {
+    pub(super) fn with_dng_profile_tone_curve(
+        mut self,
+        curve: Option<&'a crate::rendering::decoded::DngToneCurve>,
+    ) -> Self {
+        self.dng_profile_tone_curve = curve;
+        self
+    }
+
+    pub(super) fn with_parametric_curve(mut self, controls: Option<[f32; 4]>) -> Self {
+        self.parametric_curve = controls;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -53,8 +68,7 @@ pub(super) fn render_linear_rgb_with_exposure(
     let srgb_lut = LinearToSrgbLut::get();
     let parametric_lut = tone
         .parametric_curve
-        .filter(|controls| controls.iter().any(|v| v.is_finite() && *v != 0.0))
-        .map(crate::rendering::develop::build_parametric_lut);
+        .and_then(crate::rendering::develop::ParametricLut::from_controls);
     let dng_profile_tone_curve = tone.dng_profile_tone_curve;
     let byte_len = pixels.len().saturating_mul(3);
     let mut bytes = vec![0_u8; byte_len];
@@ -82,16 +96,7 @@ pub(super) fn render_linear_rgb_with_exposure(
             // ParametricHighlights on bright sky/highlights) map consistently
             // with non-RAW renders.
             if let Some(ref lut) = parametric_lut {
-                let luma = 0.2126 * mapped[0] + 0.7152 * mapped[1] + 0.0722 * mapped[2];
-                if luma.is_finite() && luma > 1e-6 {
-                    let p = luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
-                    let luma_out =
-                        crate::rendering::develop::sample_parametric_lut(lut, p).powf(2.2);
-                    let gain = luma_out / luma;
-                    for channel in &mut mapped {
-                        *channel *= gain;
-                    }
-                }
+                mapped = lut.apply_linear_rgb(mapped);
             }
             for c in 0..3 {
                 dst[c] = srgb_lut.encode(mapped[c]);

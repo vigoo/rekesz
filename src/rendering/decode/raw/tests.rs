@@ -47,8 +47,8 @@ fn synthetic_oriented_dng_decodes_through_the_real_raw_path() {
     dng.close().unwrap();
 
     let decoded = decode_raw(&path, &Arc::new(AtomicBool::new(false)), None).unwrap();
-    assert_eq!((decoded.raw.width, decoded.raw.height), (256, 192));
-    assert_eq!(decoded.orientation.map(|value| value.to_exif()), Some(6));
+    assert_eq!((decoded.raw().width, decoded.raw().height), (256, 192));
+    assert_eq!(decoded.orientation().map(|value| value.to_exif()), Some(6));
     let (rendered, _) = render_raw(
         &decoded,
         &PhotographicSettings::default(),
@@ -145,11 +145,11 @@ fn synthetic_dng_parses_baseline_exposure_gain_table_and_profile_tone_curve() {
     dng.close().unwrap();
 
     let decoded = decode_raw(&path, &Arc::new(AtomicBool::new(false)), None).unwrap();
-    assert!((decoded.dng_baseline_exposure.unwrap() - 1.5).abs() < 1e-5);
-    assert!(decoded.dng_gain_table_map.is_some());
-    assert!(decoded.dng_profile_tone_curve.is_some());
+    assert!((decoded.dng().baseline_exposure().unwrap() - 1.5).abs() < 1e-5);
+    assert!(decoded.dng().gain_table_map().is_some());
+    assert!(decoded.dng().profile_tone_curve().is_some());
     let cm = decoded
-        .raw
+        .raw()
         .color_matrix
         .get(&rawler::imgop::xyz::Illuminant::D65)
         .expect("D65 ColorMatrix1 should be present");
@@ -165,9 +165,9 @@ fn synthetic_dng_parses_baseline_exposure_gain_table_and_profile_tone_curve() {
         (cm[8] - 0.5 * 1.8).abs() < 1e-4,
         "row 2 not AB-scaled: {cm:?}"
     );
-    assert!((decoded.raw.wb_coeffs[0] - 1.0).abs() < 1e-4);
-    assert!((decoded.raw.wb_coeffs[1] - 1.0).abs() < 1e-4);
-    assert!((decoded.raw.wb_coeffs[2] - 1.0).abs() < 1e-4);
+    assert!((decoded.raw().wb_coeffs[0] - 1.0).abs() < 1e-4);
+    assert!((decoded.raw().wb_coeffs[1] - 1.0).abs() < 1e-4);
+    assert!((decoded.raw().wb_coeffs[2] - 1.0).abs() < 1e-4);
 
     let (_, meta) = render_raw(
         &decoded,
@@ -242,8 +242,8 @@ fn report_reference_raw_exposure_and_white_balance() {
         .unwrap();
         eprintln!(
             "{path}: as_shot={:?} neutral={:?} auto_stops={}",
-            decoded.raw.wb_coeffs,
-            decoded.raw.neutralwb(),
+            decoded.raw().wb_coeffs,
+            decoded.raw().neutralwb(),
             metadata.automatic_exposure_stops
         );
     }

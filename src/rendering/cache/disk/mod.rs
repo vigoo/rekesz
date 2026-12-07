@@ -151,16 +151,16 @@ impl Drop for DiskCacheInner {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::rendering) struct DiskRenderCache {
+pub(crate) struct DiskRenderCache {
     inner: Arc<DiskCacheInner>,
 }
 
 impl DiskRenderCache {
-    pub(in crate::rendering) fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Self::with_max_bytes(root, DEFAULT_CACHE_BYTES)
     }
 
-    pub(in crate::rendering) fn with_max_bytes(root: PathBuf, max_bytes: u64) -> Self {
+    pub(crate) fn with_max_bytes(root: PathBuf, max_bytes: u64) -> Self {
         Self {
             inner: Arc::new(DiskCacheInner {
                 root,
@@ -175,7 +175,7 @@ impl DiskRenderCache {
 
     /// Metadata-only existence check: verifies both the image and metadata
     /// cache files are present without reading, decoding, or mutating LRU state.
-    pub(in crate::rendering) fn contains(
+    pub(crate) fn contains(
         &self,
         request: &RenderRequest,
         identity: &SourceIdentity,
@@ -184,7 +184,7 @@ impl DiskRenderCache {
         let Ok(key) = cache_key(request, identity, settings) else {
             return false;
         };
-        let extension = cache_extension(request.variant);
+        let extension = cache_extension(request.variant());
         let image_path = self.inner.root.join(format!("{key}.{extension}"));
         let metadata_path = self.inner.root.join(format!("{key}.json"));
         let _guard = self
@@ -195,14 +195,14 @@ impl DiskRenderCache {
         image_path.is_file() && metadata_path.is_file()
     }
 
-    pub(in crate::rendering) fn load(
+    pub(crate) fn load(
         &self,
         request: &RenderRequest,
         identity: &SourceIdentity,
         settings: &PhotographicSettings,
     ) -> Result<Option<RenderedImage>, String> {
         let key = cache_key(request, identity, settings)?;
-        let ext = cache_image_ext(request.variant);
+        let ext = cache_image_ext(request.variant());
         let image_path = self.inner.root.join(format!("{key}.{}", ext.as_str()));
         let metadata_path = self.inner.root.join(format!("{key}.json"));
         let (image_bytes, metadata_bytes) = {
@@ -408,7 +408,7 @@ impl DiskRenderCache {
         Ok(())
     }
 
-    pub(in crate::rendering) fn store(
+    pub(crate) fn store(
         &self,
         request: &RenderRequest,
         identity: &SourceIdentity,
@@ -417,7 +417,7 @@ impl DiskRenderCache {
     ) -> Result<(), String> {
         let key = cache_key(request, identity, settings)?;
         fs::create_dir_all(&self.inner.root).map_err(|error| error.to_string())?;
-        let ext = cache_image_ext(request.variant);
+        let ext = cache_image_ext(request.variant());
         let image_path = self.inner.root.join(format!("{key}.{}", ext.as_str()));
         let metadata_path = self.inner.root.join(format!("{key}.json"));
 
@@ -425,7 +425,7 @@ impl DiskRenderCache {
             tempfile::NamedTempFile::new_in(&self.inner.root).map_err(|error| error.to_string())?;
         {
             let mut writer = BufWriter::new(image_temp.as_file_mut());
-            let format = cache_format(request.variant);
+            let format = cache_format(request.variant());
             // QOI only supports Rgb8 and Rgba8; normalize 10/12-bit HEIF
             // (Rgb16/Rgba16), grayscale (Luma8), and float previews so cache
             // writes never silently fail with ImageError::Unsupported.
@@ -919,10 +919,8 @@ fn unix_timestamp_nanos() -> u128 {
         .as_nanos()
 }
 
-pub(in crate::rendering) fn source_identity(
-    request: &RenderRequest,
-) -> Result<Option<SourceIdentity>, String> {
-    let source = match fs::metadata(&request.path) {
+pub(crate) fn source_identity(request: &RenderRequest) -> Result<Option<SourceIdentity>, String> {
+    let source = match fs::metadata(request.path()) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -946,12 +944,12 @@ fn cache_key(
 ) -> Result<String, String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(CACHE_VERSION.as_bytes());
-    hasher.update(request.path.as_os_str().as_encoded_bytes());
+    hasher.update(request.path().as_os_str().as_encoded_bytes());
     hasher.update(&identity.length.to_le_bytes());
     hasher.update(&identity.modified_seconds.to_le_bytes());
     hasher.update(&identity.modified_nanos.to_le_bytes());
     hasher.update(
-        &serde_json::to_vec(&(request.variant, request.identity, settings))
+        &serde_json::to_vec(&(request.variant(), request.identity(), settings))
             .map_err(|error| error.to_string())?,
     );
     Ok(hasher.finalize().to_hex().to_string())

@@ -8,23 +8,23 @@ use crate::{
     rendering::develop::{actions, check, linear_to_srgb, luminance, sample_curve, srgb_to_linear},
 };
 
-pub(in crate::rendering::develop) struct Global<'a> {
-    pub exposure_ev: Option<f32>,
-    pub contrast: Option<f32>,
-    pub highlights: Option<f32>,
-    pub shadows: Option<f32>,
-    pub whites: Option<f32>,
-    pub blacks: Option<f32>,
-    pub white_balance: Option<WhiteBalance>,
-    pub white_balance_increment: Option<WhiteBalanceIncrement>,
-    pub tone_curve: Option<&'a [[f32; 2]]>,
-    pub tone_curve_red: Option<&'a [[f32; 2]]>,
-    pub tone_curve_green: Option<&'a [[f32; 2]]>,
-    pub tone_curve_blue: Option<&'a [[f32; 2]]>,
+pub(crate) struct Global<'a> {
+    exposure_ev: Option<f32>,
+    contrast: Option<f32>,
+    highlights: Option<f32>,
+    shadows: Option<f32>,
+    whites: Option<f32>,
+    blacks: Option<f32>,
+    white_balance: Option<WhiteBalance>,
+    white_balance_increment: Option<WhiteBalanceIncrement>,
+    tone_curve: Option<&'a [[f32; 2]]>,
+    tone_curve_red: Option<&'a [[f32; 2]]>,
+    tone_curve_green: Option<&'a [[f32; 2]]>,
+    tone_curve_blue: Option<&'a [[f32; 2]]>,
 }
 
 impl<'a> Global<'a> {
-    pub fn from_recipe(recipe: &'a DevelopRecipe) -> Option<Self> {
+    pub(crate) fn from_recipe(recipe: &'a DevelopRecipe) -> Option<Self> {
         let action = Self {
             exposure_ev: recipe.exposure_ev,
             contrast: recipe.contrast,
@@ -43,13 +43,13 @@ impl<'a> Global<'a> {
     }
 }
 
-pub(in crate::rendering::develop) struct Color {
-    pub saturation: Option<f32>,
-    pub vibrance: Option<f32>,
+pub(crate) struct Color {
+    saturation: Option<f32>,
+    vibrance: Option<f32>,
 }
 
 impl Color {
-    pub fn from_recipe(recipe: &DevelopRecipe) -> Option<Self> {
+    pub(crate) fn from_recipe(recipe: &DevelopRecipe) -> Option<Self> {
         if recipe.saturation.is_some() || recipe.vibrance.is_some() {
             Some(Self {
                 saturation: recipe.saturation,

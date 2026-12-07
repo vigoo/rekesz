@@ -53,49 +53,26 @@ fn apply_detail_controls(
         let w = width as usize;
         let h = height as usize;
         if w > 1 && h > 1 && pixels.len() == w.saturating_mul(h) {
-            let luma_nr = if detail.luminance_noise_reduction.is_finite() {
-                (detail.luminance_noise_reduction / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let color_nr = if detail.color_noise_reduction.is_finite() {
-                (detail.color_noise_reduction / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let luma_detail = if detail.luminance_detail.is_finite() {
-                (detail.luminance_detail / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let luma_contrast = if detail.luminance_contrast.is_finite() {
-                (detail.luminance_contrast / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let color_smoothness = if detail.color_smoothness.is_finite() {
-                (detail.color_smoothness / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
+            let nr = crate::rendering::develop::DetailNoiseParams::from_recipe(detail);
+            let has_color = nr.has_color_nr();
 
             // Edge-preserving guided-filter denoising in perceptual tone space:
             // operating on `(v / (1 + v))^(1/2.2)` denoises dark high-ISO shadow
             // grain uniformly with midtones while preserving crisp edges.
-            if luma_nr > 0.0 || color_nr > 0.0 {
+            if nr.has_noise_reduction() {
                 let inv_gamma = 1.0 / 2.2;
                 let mut p_luma = Vec::with_capacity(pixels.len());
-                let mut p_r = if color_nr > 0.0 {
+                let mut p_r = if has_color {
                     Vec::with_capacity(pixels.len())
                 } else {
                     Vec::new()
                 };
-                let mut p_g = if color_nr > 0.0 {
+                let mut p_g = if has_color {
                     Vec::with_capacity(pixels.len())
                 } else {
                     Vec::new()
                 };
-                let mut p_b = if color_nr > 0.0 {
+                let mut p_b = if has_color {
                     Vec::with_capacity(pixels.len())
                 } else {
                     Vec::new()
@@ -122,7 +99,7 @@ fn apply_detail_controls(
                     let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
                     let pl = (lum / (1.0 + lum)).powf(inv_gamma);
                     p_luma.push(pl);
-                    if color_nr > 0.0 {
+                    if has_color {
                         p_r.push((r / (1.0 + r)).powf(inv_gamma) - pl);
                         p_g.push((g / (1.0 + g)).powf(inv_gamma) - pl);
                         p_b.push((b / (1.0 + b)).powf(inv_gamma) - pl);
@@ -131,36 +108,40 @@ fn apply_detail_controls(
 
                 // Blend each guided-filter plane in-place and immediately drop
                 // the temporary smoothed buffer to bound peak scratch memory.
-                let luma_mix = (luma_nr * 0.90).clamp(0.0, 0.92);
-                let effective_luma_mix = luma_mix * (1.0 - 0.35 * luma_contrast);
-                if luma_nr > 0.0 {
-                    let radius = 0.6 + 1.0 * luma_nr;
-                    let eps = (0.00010 + 0.0014 * luma_nr * luma_nr) * (1.0 - 0.65 * luma_detail);
+                if let Some(spec) = nr.luma_spec() {
                     let smooth = crate::rendering::filters::guided_smooth(
-                        &p_luma, w, h, radius, eps, cancelled,
+                        &p_luma,
+                        w,
+                        h,
+                        spec.radius(),
+                        spec.eps(),
+                        cancelled,
                     )?;
+                    let mix = spec.mix();
                     for (index, (pl, sl)) in p_luma.iter_mut().zip(smooth).enumerate() {
                         if index % 16_384 == 0 {
                             check_cancelled(cancelled)?;
                         }
-                        *pl = (*pl * (1.0 - effective_luma_mix) + sl * effective_luma_mix)
-                            .clamp(0.0, 0.95);
+                        *pl = (*pl * (1.0 - mix) + sl * mix).clamp(0.0, 0.95);
                     }
                 }
 
-                let color_mix = (color_nr * (0.75 + 0.25 * color_smoothness)).clamp(0.0, 1.0);
-                if color_nr > 0.0 {
-                    let c_radius = 2.0 + 4.0 * color_nr * (0.5 + 0.5 * color_smoothness);
-                    let c_eps = 0.012;
+                if let Some(spec) = nr.color_spec() {
+                    let mix = spec.mix();
                     for plane in [&mut p_r, &mut p_g, &mut p_b] {
                         let smooth = crate::rendering::filters::guided_smooth(
-                            plane, w, h, c_radius, c_eps, cancelled,
+                            plane,
+                            w,
+                            h,
+                            spec.radius(),
+                            spec.eps(),
+                            cancelled,
                         )?;
                         for (index, (ch, sc)) in plane.iter_mut().zip(smooth).enumerate() {
                             if index % 16_384 == 0 {
                                 check_cancelled(cancelled)?;
                             }
-                            *ch = *ch * (1.0 - color_mix) + sc * color_mix;
+                            *ch = *ch * (1.0 - mix) + sc * mix;
                         }
                     }
                 }
@@ -182,7 +163,7 @@ fn apply_detail_controls(
                     }
                     let pl_out = p_luma[index];
                     let max_rec = (peak * 1.5).clamp(0.5, 6.0);
-                    if color_nr > 0.0 {
+                    if has_color {
                         for (channel, delta) in
                             pixel.iter_mut().zip([p_r[index], p_g[index], p_b[index]])
                         {
@@ -192,7 +173,7 @@ fn apply_detail_controls(
                             let rec = (nc / (1.0 - nc).max(1e-4)).min(max_rec);
                             *channel = (orig * (1.0 - hdr_fade) + rec * hdr_fade).max(0.0);
                         }
-                    } else if luma_nr > 0.0 {
+                    } else if nr.luma_nr() > 0.0 {
                         let lum_in =
                             (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]).max(0.0);
                         let n_out = pl_out.clamp(0.0, 0.94).powf(2.2);
@@ -247,7 +228,7 @@ fn apply_detail_controls(
                 }
                 let low_luma =
                     crate::rendering::filters::box_blur(&luma_plane, w, h, radius, cancelled)?;
-                let nr_damp = 1.0 - 0.40 * luma_nr;
+                let nr_damp = 1.0 - 0.40 * nr.luma_nr();
                 let sharpen =
                     (sharpening / 100.0) * (0.5 + sharpen_detail / 200.0) * nr_damp * 0.65;
                 let threshold = edge_masking / 100.0 * 0.08;

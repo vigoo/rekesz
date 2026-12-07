@@ -7,9 +7,15 @@ use super::log_detail::{srgb_to_linear_table, to_image_error};
 use crate::rendering::develop::{actions, check, linear_to_srgb};
 use crate::rendering::presence as core;
 
-pub(in crate::rendering::develop) struct Presence {
-    pub texture: Option<f32>,
-    pub dehaze: Option<f32>,
+pub(crate) struct Presence {
+    texture: Option<f32>,
+    dehaze: Option<f32>,
+}
+
+impl Presence {
+    pub(crate) fn new(texture: Option<f32>, dehaze: Option<f32>) -> Self {
+        Self { texture, dehaze }
+    }
 }
 
 impl DevelopAction for Presence {

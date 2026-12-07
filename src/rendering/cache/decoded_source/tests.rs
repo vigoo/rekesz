@@ -15,26 +15,24 @@ use super::*;
 use crate::rendering::SourcePipeline;
 
 fn key(name: &str) -> DecodedSourceKey {
-    DecodedSourceKey {
-        path: PathBuf::from(name),
-        identity: SourceIdentity {
+    DecodedSourceKey::new(
+        PathBuf::from(name),
+        SourceIdentity {
             length: name.len() as u64,
             modified_seconds: 1,
             modified_nanos: 2,
         },
-    }
+    )
 }
 
 fn source(value: u8) -> Arc<DecodedSource> {
-    Arc::new(DecodedSource {
-        image: DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, image::Rgb([value; 3]))),
-        raw_linear: None,
-        source_dimensions: (1, 1),
-        source_pipeline: SourcePipeline::Raw,
-        photographic: None,
-        orientation_applied: None,
-        face_transform: crate::rendering::FaceTransform::IDENTITY,
-    })
+    Arc::new(DecodedSource::raster(
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, image::Rgb([value; 3]))),
+        (1, 1),
+        SourcePipeline::Raw,
+        None,
+        crate::rendering::FaceTransform::IDENTITY,
+    ))
 }
 
 #[test]
@@ -75,7 +73,8 @@ fn concurrent_requests_coalesce_one_decode() {
             .join()
             .unwrap()
             .unwrap()
-            .image
+            .raster_image()
+            .unwrap()
             .to_rgb8()
             .get_pixel(0, 0)[0],
         7
@@ -85,7 +84,8 @@ fn concurrent_requests_coalesce_one_decode() {
             .join()
             .unwrap()
             .unwrap()
-            .image
+            .raster_image()
+            .unwrap()
             .to_rgb8()
             .get_pixel(0, 0)[0],
         7
@@ -187,5 +187,8 @@ fn decode_panic_clears_loading_slot_and_unblocks_waiters() {
     release.wait();
     panicking.join().unwrap();
     let recovered = waiter.join().unwrap();
-    assert_eq!(recovered.image.to_rgb8().get_pixel(0, 0)[0], 42);
+    assert_eq!(
+        recovered.raster_image().unwrap().to_rgb8().get_pixel(0, 0)[0],
+        42
+    );
 }

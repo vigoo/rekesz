@@ -137,10 +137,7 @@ fn dng_profile_tone_curve_replaces_aces_and_preserves_hue() {
         pixels.clone(),
         &settings,
         1.0,
-        ColourToneOptions {
-            dng_profile_tone_curve: Some(&curve),
-            parametric_curve: None,
-        },
+        ColourToneOptions::default().with_dng_profile_tone_curve(Some(&curve)),
         &cancelled,
     )
     .unwrap();
@@ -189,10 +186,7 @@ fn display_linear_parametric_curve_adjusts_highlights_and_shadows_monotonically(
         ramp.clone(),
         &settings,
         1.0,
-        ColourToneOptions {
-            dng_profile_tone_curve: None,
-            parametric_curve: Some([80.0, 0.0, 0.0, -60.0]),
-        },
+        ColourToneOptions::default().with_parametric_curve(Some([80.0, 0.0, 0.0, -60.0])),
         &cancelled,
     )
     .unwrap();
@@ -219,10 +213,12 @@ fn display_linear_parametric_curve_adjusts_highlights_and_shadows_monotonically(
         ramp,
         &settings,
         1.0,
-        ColourToneOptions {
-            dng_profile_tone_curve: None,
-            parametric_curve: Some([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]),
-        },
+        ColourToneOptions::default().with_parametric_curve(Some([
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+        ])),
         &cancelled,
     )
     .unwrap();

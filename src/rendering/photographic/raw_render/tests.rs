@@ -45,11 +45,7 @@ fn authored_linear_pipeline_has_stable_pixels_and_metadata() {
         ..DevelopRecipe::default()
     };
     let (image, metadata) = render_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels,
-        },
+        LinearRgb::new(width, height, pixels),
         Some(image::metadata::Orientation::Rotate90),
         &PhotographicSettings::default(),
         Some(&recipe),
@@ -81,33 +77,25 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
             [x, y, 0.5]
         })
         .collect();
-    let linear = LinearRgb {
-        width,
-        height,
-        pixels: pixels.clone(),
-    };
+    let linear = LinearRgb::new(width, height, pixels.clone());
     let cancelled = AtomicBool::new(false);
     let down = downsample_linear(linear, 160, &cancelled).unwrap();
-    assert_eq!((down.width, down.height), (160, 120));
-    assert_eq!(down.pixels.len(), 160 * 120);
+    assert_eq!((down.width(), down.height()), (160, 120));
+    assert_eq!(down.pixels().len(), 160 * 120);
     // Constant channel stays 0.5 everywhere; linear ramp stays monotonic.
-    for px in &down.pixels {
+    for px in down.pixels() {
         assert!(
             (px[2] - 0.5).abs() < 1e-5,
             "constant channel drifted: {px:?}"
         );
     }
-    assert!(down.pixels[0][0] < down.pixels[159][0]);
-    assert!(down.pixels[0][1] < down.pixels[119 * 160][1]);
+    assert!(down.pixels()[0][0] < down.pixels()[159][0]);
+    assert!(down.pixels()[0][1] < down.pixels()[119 * 160][1]);
 
     // Cancelled request fails promptly.
     let cancelled = AtomicBool::new(true);
     let err = downsample_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels: pixels.clone(),
-        },
+        LinearRgb::new(width, height, pixels.clone()),
         160,
         &cancelled,
     );
@@ -124,11 +112,7 @@ fn downsample_linear_parallel_path_preserves_gradients_and_observes_cancellation
     )
     .unwrap();
     let (_, full_meta) = render_linear(
-        LinearRgb {
-            width,
-            height,
-            pixels,
-        },
+        LinearRgb::new(width, height, pixels),
         None,
         &settings,
         None,

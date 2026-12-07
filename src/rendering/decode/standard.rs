@@ -39,15 +39,14 @@ pub(super) fn decode(
         convert_icc_to_srgb(&mut image, icc, cancelled)?;
     }
     image.apply_orientation(orientation);
-    Ok(DecodedSource {
-        source_dimensions: (image.width(), image.height()),
+    let source_dimensions = (image.width(), image.height());
+    Ok(DecodedSource::raster(
         image,
-        raw_linear: None,
-        source_pipeline: SourcePipeline::Standard,
-        photographic: None,
-        orientation_applied: Some(orientation.to_exif()),
-        face_transform: crate::rendering::FaceTransform::orientation(orientation.to_exif()),
-    })
+        source_dimensions,
+        SourcePipeline::Standard,
+        Some(orientation.to_exif()),
+        crate::rendering::FaceTransform::orientation(orientation.to_exif()),
+    ))
 }
 
 enum ScaledJpegError {
@@ -182,17 +181,15 @@ fn decode_scaled_jpeg(
     } else {
         (u32::from(original.width), u32::from(original.height))
     };
-    Ok(DecodedSource {
+    Ok(DecodedSource::raster(
         image,
-        raw_linear: None,
         source_dimensions,
-        source_pipeline: SourcePipeline::Standard,
-        photographic: None,
-        orientation_applied: orientation.map(image::metadata::Orientation::to_exif),
-        face_transform: orientation.map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
+        SourcePipeline::Standard,
+        orientation.map(image::metadata::Orientation::to_exif),
+        orientation.map_or(crate::rendering::FaceTransform::IDENTITY, |value| {
             crate::rendering::FaceTransform::orientation(value.to_exif())
         }),
-    })
+    ))
 }
 
 const MAX_ICC_PROFILE_BYTES: usize = 16 * 1024 * 1024;
