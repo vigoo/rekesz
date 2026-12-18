@@ -327,6 +327,13 @@ impl RenderBackend {
         }
     }
 
+    fn with_disk_cache_limit(cache_root: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            raw: PhotographicSettings::default(),
+            disk_cache: cache::DiskRenderCache::with_max_bytes(cache_root, max_bytes),
+        }
+    }
+
     /// Filesystem cache lookup stage. This performs blocking metadata and file I/O.
     fn source_identity(&self, request: &RenderRequest) -> Result<Option<SourceIdentity>, String> {
         cache::source_identity(request)
@@ -356,12 +363,61 @@ impl RenderBackend {
         self.disk_cache.contains(request, identity, &self.raw)
     }
 
+    fn disk_cache_entry_bytes(
+        &self,
+        request: &RenderRequest,
+        identity: Option<&SourceIdentity>,
+        touch: bool,
+    ) -> Option<u64> {
+        if matches!(request.variant(), RenderVariant::Full) {
+            return None;
+        }
+        let identity = identity?;
+        if touch {
+            self.disk_cache
+                .touch_and_entry_bytes(request, identity, &self.raw)
+        } else {
+            self.disk_cache.entry_bytes(request, identity, &self.raw)
+        }
+    }
+
+    fn disk_cache_max_bytes(&self) -> u64 {
+        self.disk_cache.max_bytes()
+    }
+
+    fn disk_cache_eviction_count(&self) -> u64 {
+        self.disk_cache.eviction_count()
+    }
+
+    fn disk_cache_clear_count(&self) -> u64 {
+        self.disk_cache.clear_count()
+    }
+
+    fn set_disk_cache_max_bytes(&self, max_bytes: u64) -> bool {
+        self.disk_cache.set_max_bytes(max_bytes)
+    }
+
+    fn prune_disk_cache(&self) -> Result<(), String> {
+        self.disk_cache.prune_to_budget()
+    }
+
     fn disk_cache_usage(&self) -> Result<cache::DiskCacheUsage, String> {
         self.disk_cache.usage()
     }
 
     fn clear_disk_cache(&self) -> Result<(), String> {
         self.disk_cache.clear()
+    }
+
+    /// Pre-reads a RAW file into memory outside the compute pool so disk I/O
+    /// can be bounded by `ResourceKind::DiskIo` without parking Rayon threads.
+    fn preload_raw_source(
+        &self,
+        path: &std::path::Path,
+        max_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> image::ImageResult<rawler::rawsource::RawSource> {
+        decode::preload_raw_source(path, max_bytes, cancelled)
     }
 
     /// Source decode stage. This may be CPU and memory intensive.
@@ -371,6 +427,15 @@ impl RenderBackend {
         cancelled: &Arc<AtomicBool>,
     ) -> image::ImageResult<Arc<decoded::DecodedSource>> {
         decode::decode(plan, cancelled).map(Arc::new)
+    }
+
+    fn decode_source_with_raw(
+        &self,
+        plan: &plan::RenderPlan,
+        preloaded_raw: Option<rawler::rawsource::RawSource>,
+        cancelled: &Arc<AtomicBool>,
+    ) -> image::ImageResult<Arc<decoded::DecodedSource>> {
+        decode::decode_with_raw(plan, preloaded_raw, cancelled).map(Arc::new)
     }
 
     fn render_source(

@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsNumber {
     ImageCacheSize,
+    RenderCacheMiB,
     JobParallelism,
     RawParallelism,
     MapCacheGiB,

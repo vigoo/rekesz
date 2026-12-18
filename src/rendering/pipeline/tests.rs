@@ -68,6 +68,8 @@ fn durable_background_writes_wait_for_bounded_queue_capacity() {
             items: VecDeque::from([make_write()]),
             writing: false,
             closed: false,
+            enqueued_seq: 1,
+            completed_seq: 0,
         }),
         Condvar::new(),
     ));
@@ -109,6 +111,8 @@ fn foreground_cache_write_drops_immediately_when_queue_is_full() {
             items: VecDeque::from([make_write()]),
             writing: false,
             closed: false,
+            enqueued_seq: 1,
+            completed_seq: 0,
         }),
         Condvar::new(),
     ));

@@ -493,3 +493,144 @@ fn disk_cache_normalizes_16bit_preview_for_qoi() {
         .expect("16-bit preview should cache and reload as 8-bit QOI");
     assert_eq!(loaded.metadata.output_dimensions, (4, 4));
 }
+
+#[test]
+fn set_max_bytes_evicts_when_shrunk_and_touch_refreshes_lru() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("cache");
+    let cache = DiskRenderCache::new(root);
+    let settings = PhotographicSettings::default();
+    let variant = RenderVariant::Thumbnail { width: 216 };
+    let rendered = RenderedImage {
+        image: DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([10, 20, 30]))),
+        metadata: RenderMetadata {
+            source_dimensions: (4, 4),
+            output_dimensions: (4, 4),
+            variant,
+            source_pipeline: crate::rendering::SourcePipeline::Standard,
+            photographic: None,
+            orientation_applied: None,
+            face_transform: None,
+            develop: None,
+        },
+    };
+
+    let make = |name: &str| {
+        let p = directory.path().join(name);
+        fs::write(&p, name.as_bytes()).unwrap();
+        let req = RenderRequest::new(p, variant);
+        let id = source_identity(&req).unwrap().unwrap();
+        (req, id)
+    };
+    let (req_a, id_a) = make("a.jpg");
+    let (req_b, id_b) = make("b.jpg");
+    let (req_c, id_c) = make("c.jpg");
+
+    cache.store(&req_a, &id_a, &settings, &rendered).unwrap();
+    cache.store(&req_b, &id_b, &settings, &rendered).unwrap();
+    cache.store(&req_c, &id_c, &settings, &rendered).unwrap();
+
+    let size_a = cache
+        .entry_bytes(&req_a, &id_a, &settings)
+        .expect("a should be cached");
+    let size_b = cache
+        .entry_bytes(&req_b, &id_b, &settings)
+        .expect("b should be cached");
+    let size_c = cache
+        .entry_bytes(&req_c, &id_c, &settings)
+        .expect("c should be cached");
+    assert!(size_a > 0 && size_b > 0 && size_c > 0);
+
+    // Touch `a` so `b` becomes the oldest entry in LRU order.
+    assert_eq!(
+        cache.touch_and_entry_bytes(&req_a, &id_a, &settings),
+        Some(size_a)
+    );
+
+    // Shrink budget to hold only 2 entries: `b` must be evicted while `a` and `c` remain.
+    assert!(cache.set_max_bytes(size_a + size_c));
+    assert_eq!(cache.max_bytes(), size_a + size_c);
+    assert_eq!(cache.eviction_count(), 0);
+    cache.prune_to_budget().unwrap();
+    assert_eq!(cache.eviction_count(), 1);
+    assert!(cache.contains(&req_a, &id_a, &settings));
+    assert!(!cache.contains(&req_b, &id_b, &settings));
+    assert!(cache.contains(&req_c, &id_c, &settings));
+
+    // Re-open on the same directory (cold/uninitialized index) and verify
+    // `touch_and_entry_bytes` works pre-bootstrap and returns `None` after `clear()`.
+    let cold = DiskRenderCache::with_max_bytes(cache.inner.root.clone(), size_a + size_c);
+    assert_eq!(
+        cold.touch_and_entry_bytes(&req_a, &id_a, &settings),
+        Some(size_a)
+    );
+    assert_eq!(cold.clear_count(), 0);
+    cold.clear().unwrap();
+    assert_eq!(cold.clear_count(), 1);
+    assert_eq!(cold.touch_and_entry_bytes(&req_a, &id_a, &settings), None);
+}
+
+#[test]
+fn disk_cache_normalizes_float_and_16bit_thumbnails_for_png() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = DiskRenderCache::new(directory.path().join("cache"));
+    let settings = PhotographicSettings::default();
+    let variants: &[(&str, DynamicImage)] = &[
+        (
+            "rgb32f.exr",
+            DynamicImage::ImageRgb32F(ImageBuffer::from_pixel(4, 4, image::Rgb([0.5, 0.25, 1.0]))),
+        ),
+        (
+            "rgba32f.exr",
+            DynamicImage::ImageRgba32F(ImageBuffer::from_pixel(
+                4,
+                4,
+                image::Rgba([0.5, 0.25, 1.0, 0.75]),
+            )),
+        ),
+        (
+            "luma16.tiff",
+            DynamicImage::ImageLuma16(ImageBuffer::from_pixel(4, 4, image::Luma([32_768]))),
+        ),
+        (
+            "rgba16.png",
+            DynamicImage::ImageRgba16(ImageBuffer::from_pixel(
+                4,
+                4,
+                image::Rgba([1000, 2000, 3000, 65_535]),
+            )),
+        ),
+    ];
+    for (name, img) in variants {
+        let req = RenderRequest::new(
+            PathBuf::from(format!("/photos/{name}")),
+            RenderVariant::Thumbnail { width: 128 },
+        );
+        let id = SourceIdentity {
+            length: 512,
+            modified_seconds: 0,
+            modified_nanos: 42,
+        };
+        let rendered = RenderedImage {
+            image: img.clone(),
+            metadata: RenderMetadata {
+                source_pipeline: crate::rendering::SourcePipeline::Standard,
+                photographic: None,
+                source_dimensions: (4, 4),
+                output_dimensions: (4, 4),
+                variant: RenderVariant::Thumbnail { width: 128 },
+                orientation_applied: None,
+                face_transform: None,
+                develop: None,
+            },
+        };
+        cache
+            .store(&req, &id, &settings, &rendered)
+            .unwrap_or_else(|e| panic!("failed to store PNG thumbnail for {name}: {e}"));
+        let loaded = cache
+            .load(&req, &id, &settings)
+            .unwrap()
+            .expect("stored PNG thumbnail must reload cleanly");
+        assert_eq!((loaded.image.width(), loaded.image.height()), (4, 4));
+    }
+}

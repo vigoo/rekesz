@@ -7,6 +7,7 @@
 
 pub mod album_move;
 pub mod develop;
+pub mod ensure_thumbnails;
 pub mod grid;
 pub mod import;
 pub mod library;
@@ -32,6 +33,7 @@ pub const TRIAGE_SCOPE: DemandScopeId = DemandScopeId(10);
 pub const IMPORT_IDLE_SCOPE: DemandScopeId = DemandScopeId(11);
 pub const STORY_PICKER_SCOPE: DemandScopeId = DemandScopeId(12);
 pub const STORY_STRIP_SCOPE: DemandScopeId = DemandScopeId(13);
+pub const ENSURE_THUMBNAILS_SCOPE: DemandScopeId = DemandScopeId(14);
 
 pub const ACTIVITY_DOCK_HEIGHT: f32 = 27.0;
 pub const ACTIVITY_DRAWER_BOTTOM_OFFSET: f32 = 30.0;
@@ -39,6 +41,7 @@ pub const ACTIVITY_DRAWER_HEIGHT: f32 = 368.0;
 
 pub use album_move::*;
 pub use develop::*;
+pub use ensure_thumbnails::*;
 pub use grid::*;
 pub use import::*;
 pub use library::*;

@@ -1506,3 +1506,248 @@ fn dropping_scheduler_while_worker_finishes_does_not_reblock_maintenance_admissi
         "worker exit during scheduler shutdown must never re-block MaintenanceAdmission"
     );
 }
+
+#[test]
+fn add_to_scope_keeps_running_straggler_while_feeding_new_sliding_window_jobs() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (slow_started_tx, slow_started_rx) = mpsc::channel();
+    let exec_gate = Arc::clone(&gate);
+    // 3 workers: worker 0 is foreground-only, workers 1 & 2 serve Speculative jobs.
+    let scheduler = RenderScheduler::new(
+        3,
+        Arc::new(move |job, _, cancelled| {
+            if job.path.as_os_str() == "slow" {
+                let _ = slow_started_tx.send(());
+                let (lock, wake) = &*exec_gate;
+                let mut open = lock.lock().unwrap();
+                while !*open && !cancelled.load(Ordering::Acquire) {
+                    let (next, _) = wake.wait_timeout(open, Duration::from_millis(10)).unwrap();
+                    open = next;
+                }
+            }
+            error_result("done")
+        }),
+    );
+
+    let scope = DemandScopeId(14);
+    let mut initial = scheduler.add_to_scope(
+        scope,
+        vec![
+            demand(key("slow"), JobPriority::speculative(0)),
+            demand(key("fast-1"), JobPriority::speculative(-1)),
+        ],
+    );
+    let fast1_sub = initial.pop().unwrap();
+    let slow_sub = initial.pop().unwrap();
+
+    slow_started_rx
+        .recv_timeout(scaled_budget(Duration::from_secs(2)))
+        .unwrap();
+    assert!(matches!(
+        block_on(fast1_sub.receiver).unwrap(),
+        JobCompletion::Finished(_)
+    ));
+
+    // Refill the sliding window while `slow` is still running: `fast-2` must
+    // execute on the free worker without cancelling or disturbing `slow`.
+    let mut refill = scheduler.add_to_scope(
+        scope,
+        vec![demand(key("fast-2"), JobPriority::speculative(-2))],
+    );
+    let fast2_sub = refill.pop().unwrap();
+    assert!(matches!(
+        block_on(fast2_sub.receiver).unwrap(),
+        JobCompletion::Finished(_)
+    ));
+
+    // Release the straggler and confirm it still completes cleanly.
+    {
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    assert!(matches!(
+        block_on(slow_sub.receiver).unwrap(),
+        JobCompletion::Finished(_)
+    ));
+}
+
+#[test]
+fn add_to_scope_merges_duplicates_and_resets_stale_queued_promotion() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (blocker_started_tx, blocker_started_rx) = mpsc::channel();
+    let observed = Arc::new(Mutex::new(
+        Vec::<(PathBuf, JobPriority, TaskPriority)>::new(),
+    ));
+    let exec_gate = Arc::clone(&gate);
+    let exec_observed = Arc::clone(&observed);
+    let scheduler = RenderScheduler::new_with_promotion_and_probe(
+        1,
+        ResourceBroker::new(1, 1, 1),
+        Arc::new(move |job, priority, promotion, cancelled| {
+            if job.path.as_os_str() == "blocker" {
+                let _ = blocker_started_tx.send(());
+                let (lock, wake) = &*exec_gate;
+                let mut open = lock.lock().unwrap();
+                while !*open && !cancelled.load(Ordering::Acquire) {
+                    let (next, _) = wake.wait_timeout(open, Duration::from_millis(10)).unwrap();
+                    open = next;
+                }
+            } else {
+                exec_observed
+                    .lock()
+                    .unwrap()
+                    .push((job.path.clone(), priority, promotion.get()));
+            }
+            error_result("done")
+        }),
+        Arc::new(|_| false),
+    );
+
+    // Occupy the single worker so subsequent jobs stay Queued.
+    let _blocker = scheduler.replace_scope(
+        DemandScopeId(1),
+        vec![demand(key("blocker"), JobPriority::INTERACTIVE)],
+    );
+    blocker_started_rx
+        .recv_timeout(scaled_budget(Duration::from_secs(2)))
+        .unwrap();
+
+    // 1. Duplicate keys in one `add_to_scope` call keep max priority, and a
+    //    subsequent lower-priority `add_to_scope` on the same scope must NOT
+    //    downgrade the queued job's priority.
+    let scope_a = DemandScopeId(20);
+    let subs_a1 = scheduler.add_to_scope(
+        scope_a,
+        vec![
+            demand(key("merged"), JobPriority::visible(0)),
+            demand(key("merged"), JobPriority::speculative(0)),
+        ],
+    );
+    assert_eq!(subs_a1.len(), 1);
+    let _subs_a2 = scheduler.add_to_scope(
+        scope_a,
+        vec![demand(key("merged"), JobPriority::speculative(0))],
+    );
+
+    // 2. A queued Speculative job temporarily gets a Visible demand from a
+    //    foreground scope, which is then cleared BEFORE dispatch. When it
+    //    finally starts as Speculative, its PromotionCell must NOT stay stuck
+    //    at `TaskPriority::Visible`.
+    let _spec_sub = scheduler.add_to_scope(
+        DemandScopeId(21),
+        vec![demand(key("demoted"), JobPriority::speculative(0))],
+    );
+    let _vis_sub = scheduler.replace_scope(
+        DemandScopeId(22),
+        vec![demand(key("demoted"), JobPriority::visible(0))],
+    );
+    scheduler.clear_scope(DemandScopeId(22));
+
+    // Release the blocker so both queued jobs execute.
+    {
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while observed.lock().unwrap().len() < 2 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+
+    let entries = observed.lock().unwrap().clone();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, PathBuf::from("merged"));
+    assert_eq!(entries[0].1.class, PriorityClass::Visible);
+    assert_eq!(entries[0].2, TaskPriority::Visible);
+    assert_eq!(entries[1].0, PathBuf::from("demoted"));
+    assert_eq!(entries[1].1.class, PriorityClass::Speculative);
+    assert_eq!(
+        entries[1].2,
+        TaskPriority::Speculative,
+        "stale queued promotion must not leak into PromotionCell after demotion"
+    );
+}
+
+#[test]
+fn set_parallelism_grows_and_shrinks_workers_live_without_dropping_inflight_jobs() {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let exec_gate = Arc::clone(&gate);
+    let exec_active = Arc::clone(&active);
+    let exec_peak = Arc::clone(&peak);
+
+    let scheduler = RenderScheduler::new(
+        1,
+        Arc::new(move |job, _, cancelled| {
+            let now = exec_active.fetch_add(1, Ordering::SeqCst) + 1;
+            exec_peak.fetch_max(now, Ordering::SeqCst);
+            if job.path.as_os_str() != "after-shrink-spec" {
+                let (lock, wake) = &*exec_gate;
+                let mut open = lock.lock().unwrap();
+                while !*open && !cancelled.load(Ordering::Acquire) {
+                    let (next, _) = wake.wait_timeout(open, Duration::from_millis(10)).unwrap();
+                    open = next;
+                }
+            }
+            exec_active.fetch_sub(1, Ordering::SeqCst);
+            error_result("done")
+        }),
+    );
+    assert_eq!(scheduler.parallelism(), 1);
+
+    let subs = scheduler.replace_scope(
+        DemandScopeId(30),
+        vec![
+            demand(key("job-1"), JobPriority::visible(0)),
+            demand(key("job-2"), JobPriority::visible(-1)),
+            demand(key("job-3"), JobPriority::visible(-2)),
+        ],
+    );
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while active.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+
+    // Growing live from 1 -> 4 immediately wakes new workers and runs all 3 concurrently.
+    scheduler.set_parallelism(4);
+    assert_eq!(scheduler.parallelism(), 4);
+    let deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 3);
+    assert_eq!(peak.load(Ordering::SeqCst), 3);
+
+    // Shrinking live from 4 -> 1 while all 3 jobs are in flight must let all 3
+    // complete cleanly (no cancellation) and allow worker 0 to resume serving
+    // speculative jobs once back at 1 worker.
+    scheduler.set_parallelism(1);
+    assert_eq!(scheduler.parallelism(), 1);
+    {
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    for sub in subs {
+        assert!(matches!(
+            block_on(sub.receiver).unwrap(),
+            JobCompletion::Finished(_)
+        ));
+    }
+
+    let mut after = scheduler.replace_scope(
+        DemandScopeId(31),
+        vec![demand(
+            key("after-shrink-spec"),
+            JobPriority::speculative(0),
+        )],
+    );
+    let after_sub = after.pop().unwrap();
+    assert!(matches!(
+        block_on(after_sub.receiver).unwrap(),
+        JobCompletion::Finished(_)
+    ));
+}

@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    io::Read,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -11,27 +13,86 @@ use crate::rendering::{
     decoded::{DecodedRaw, DecodedSource, DngMetadata},
 };
 
+const MAX_BUFFERED_RAW_BYTES: u64 = 128 * 1024 * 1024;
+const RAW_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const MIN_RAW_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Reads a RAW file sequentially into memory outside `shared_compute_pool()`
+/// (with cancellation checks every chunk and `EINTR` retries) so disk I/O is
+/// gated by `ResourceKind::DiskIo` instead of parking Rayon compute workers in
+/// `mmap(MAP_POPULATE)`. Falls back to `RawSource::new` if the file exceeds
+/// `max_bytes` (including while growing concurrently).
+pub(super) fn read_raw_source(
+    path: &Path,
+    max_bytes: u64,
+    cancelled: &AtomicBool,
+) -> image::ImageResult<rawler::rawsource::RawSource> {
+    use rawler::rawsource::RawSource;
+
+    super::check_cancelled(cancelled)?;
+    let limit = max_bytes.min(MAX_BUFFERED_RAW_BYTES);
+    let mut file = File::open(path).map_err(|error| decoding_error(error.to_string()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| decoding_error(error.to_string()))?
+        .len();
+    if limit == 0 || file_len > limit {
+        drop(file);
+        return RawSource::new(path).map_err(|error| decoding_error(error.to_string()));
+    }
+    let capacity = usize::try_from(file_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let chunk_len = capacity.clamp(MIN_RAW_READ_CHUNK_BYTES, RAW_READ_CHUNK_BYTES);
+    let mut chunk = vec![0_u8; chunk_len];
+    loop {
+        super::check_cancelled(cancelled)?;
+        let read = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(decoding_error(error.to_string())),
+        };
+        if read == 0 {
+            break;
+        }
+        if (bytes.len() as u64).saturating_add(read as u64) > limit {
+            // File grew past the preload cap (or is a special file); drop heap
+            // buffer and fall back to mmap.
+            drop(bytes);
+            drop(file);
+            return RawSource::new(path).map_err(|error| decoding_error(error.to_string()));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    Ok(RawSource::new_from_shared_vec(Arc::new(bytes)).with_path(canonical))
+}
+
 pub(super) fn decode(
     path: &Path,
+    preloaded: Option<rawler::rawsource::RawSource>,
     cancelled: &Arc<AtomicBool>,
     analysis_memory_budget: Option<usize>,
 ) -> image::ImageResult<DecodedSource> {
     if let Some(budget) = analysis_memory_budget {
-        return decode_raw_for_analysis(path, cancelled, budget).map_err(decoding_error);
+        return decode_raw_for_analysis(path, preloaded, cancelled, budget).map_err(decoding_error);
     }
-    decode_raw(path, cancelled, None)
+    decode_raw(path, preloaded, cancelled, None)
         .map(DecodedSource::raw)
         .map_err(decoding_error)
 }
 
 fn decode_raw_for_analysis(
     path: &Path,
+    preloaded: Option<rawler::rawsource::RawSource>,
     cancelled: &Arc<AtomicBool>,
     budget: usize,
 ) -> Result<DecodedSource, String> {
     use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
 
-    let source = RawSource::new(path).map_err(|error| error.to_string())?;
+    let source = match preloaded {
+        Some(source) => source,
+        None => RawSource::new(path).map_err(|error| error.to_string())?,
+    };
     check_cancelled(cancelled)?;
     let decoder = rawler::global_loader()
         .get_decoder(&source)
@@ -157,12 +218,16 @@ fn try_usable_raw_preview(
 
 fn decode_raw(
     path: &Path,
+    preloaded: Option<rawler::rawsource::RawSource>,
     cancelled: &Arc<AtomicBool>,
     analysis_memory_budget: Option<usize>,
 ) -> Result<DecodedRaw, String> {
     use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
 
-    let source = RawSource::new(path).map_err(|error| error.to_string())?;
+    let source = match preloaded {
+        Some(source) => source,
+        None => RawSource::new(path).map_err(|error| error.to_string())?,
+    };
     check_cancelled(cancelled)?;
     let decoder = rawler::global_loader()
         .get_decoder(&source)

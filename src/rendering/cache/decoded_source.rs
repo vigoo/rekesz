@@ -84,6 +84,60 @@ impl DecodedSourceCache {
         state.evict_excess(None);
     }
 
+    /// Returns a ready cached decoded source if present, or waits if another
+    /// render is currently `Loading` the exact same key (coalescing duplicate
+    /// RAW decodes without inserting a new entry on a cold miss).
+    pub(crate) fn get_or_wait_ready(
+        &self,
+        key: &DecodedSourceKey,
+        cancelled: &AtomicBool,
+    ) -> image::ImageResult<Option<Arc<DecodedSource>>> {
+        loop {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.entries.get(key) {
+                Some(DecodedSourceEntry::Ready(source)) => {
+                    let source = source.clone();
+                    state.touch(key.clone());
+                    drop(state);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(source));
+                }
+                Some(DecodedSourceEntry::Loading) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(cancelled_image_error());
+                    }
+                    drop(
+                        self.wake
+                            .wait_timeout(state, std::time::Duration::from_millis(20))
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    );
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Inserts a freshly decoded source if no entry exists for `key` (used when
+    /// a speculative thumbnail was promoted to foreground while decoding).
+    pub(crate) fn insert_ready(&self, key: DecodedSourceKey, source: Arc<DecodedSource>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.entries.contains_key(&key) {
+            state
+                .entries
+                .insert(key.clone(), DecodedSourceEntry::Ready(source));
+            state.touch(key.clone());
+            state.evict_excess(Some(&key));
+            drop(state);
+            self.wake.notify_all();
+        }
+    }
+
     pub(crate) fn get_or_decode(
         &self,
         key: DecodedSourceKey,

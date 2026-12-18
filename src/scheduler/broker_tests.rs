@@ -976,3 +976,77 @@ fn thread_and_pool_spawns_stay_within_audited_allowlist() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn reconfigure_parallelism_grows_and_shrinks_live_without_deadlocking_waiters() {
+    let broker = ResourceBroker::for_parallelism(2, 1);
+    let cancel = AtomicBool::new(false);
+
+    // Hold the single RAW slot so a second RAW waiter blocks.
+    let raw_hold = broker
+        .acquire(ResourceKind::RawDecode, TaskPriority::Visible, &cancel)
+        .expect("initial RAW permit");
+    let broker_waiter = broker.clone();
+    let (raw_admitted_tx, raw_admitted_rx) = mpsc::channel();
+    let raw_waiter = thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let permit = broker_waiter
+            .acquire(ResourceKind::RawDecode, TaskPriority::Visible, &cancel)
+            .expect("RAW waiter admitted after live growth");
+        let _ = raw_admitted_tx.send(());
+        permit
+    });
+    let wait_deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while broker.snapshot().raw_decode.waiters == 0 && Instant::now() < wait_deadline {
+        thread::yield_now();
+    }
+    assert_eq!(broker.snapshot().raw_decode.waiters, 1);
+
+    // Growing capacity live wakes and admits the blocked RAW waiter immediately.
+    broker.reconfigure_parallelism(8, 4);
+    let snap = broker.snapshot();
+    assert_eq!(snap.cpu.capacity, 8);
+    assert_eq!(snap.raw_decode.capacity, 4);
+    assert_eq!(snap.disk_io.capacity, 6);
+    raw_admitted_rx
+        .recv_timeout(scaled_budget(Duration::from_secs(2)))
+        .expect("blocked RAW waiter must be admitted immediately on live growth");
+    drop(raw_hold);
+    let raw_waiter_permit = raw_waiter.join().unwrap();
+    drop(raw_waiter_permit);
+
+    // Hold 4 CPU permits, then shrink capacity to 2 while a 3-unit waiter is
+    // queued. Once the 4 permits drain, the 3-unit waiter must clamp to the
+    // live capacity (2) and succeed instead of deadlocking.
+    let cpu_permits: Vec<_> = (0..4)
+        .map(|_| {
+            broker
+                .acquire(ResourceKind::Cpu, TaskPriority::Visible, &cancel)
+                .expect("CPU permit")
+        })
+        .collect();
+    broker.reconfigure_parallelism(2, 1);
+    assert_eq!(broker.snapshot().cpu.capacity, 2);
+    assert_eq!(broker.snapshot().cpu.active, 4);
+
+    let broker_multi = broker.clone();
+    let (multi_tx, multi_rx) = mpsc::channel();
+    let multi_waiter = thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let permit = broker_multi
+            .acquire_units(ResourceKind::Cpu, 3, TaskPriority::Interactive, &cancel)
+            .expect("multi-unit waiter must clamp to live capacity");
+        let _ = multi_tx.send(());
+        drop(permit);
+    });
+    let wait_deadline = Instant::now() + scaled_budget(Duration::from_secs(2));
+    while broker.snapshot().cpu.waiters == 0 && Instant::now() < wait_deadline {
+        thread::yield_now();
+    }
+    drop(cpu_permits);
+    multi_rx
+        .recv_timeout(scaled_budget(Duration::from_secs(2)))
+        .expect("multi-unit waiter must not deadlock after live capacity shrink");
+    multi_waiter.join().unwrap();
+    assert_eq!(broker.snapshot().cpu.active, 0);
+}

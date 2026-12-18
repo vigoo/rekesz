@@ -32,14 +32,16 @@ use rekesz::{
     },
     config::{self, AppSettings, Config, OnlineMapPermission},
     controller::{
-        self, DEFAULT_THUMBNAIL_WIDTH, DirectoryViewMode, GRID_SCOPE, GridSelectionMode,
-        HIDDEN_NODE, IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE,
-        ImageSelection, ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE,
-        PeopleDecision, PeopleFaceKey, PreviewAction, PreviewViewport, STORY_PICKER_SCOPE,
-        STORY_STRIP_SCOPE, StoriesIndexState, StoryStudioState, StudioViewMode,
-        ThumbnailTooltipData, TriageQueueSource, WorkProgress, ZoomLevel, auto_selection_name,
-        format_bytes, format_tooltip_capture_time, format_tooltip_format,
-        format_tooltip_resolution, has_develop_recipe, path_display_name, photo_count_label,
+        self, BatchVerificationOutcome, CacheCapacityAssessment, DEFAULT_THUMBNAIL_WIDTH,
+        DirectoryViewMode, ENSURE_THUMBNAILS_BATCH_SIZE, ENSURE_THUMBNAILS_SCOPE,
+        EnsureThumbnailTarget, EnsureThumbnailsPlan, GRID_SCOPE, GridSelectionMode, HIDDEN_NODE,
+        IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE, ImageSelection,
+        ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE, PeopleDecision,
+        PeopleFaceKey, PreviewAction, PreviewViewport, STORY_PICKER_SCOPE, STORY_STRIP_SCOPE,
+        StoriesIndexState, StoryStudioState, StudioViewMode, ThumbnailTooltipData,
+        TriageQueueSource, WorkProgress, ZoomLevel, auto_selection_name, format_bytes,
+        format_tooltip_capture_time, format_tooltip_format, format_tooltip_resolution,
+        has_develop_recipe, path_display_name, photo_count_label, thumbnail_count_label,
         thumbnail_display_path_for, zoom_map_camera,
     },
     discovery::{
@@ -57,7 +59,7 @@ use rekesz::{
     rendering::{RenderIdentity, RenderVariant},
     scheduler::{
         ForegroundActivity, JobCompletion, JobDemand, JobKey, JobPriority, MaintenanceAdmission,
-        PriorityClass, RenderScheduler, ResourceBroker, ResourceKind, Subscription, TaskPriority,
+        RenderScheduler, ResourceBroker, ResourceKind, Subscription, TaskGuard, TaskPriority,
         TrackedTaskKind, TrackedTaskStatus,
     },
     sources::{
@@ -385,6 +387,52 @@ struct PendingTreeTarget {
     open_dir: bool,
 }
 
+struct EnsureThumbnailsScanState {
+    root_dir: PathBuf,
+    folder_name: String,
+    cancelled: Arc<AtomicBool>,
+    task_guard: TaskGuard,
+    work_id: u64,
+}
+
+impl Drop for EnsureThumbnailsScanState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct EnsureThumbnailsJobState {
+    seq: u64,
+    root_dir: PathBuf,
+    folder_name: String,
+    variant: RenderVariant,
+    total_images: usize,
+    total_missing: usize,
+    completed_missing: usize,
+    failed_count: usize,
+    measured_count: usize,
+    measured_bytes: u64,
+    initial_evictions: u64,
+    initial_clears: u64,
+    next_rank: i32,
+    verified_targets: Vec<EnsureThumbnailTarget>,
+    pending_targets: VecDeque<EnsureThumbnailTarget>,
+    in_flight_keys: HashSet<JobKey>,
+    unverified_succeeded: Vec<EnsureThumbnailTarget>,
+    verification_in_flight: bool,
+    final_verified: bool,
+    retried_keys: HashSet<(PathBuf, RenderVariant, RenderIdentity)>,
+    cancelled: Arc<AtomicBool>,
+    task_guard: TaskGuard,
+    work_id: u64,
+}
+
+impl Drop for EnsureThumbnailsJobState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 pub struct AppWindow {
     // Domain & async state
     settings: AppSettings,
@@ -444,6 +492,9 @@ pub struct AppWindow {
     viewer_draw_face_rect: Option<[f32; 4]>,
     maintenance_pause_guard: Option<ForegroundActivity>,
     active_export_status: Option<String>,
+    ensure_thumbnails_seq: u64,
+    ensure_thumbnails_scan: Option<EnsureThumbnailsScanState>,
+    ensure_thumbnails_job: Option<EnsureThumbnailsJobState>,
     map_state: MapViewState,
     people_state: PeopleViewState,
     people_a11y_enabled: bool,
@@ -532,6 +583,7 @@ pub struct AppWindow {
     ctx_toggle_hide: Child<MenuItem>,
     #[allow(dead_code)]
     ctx_sep_2: Child<SeparatorMenuItem>,
+    ctx_ensure_thumbnails: Child<MenuItem>,
     ctx_export: Child<MenuItem>,
     ctx_draft_story: Child<MenuItem>,
     tree_context_menu: Child<PopupMenu>,
@@ -756,8 +808,30 @@ pub enum AppMessage {
     CtxRename,
     CtxMoveTo,
     CtxToggleHide,
+    CtxEnsureThumbnails,
     CtxExport,
     CtxDraftStory,
+    EnsureThumbnailsProgress {
+        seq: u64,
+        label: String,
+    },
+    EnsureThumbnailsPlanned {
+        seq: u64,
+        result: Result<EnsureThumbnailsPlan, String>,
+    },
+    EnsureThumbnailItemFinished {
+        seq: u64,
+        key: JobKey,
+        target: EnsureThumbnailTarget,
+        succeeded: bool,
+        cancelled: bool,
+    },
+    EnsureThumbnailsBatchVerified {
+        seq: u64,
+        batch_targets: Vec<EnsureThumbnailTarget>,
+        is_final: bool,
+        outcome: BatchVerificationOutcome,
+    },
 
     // Grid banner & selections bar actions
     GridBannerAction,
@@ -2883,6 +2957,7 @@ impl AppWindow {
     }
 
     fn start_album_move(&mut self, album: PathBuf, new_parent: PathBuf) -> Result<()> {
+        self.cancel_ensure_thumbnails();
         let album_name = path_display_name(&album);
         self.album_move_in_flight = true;
         self.tree_lookup.borrow_mut().move_in_flight = true;
@@ -2919,6 +2994,7 @@ impl AppWindow {
         if let AlbumRenameResult::Renamed(new_name) =
             AlbumRenameDialog::run_until_event(init).await?
         {
+            self.cancel_ensure_thumbnails();
             let album_name = path_display_name(&album);
             self.album_move_in_flight = true;
             self.tree_lookup.borrow_mut().move_in_flight = true;
@@ -3220,16 +3296,31 @@ impl AppWindow {
     }
 
     async fn launch_settings_dialog(&mut self) -> Result<bool> {
+        self.launch_settings_dialog_with(None, None).await
+    }
+
+    async fn launch_settings_dialog_with(
+        &mut self,
+        initial_category: Option<&'static str>,
+        notice: Option<String>,
+    ) -> Result<bool> {
         let init = SettingsDialogInit {
             owner: self.window.as_window(),
             settings: self.settings.clone(),
-            initial_category: None,
+            initial_category,
+            notice,
         };
         if let SettingsDialogResult::Saved(boxed) = SettingsDialog::run_until_event(init).await? {
             let new_settings = *boxed;
             let root_changed = new_settings.root != self.settings.root;
+            let cache_root_changed = new_settings.cache_root != self.settings.cache_root;
+            let parallelism_changed = new_settings.job_parallelism != self.settings.job_parallelism
+                || new_settings.raw_parallelism != self.settings.raw_parallelism;
             let root_or_pair_changed =
                 root_changed || new_settings.pair_preference != self.settings.pair_preference;
+            if root_or_pair_changed || cache_root_changed {
+                self.cancel_ensure_thumbnails();
+            }
             if root_changed {
                 if let Some(cancel) = self.story_build_cancel.take() {
                     cancel.store(true, Ordering::Release);
@@ -3281,8 +3372,43 @@ impl AppWindow {
                 .set_capacity(new_settings.image_cache_size.saturating_mul(16).max(64));
             self.render_pipeline
                 .set_source_cache_capacity(new_settings.image_cache_size.clamp(4, 32));
+            if !cache_root_changed
+                && self
+                    .render_pipeline
+                    .set_disk_cache_max_bytes(new_settings.render_cache_bytes)
+            {
+                let renderer = self.render_pipeline.clone();
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _task = broker.track_task(
+                        TrackedTaskKind::EnsureThumbnails,
+                        "Trimming render disk cache…",
+                        TaskPriority::Speculative,
+                        TrackedTaskStatus::Running,
+                        Some(cancel.clone()),
+                    );
+                    if let Some(_io) =
+                        broker.acquire(ResourceKind::DiskIo, TaskPriority::Speculative, &cancel)
+                    {
+                        let _ = renderer.prune_disk_cache();
+                    }
+                    AppMessage::Redraw
+                });
+            }
+            if parallelism_changed {
+                self.broker.reconfigure_parallelism(
+                    new_settings.job_parallelism.max(1),
+                    new_settings.raw_parallelism.max(1),
+                );
+                self.scheduler
+                    .set_parallelism(new_settings.job_parallelism.max(1));
+            }
             self.drain_evicted_textures();
             self.settings = new_settings;
+            if parallelism_changed {
+                let _ = self.top_up_ensure_thumbnails_window();
+            }
             if root_or_pair_changed {
                 self.reload_library_tree(None)?;
             }
@@ -3293,6 +3419,11 @@ impl AppWindow {
                 self.load_stories_index();
                 self.sync_stories_chrome()?;
                 self.update_header()?;
+            }
+            if cache_root_changed {
+                let _ = self.status_label.set_text(
+                    "Settings saved. Restart Rekesz for the new cache directory to take effect.",
+                );
             }
             return Ok(true);
         }
@@ -3307,6 +3438,319 @@ impl AppWindow {
             renderer: self.render_pipeline.clone(),
         };
         let _ = CacheStatsDialog::run_until_event(init).await?;
+        Ok(true)
+    }
+
+    fn cancel_ensure_thumbnails(&mut self) {
+        let had_active =
+            self.ensure_thumbnails_scan.is_some() || self.ensure_thumbnails_job.is_some();
+        self.ensure_thumbnails_seq = self.ensure_thumbnails_seq.wrapping_add(1);
+        if let Some(scan) = self.ensure_thumbnails_scan.take() {
+            scan.cancelled.store(true, Ordering::Release);
+            self.work.finish(scan.work_id);
+        }
+        if let Some(job) = self.ensure_thumbnails_job.take() {
+            job.cancelled.store(true, Ordering::Release);
+            self.work.finish(job.work_id);
+        }
+        self.scheduler.clear_scope(ENSURE_THUMBNAILS_SCOPE);
+        if had_active {
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
+    }
+
+    fn start_ensure_thumbnails(&mut self, dir: PathBuf) {
+        self.cancel_ensure_thumbnails();
+        let seq = self.ensure_thumbnails_seq;
+        let folder_name = path_display_name(&dir);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let label = format!("Checking thumbnails for “{folder_name}”…");
+        let task_guard = self.broker.track_task(
+            TrackedTaskKind::EnsureThumbnails,
+            label.clone(),
+            TaskPriority::Speculative,
+            TrackedTaskStatus::Running,
+            Some(cancel.clone()),
+        );
+        let work_id = self.work.start(label.clone());
+        let _ = self.status_label.set_text(&label);
+
+        let scanner = self.directory_scanner.clone();
+        let renderer = self.render_pipeline.clone();
+        let library_root = self.settings.root.clone();
+        let root_dir = dir.clone();
+        let pair_preference = self.settings.pair_preference.into();
+        let hidden_subtrees = self.hidden_subtrees.clone();
+        let developed = self.developed;
+        let recipes = self.recipes.clone();
+        let variant = self.grid_thumbnail_variant();
+        let cancel_bg = cancel.clone();
+        let tx = self.async_bridge.sender();
+        let progress_tx = tx.clone();
+
+        self.ensure_thumbnails_scan = Some(EnsureThumbnailsScanState {
+            root_dir: dir,
+            folder_name,
+            cancelled: cancel,
+            task_guard,
+            work_id,
+        });
+
+        spawn_blocking_msg(tx, move || {
+            let result = controller::plan_ensure_thumbnails(
+                &scanner,
+                &renderer,
+                &library_root,
+                root_dir,
+                pair_preference,
+                &hidden_subtrees,
+                developed,
+                recipes.as_ref(),
+                variant,
+                &cancel_bg,
+                |progress_label| {
+                    let _ = progress_tx.unbounded_send(AppMessage::EnsureThumbnailsProgress {
+                        seq,
+                        label: progress_label.to_owned(),
+                    });
+                },
+            )
+            .map_err(|err| err.to_string());
+            AppMessage::EnsureThumbnailsPlanned { seq, result }
+        });
+    }
+
+    fn ensure_thumbnails_window_size(&self) -> usize {
+        self.settings
+            .job_parallelism
+            .max(1)
+            .saturating_mul(4)
+            .max(ENSURE_THUMBNAILS_BATCH_SIZE)
+    }
+
+    /// Keeps `ENSURE_THUMBNAILS_SCOPE` continuously filled up to the sliding
+    /// window size so slow straggler RAW decodes never leave other render
+    /// workers idle.
+    fn top_up_ensure_thumbnails_window(&mut self) -> Result<()> {
+        let window_size = self.ensure_thumbnails_window_size();
+        let Some(job) = self.ensure_thumbnails_job.as_mut() else {
+            return Ok(());
+        };
+        if job.cancelled.load(Ordering::Acquire) {
+            self.cancel_ensure_thumbnails();
+            self.status_label.set_text("Thumbnail caching cancelled.")?;
+            return Ok(());
+        }
+
+        let mut target_by_key: HashMap<JobKey, EnsureThumbnailTarget> = HashMap::new();
+        let mut demands = Vec::new();
+        while job.in_flight_keys.len() < window_size {
+            let Some(target) = job.pending_targets.pop_front() else {
+                break;
+            };
+            let key = JobKey {
+                path: target.display_path.clone(),
+                variant: target.variant,
+                render_identity: target.render_identity,
+                recipe: target.recipe.clone(),
+            };
+            if !job.in_flight_keys.insert(key.clone()) {
+                continue;
+            }
+            let rank = job.next_rank;
+            job.next_rank = job.next_rank.saturating_sub(1);
+            target_by_key.insert(key.clone(), target);
+            demands.push(JobDemand {
+                key,
+                priority: JobPriority::speculative(rank),
+                subscribe: true,
+            });
+        }
+
+        if !demands.is_empty() {
+            let seq = job.seq;
+            let label = format!(
+                "Ensuring thumbnails for “{}” ({}/{})…",
+                job.folder_name, job.completed_missing, job.total_missing
+            );
+            job.task_guard.set_label(label.clone());
+            self.work.activities.insert(job.work_id, label.clone());
+            let _ = self.status_label.set_text(&label);
+
+            let subs = self
+                .scheduler
+                .add_to_scope(ENSURE_THUMBNAILS_SCOPE, demands);
+            let tx = self.async_bridge.sender();
+            for sub in subs {
+                let key = sub.key;
+                let Some(target) = target_by_key.remove(&key) else {
+                    continue;
+                };
+                let tx = tx.clone();
+                compio::runtime::spawn(async move {
+                    let (succeeded, cancelled) = match sub.receiver.await {
+                        Ok(JobCompletion::Finished(PreviewState::Loaded(_))) => (true, false),
+                        Ok(JobCompletion::Finished(_)) => (false, false),
+                        Ok(JobCompletion::Cancelled) | Err(_) => (false, true),
+                    };
+                    let _ = tx.unbounded_send(AppMessage::EnsureThumbnailItemFinished {
+                        seq,
+                        key,
+                        target,
+                        succeeded,
+                        cancelled,
+                    });
+                })
+                .detach();
+            }
+            // Drop any key that did not yield a subscription so `in_flight_keys`
+            // never leaks an unresolvable entry.
+            for missing_key in target_by_key.into_keys() {
+                job.in_flight_keys.remove(&missing_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs periodic disk-cache verification concurrently in the background
+    /// (without draining or pausing render workers), and performs one final
+    /// complete audit once every queued thumbnail has finished rendering.
+    fn maybe_advance_ensure_thumbnails_verification(&mut self) -> Result<()> {
+        let Some(job) = self.ensure_thumbnails_job.as_mut() else {
+            return Ok(());
+        };
+        if job.cancelled.load(Ordering::Acquire) {
+            self.cancel_ensure_thumbnails();
+            self.status_label.set_text("Thumbnail caching cancelled.")?;
+            return Ok(());
+        }
+        if job.verification_in_flight {
+            return Ok(());
+        }
+
+        let all_rendered = job.in_flight_keys.is_empty() && job.pending_targets.is_empty();
+        if all_rendered && job.unverified_succeeded.is_empty() && job.final_verified {
+            let folder_name = job.folder_name.clone();
+            let total_images = job.total_images;
+            let failed_count = job.failed_count;
+            let work_id = job.work_id;
+            self.ensure_thumbnails_job = None;
+            self.scheduler.clear_scope(ENSURE_THUMBNAILS_SCOPE);
+            self.work.finish(work_id);
+            let summary = if failed_count == 0 {
+                format!(
+                    "Ensured all {} for “{folder_name}”.",
+                    thumbnail_count_label(total_images)
+                )
+            } else {
+                let succeeded = total_images.saturating_sub(failed_count);
+                format!(
+                    "Ensured {succeeded} of {} for “{folder_name}” ({failed_count} failed).",
+                    thumbnail_count_label(total_images)
+                )
+            };
+            self.status_label.set_text(summary)?;
+            return Ok(());
+        }
+
+        let should_verify =
+            all_rendered || job.unverified_succeeded.len() >= ENSURE_THUMBNAILS_BATCH_SIZE;
+        if !should_verify {
+            return Ok(());
+        }
+
+        let seq = job.seq;
+        let is_final = all_rendered;
+        let batch_targets = std::mem::take(&mut job.unverified_succeeded);
+        let sentinel_targets = if is_final {
+            job.verified_targets.clone()
+        } else {
+            job.verified_targets.iter().take(2).cloned().collect()
+        };
+        let renderer = self.render_pipeline.clone();
+        let variant = job.variant;
+        let total_live_images = job.total_images.saturating_sub(job.failed_count);
+        let prior_measured_count = job.measured_count;
+        let prior_measured_bytes = job.measured_bytes;
+        let initial_evictions = job.initial_evictions;
+        let initial_clears = job.initial_clears;
+        let cancel_bg = job.cancelled.clone();
+        job.verification_in_flight = true;
+
+        let tx = self.async_bridge.sender();
+        spawn_blocking_msg(tx, move || {
+            let outcome = controller::verify_ensured_thumbnails_batch(
+                &renderer,
+                variant,
+                total_live_images,
+                prior_measured_count,
+                prior_measured_bytes,
+                initial_evictions,
+                initial_clears,
+                &batch_targets,
+                &sentinel_targets,
+                is_final,
+                &cancel_bg,
+            );
+            AppMessage::EnsureThumbnailsBatchVerified {
+                seq,
+                batch_targets,
+                is_final,
+                outcome,
+            }
+        });
+        Ok(())
+    }
+
+    async fn handle_ensure_thumbnails_cache_too_small(
+        &mut self,
+        root_dir: PathBuf,
+        folder_name: String,
+        assessment: CacheCapacityAssessment,
+        evicted_during_run: bool,
+    ) -> Result<bool> {
+        let explanation = assessment.explanation(&folder_name, evicted_during_run);
+        self.status_label.set_text(format!(
+            "Render disk cache is too small for “{folder_name}” thumbnails."
+        ))?;
+        let previous_root = self.settings.root.clone();
+        let previous_cache_root = self.settings.cache_root.clone();
+        let previous_limit = self.settings.render_cache_bytes;
+        let saved = self
+            .launch_settings_dialog_with(Some("performance"), Some(explanation))
+            .await?;
+        if saved {
+            if self.settings.root != previous_root {
+                // Library root changed; do not resume against the old library's folder.
+                return Ok(true);
+            }
+            if self.settings.cache_root != previous_cache_root {
+                self.status_label.set_text(
+                    "Cache directory changed; restart Rekesz before ensuring thumbnails into the new cache.",
+                )?;
+                return Ok(true);
+            }
+            let fits_now = self.settings.render_cache_bytes > previous_limit
+                && self.settings.render_cache_bytes >= assessment.estimated_total_bytes;
+            if fits_now {
+                self.start_ensure_thumbnails(root_dir);
+            } else if evicted_during_run
+                && self.settings.render_cache_bytes >= assessment.estimated_total_bytes
+            {
+                self.status_label.set_text(format!(
+                    "Render disk cache limit ({}) was not increased above {} (recommended at least {} for “{folder_name}”).",
+                    config::format_render_cache_limit(self.settings.render_cache_bytes),
+                    config::format_render_cache_limit(previous_limit),
+                    config::format_render_cache_limit_ceil(assessment.recommended_min_bytes),
+                ))?;
+            } else {
+                self.status_label.set_text(format!(
+                    "Render disk cache limit ({}) is still too small for “{folder_name}” ({} needed).",
+                    controller::format_cache_size(self.settings.render_cache_bytes),
+                    controller::format_cache_size(assessment.estimated_total_bytes),
+                ))?;
+            }
+        }
         Ok(true)
     }
 
@@ -5253,6 +5697,7 @@ impl AppWindow {
     }
 
     fn flush_and_close_stories_for_quit(&mut self) {
+        self.cancel_ensure_thumbnails();
         if let Some(cancel) = self.story_build_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -6765,6 +7210,7 @@ impl AppWindow {
                 owner: self.window.as_window(),
                 settings: self.settings.clone(),
                 initial_category: Some("library"),
+                notice: None,
             },
             &dir.join("dialog-settings.png"),
         )
@@ -6775,6 +7221,7 @@ impl AppWindow {
                 owner: self.window.as_window(),
                 settings: self.settings.clone(),
                 initial_category: Some("performance"),
+                notice: None,
             },
             &dir.join("dialog-settings-performance.png"),
         )
@@ -6785,6 +7232,7 @@ impl AppWindow {
                 owner: self.window.as_window(),
                 settings: self.settings.clone(),
                 initial_category: Some("faces"),
+                notice: None,
             },
             &dir.join("dialog-settings-faces.png"),
         )
@@ -6995,39 +7443,48 @@ impl Component for AppWindow {
     async fn init(config: Self::Init<'_>, sender: &ComponentSender<Self>) -> Result<Self> {
         let settings = config.settings;
         let settings_path = config.settings_path;
-        let broker = ResourceBroker::new(
+        rekesz::scheduler::configure_shared_compute_pool(settings.job_parallelism.max(1));
+        let broker = ResourceBroker::for_parallelism(
             settings.job_parallelism.max(1),
             settings.raw_parallelism.max(1),
-            2,
         );
         let directory_scanner = DirectoryScanner::new(broker.clone());
+        let metadata_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .max(settings.job_parallelism);
         let metadata_loader = MetadataLoader::new(
             settings.cache_root.clone(),
-            settings.job_parallelism.max(1),
+            metadata_parallelism,
             broker.clone(),
         );
-        let render_pipeline = PreviewRenderer::with_broker(
+        let render_pipeline = PreviewRenderer::with_broker_and_disk_cache_limit(
             settings.cache_root.clone(),
             broker.clone(),
             settings.image_cache_size.clamp(4, 32),
+            settings.render_cache_bytes,
         );
         let pipeline_for_scheduler = render_pipeline.clone();
-        let scheduler = RenderScheduler::new(
+        let pipeline_for_probe = render_pipeline.clone();
+        let scheduler = RenderScheduler::new_with_promotion_and_probe(
             settings.job_parallelism.max(1),
-            Arc::new(move |job, priority, cancelled| {
-                pipeline_for_scheduler.render_with_recipe(
+            broker.clone(),
+            Arc::new(move |job, priority, promotion, cancelled| {
+                pipeline_for_scheduler.render_with_recipe_promotable(
                     rekesz::rendering::pipeline::RenderInvocation {
                         path: job.path.clone(),
                         variant: job.variant,
                         render_identity: job.render_identity,
                         recipe: job.recipe.as_deref(),
-                        priority: TaskPriority::from_interactive(
-                            priority.class >= PriorityClass::Interactive,
-                        ),
+                        priority: TaskPriority::from(priority.class),
                         durable_cache_write: true,
                     },
+                    Some(promotion),
                     cancelled,
                 )
+            }),
+            Arc::new(move |job| {
+                pipeline_for_probe.has_disk_cache(&job.path, job.variant, job.render_identity)
             }),
         );
         let maintenance_admission = MaintenanceAdmission::new();
@@ -7534,6 +7991,9 @@ impl Component for AppWindow {
                 text: "Hide Folder",
             },
             ctx_sep_2: SeparatorMenuItem = (&tree_context_menu),
+            ctx_ensure_thumbnails: MenuItem = (&tree_context_menu) => {
+                text: "Ensure Thumbnails",
+            },
             ctx_export: MenuItem = (&tree_context_menu) => {
                 text: "Export…",
             },
@@ -7843,6 +8303,9 @@ impl Component for AppWindow {
             viewer_draw_face_rect: None,
             maintenance_pause_guard: None,
             active_export_status: None,
+            ensure_thumbnails_seq: 0,
+            ensure_thumbnails_scan: None,
+            ensure_thumbnails_job: None,
             map_state: MapViewState::default(),
             people_state: PeopleViewState::default(),
             people_a11y_enabled: false,
@@ -7921,6 +8384,7 @@ impl Component for AppWindow {
             ctx_move_to,
             ctx_toggle_hide,
             ctx_sep_2,
+            ctx_ensure_thumbnails,
             ctx_export,
             ctx_draft_story,
             tree_context_menu,
@@ -8427,6 +8891,9 @@ impl Component for AppWindow {
                 self.ctx_toggle_hide => {
                     MenuItemEvent::Click => AppMessage::CtxToggleHide,
                 },
+                self.ctx_ensure_thumbnails => {
+                    MenuItemEvent::Click => AppMessage::CtxEnsureThumbnails,
+                },
                 self.ctx_export => {
                     MenuItemEvent::Click => AppMessage::CtxExport,
                 },
@@ -8556,6 +9023,7 @@ impl Component for AppWindow {
             self.ctx_rename,
             self.ctx_move_to,
             self.ctx_toggle_hide,
+            self.ctx_ensure_thumbnails,
             self.ctx_export,
             self.ctx_draft_story,
             self.grid_context_menu,
@@ -8707,7 +9175,10 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::ScaleFactorChanged(sf) => {
-                self.scale_factor = sf;
+                if (self.scale_factor - sf).abs() > f64::EPSILON {
+                    self.scale_factor = sf;
+                    self.cancel_ensure_thumbnails();
+                }
                 Ok(true)
             }
             AppMessage::MenuEvent(ev) => match ev {
@@ -8720,6 +9191,7 @@ impl Component for AppWindow {
                 }
                 RekeszMenuEvent::ToggleDeveloped => {
                     self.developed = !self.developed;
+                    self.cancel_ensure_thumbnails();
                     self.developed_btn.set_checked(self.developed)?;
                     self.menu_bar
                         .emit(RekeszMenuMessage::SetDevelopedChecked(self.developed))
@@ -8858,6 +9330,7 @@ impl Component for AppWindow {
             }
             AppMessage::ToggleDeveloped => {
                 self.developed = self.developed_btn.is_checked()?;
+                self.cancel_ensure_thumbnails();
                 self.menu_bar
                     .emit(RekeszMenuMessage::SetDevelopedChecked(self.developed))
                     .await?;
@@ -8920,6 +9393,10 @@ impl Component for AppWindow {
             AppMessage::ActivityCancelTasks => {
                 if self.tree_dir_index_loading {
                     self.invalidate_tree_dir_index();
+                }
+                if self.ensure_thumbnails_scan.is_some() || self.ensure_thumbnails_job.is_some() {
+                    self.cancel_ensure_thumbnails();
+                    self.status_label.set_text("Thumbnail caching cancelled.")?;
                 }
                 for task in self.broker.tracked_tasks() {
                     if task.cancellable && !task.cancelled {
@@ -9111,6 +9588,8 @@ impl Component for AppWindow {
                     } else {
                         "Hide Folder"
                     })?;
+                    self.ctx_ensure_thumbnails
+                        .set_enabled(!self.album_move_in_flight)?;
                     self.tree_context_menu
                         .popup_on_widget(&self.album_tree, pos)?;
                 }
@@ -9183,6 +9662,302 @@ impl Component for AppWindow {
                     self.rebuild_tree()?;
                 }
                 Ok(true)
+            }
+            AppMessage::CtxEnsureThumbnails => {
+                if let Some(node) = self.context_target_node {
+                    let dir = self.model.node(node).path.to_path_buf();
+                    self.start_ensure_thumbnails(dir);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::EnsureThumbnailsProgress { seq, label } => {
+                if seq != self.ensure_thumbnails_seq {
+                    return Ok(false);
+                }
+                if let Some(scan) = self.ensure_thumbnails_scan.as_ref() {
+                    scan.task_guard.set_label(label.clone());
+                    self.work.activities.insert(scan.work_id, label.clone());
+                    self.status_label.set_text(label)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::EnsureThumbnailsPlanned { seq, result } => {
+                if seq != self.ensure_thumbnails_seq {
+                    return Ok(false);
+                }
+                let Some(scan) = self.ensure_thumbnails_scan.take() else {
+                    return Ok(false);
+                };
+                if scan.cancelled.load(Ordering::Acquire) {
+                    self.work.finish(scan.work_id);
+                    self.status_label.set_text("Thumbnail caching cancelled.")?;
+                    return Ok(true);
+                }
+                match result {
+                    Err(err) => {
+                        self.work.finish(scan.work_id);
+                        self.status_label.set_text(format!(
+                            "Could not scan “{}” for thumbnails: {err}",
+                            scan.folder_name
+                        ))?;
+                        Ok(true)
+                    }
+                    Ok(plan) => {
+                        if self.render_pipeline.disk_cache_clear_count() != plan.initial_clears {
+                            self.work.finish(scan.work_id);
+                            self.status_label.set_text(
+                                "Thumbnail caching stopped because the render cache was cleared.",
+                            )?;
+                            return Ok(true);
+                        }
+                        // Re-evaluate against the live cache limit in case the
+                        // user opened Settings while scanning was in flight.
+                        let assessment = plan
+                            .assessment
+                            .with_cache_limit(self.render_pipeline.disk_cache_max_bytes());
+                        if assessment.total_images == 0 {
+                            self.work.finish(scan.work_id);
+                            self.status_label
+                                .set_text(format!("No photos found in “{}”.", scan.folder_name))?;
+                            return Ok(true);
+                        }
+                        if !assessment.fits() {
+                            let root_dir = scan.root_dir.clone();
+                            let folder_name = scan.folder_name.clone();
+                            self.work.finish(scan.work_id);
+                            drop(scan);
+                            return self
+                                .handle_ensure_thumbnails_cache_too_small(
+                                    root_dir,
+                                    folder_name,
+                                    assessment,
+                                    false,
+                                )
+                                .await;
+                        }
+                        if plan.missing_targets.is_empty() {
+                            self.work.finish(scan.work_id);
+                            self.status_label.set_text(format!(
+                                "All {} for “{}” are already cached.",
+                                thumbnail_count_label(assessment.total_images),
+                                scan.folder_name
+                            ))?;
+                            return Ok(true);
+                        }
+                        let total_missing = plan.missing_targets.len();
+                        let job_cancel = Arc::new(AtomicBool::new(false));
+                        let folder_name = scan.folder_name.clone();
+                        let work_id = scan.work_id;
+                        drop(scan);
+                        self.ensure_thumbnails_job = Some(EnsureThumbnailsJobState {
+                            seq,
+                            root_dir: plan.root_dir,
+                            folder_name: folder_name.clone(),
+                            variant: plan.variant,
+                            total_images: assessment.total_images,
+                            total_missing,
+                            completed_missing: 0,
+                            failed_count: 0,
+                            measured_count: plan.already_cached_targets.len(),
+                            measured_bytes: assessment.cached_bytes,
+                            initial_evictions: plan.initial_evictions,
+                            initial_clears: plan.initial_clears,
+                            next_rank: 0,
+                            verified_targets: plan.already_cached_targets,
+                            pending_targets: VecDeque::from(plan.missing_targets),
+                            in_flight_keys: HashSet::new(),
+                            unverified_succeeded: Vec::new(),
+                            verification_in_flight: false,
+                            final_verified: false,
+                            retried_keys: HashSet::new(),
+                            cancelled: job_cancel.clone(),
+                            task_guard: self.broker.track_task(
+                                TrackedTaskKind::EnsureThumbnails,
+                                format!("Ensuring thumbnails for “{folder_name}”…"),
+                                TaskPriority::Speculative,
+                                TrackedTaskStatus::Running,
+                                Some(job_cancel),
+                            ),
+                            work_id,
+                        });
+                        self.top_up_ensure_thumbnails_window()?;
+                        self.maybe_advance_ensure_thumbnails_verification()?;
+                        Ok(true)
+                    }
+                }
+            }
+            AppMessage::EnsureThumbnailItemFinished {
+                seq,
+                key,
+                target,
+                succeeded,
+                cancelled,
+            } => {
+                if seq != self.ensure_thumbnails_seq {
+                    return Ok(false);
+                }
+                let Some(job) = self.ensure_thumbnails_job.as_mut() else {
+                    return Ok(false);
+                };
+                if job.cancelled.load(Ordering::Acquire) {
+                    self.cancel_ensure_thumbnails();
+                    self.status_label.set_text("Thumbnail caching cancelled.")?;
+                    return Ok(true);
+                }
+                job.in_flight_keys.remove(&key);
+                if succeeded {
+                    job.unverified_succeeded.push(target);
+                    job.completed_missing += 1;
+                } else if cancelled {
+                    // This job itself was not cancelled, yet the subscription
+                    // reported cancellation (e.g. scheduler preemption). Retry
+                    // once before counting it as failed so progress never stalls.
+                    let retry_key = (
+                        target.display_path.clone(),
+                        target.variant,
+                        target.render_identity,
+                    );
+                    if job.retried_keys.insert(retry_key) {
+                        job.pending_targets.push_back(target);
+                    } else {
+                        job.failed_count += 1;
+                        job.completed_missing += 1;
+                    }
+                } else {
+                    job.failed_count += 1;
+                    job.completed_missing += 1;
+                }
+                let label = format!(
+                    "Ensuring thumbnails for “{}” ({}/{})…",
+                    job.folder_name, job.completed_missing, job.total_missing
+                );
+                job.task_guard.set_label(label.clone());
+                self.work.activities.insert(job.work_id, label.clone());
+                let _ = self.status_label.set_text(&label);
+
+                // Immediately refill the freed sliding-window slot so all
+                // workers stay busy without waiting for slow stragglers.
+                self.top_up_ensure_thumbnails_window()?;
+                self.maybe_advance_ensure_thumbnails_verification()?;
+                Ok(true)
+            }
+            AppMessage::EnsureThumbnailsBatchVerified {
+                seq,
+                batch_targets,
+                is_final,
+                outcome,
+            } => {
+                if seq != self.ensure_thumbnails_seq {
+                    return Ok(false);
+                }
+                let Some(job) = self.ensure_thumbnails_job.as_mut() else {
+                    return Ok(false);
+                };
+                job.verification_in_flight = false;
+                if job.cancelled.load(Ordering::Acquire) {
+                    self.cancel_ensure_thumbnails();
+                    self.status_label.set_text("Thumbnail caching cancelled.")?;
+                    return Ok(true);
+                }
+                match outcome {
+                    BatchVerificationOutcome::Cancelled => {
+                        self.cancel_ensure_thumbnails();
+                        self.status_label.set_text("Thumbnail caching cancelled.")?;
+                        Ok(true)
+                    }
+                    BatchVerificationOutcome::CacheCleared => {
+                        self.cancel_ensure_thumbnails();
+                        self.status_label.set_text(
+                            "Thumbnail caching stopped because the render cache was cleared.",
+                        )?;
+                        Ok(true)
+                    }
+                    BatchVerificationOutcome::CacheTooSmall {
+                        assessment,
+                        evicted,
+                    } => {
+                        let live_assessment = assessment
+                            .with_cache_limit(self.render_pipeline.disk_cache_max_bytes());
+                        if !evicted && live_assessment.fits() {
+                            if let Some(job) = self.ensure_thumbnails_job.as_mut() {
+                                // Re-verify this batch under the enlarged budget so
+                                // measured sizes, vanished files, and unpersisted
+                                // writes are still accounted for accurately.
+                                let mut requeued = batch_targets;
+                                requeued.append(&mut job.unverified_succeeded);
+                                job.unverified_succeeded = requeued;
+                            }
+                            self.top_up_ensure_thumbnails_window()?;
+                            self.maybe_advance_ensure_thumbnails_verification()?;
+                            return Ok(true);
+                        }
+                        let job = self.ensure_thumbnails_job.take().unwrap();
+                        let root_dir = job.root_dir.clone();
+                        let folder_name = job.folder_name.clone();
+                        self.scheduler.clear_scope(ENSURE_THUMBNAILS_SCOPE);
+                        self.work.finish(job.work_id);
+                        drop(job);
+                        self.handle_ensure_thumbnails_cache_too_small(
+                            root_dir,
+                            folder_name,
+                            live_assessment,
+                            evicted,
+                        )
+                        .await
+                    }
+                    BatchVerificationOutcome::Ok {
+                        measured_count,
+                        measured_bytes,
+                        persisted_targets,
+                        unpersisted_targets,
+                        vanished_count,
+                    } => {
+                        if let Some(job) = self.ensure_thumbnails_job.as_mut() {
+                            job.measured_count = measured_count;
+                            job.measured_bytes = measured_bytes;
+                            job.total_images = job.total_images.saturating_sub(vanished_count);
+                            job.verified_targets.extend(persisted_targets);
+                            if !unpersisted_targets.is_empty() {
+                                let unpersisted_keys: HashSet<_> = unpersisted_targets
+                                    .iter()
+                                    .map(|t| (t.display_path.clone(), t.variant, t.render_identity))
+                                    .collect();
+                                job.verified_targets.retain(|t| {
+                                    !unpersisted_keys.contains(&(
+                                        t.display_path.clone(),
+                                        t.variant,
+                                        t.render_identity,
+                                    ))
+                                });
+                            }
+                            for target in unpersisted_targets {
+                                let key = (
+                                    target.display_path.clone(),
+                                    target.variant,
+                                    target.render_identity,
+                                );
+                                if job.retried_keys.insert(key) {
+                                    job.total_missing += 1;
+                                    job.pending_targets.push_back(target);
+                                } else {
+                                    job.failed_count += 1;
+                                }
+                            }
+                            if is_final
+                                && job.in_flight_keys.is_empty()
+                                && job.pending_targets.is_empty()
+                                && job.unverified_succeeded.is_empty()
+                            {
+                                job.final_verified = true;
+                            }
+                        }
+                        self.top_up_ensure_thumbnails_window()?;
+                        self.maybe_advance_ensure_thumbnails_verification()?;
+                        Ok(true)
+                    }
+                }
             }
             AppMessage::CtxExport => {
                 if let Some(node) = self.context_target_node
@@ -10216,6 +10991,7 @@ impl Component for AppWindow {
                         }
                         KeyCode::Char('D') if ev.modifiers.is_empty() => {
                             self.developed = !self.developed;
+                            self.cancel_ensure_thumbnails();
                             self.developed_btn.set_checked(self.developed)?;
                             self.menu_bar
                                 .emit(RekeszMenuMessage::SetDevelopedChecked(self.developed))
@@ -10464,6 +11240,7 @@ impl Component for AppWindow {
                     }
                     KeyCode::Char('D') if ev.modifiers.is_empty() => {
                         self.developed = !self.developed;
+                        self.cancel_ensure_thumbnails();
                         self.developed_btn.set_checked(self.developed)?;
                         self.menu_bar
                             .emit(RekeszMenuMessage::SetDevelopedChecked(self.developed))
@@ -15709,9 +16486,9 @@ mod stub_tests {
 
     use rekesz::config::{
         AppSettings, Config, DEFAULT_FACE_WORKER_MEMORY_BYTES, DEFAULT_IMAGE_CACHE_SIZE,
-        DEFAULT_MAP_CACHE_BYTES, FaceCropDiskCachePolicy, FaceGpuPolicy,
-        FaceRecognitionSensitivity, MapSwitcherPlacement, OnlineMapPermission, PairPreference,
-        ScanColorMode,
+        DEFAULT_MAP_CACHE_BYTES, DEFAULT_RENDER_CACHE_BYTES, FaceCropDiskCachePolicy,
+        FaceGpuPolicy, FaceRecognitionSensitivity, MapSwitcherPlacement, OnlineMapPermission,
+        PairPreference, ScanColorMode,
     };
 
     use super::{AppEvent, AppWindow};
@@ -15723,6 +16500,7 @@ mod stub_tests {
                 image_cache_size: DEFAULT_IMAGE_CACHE_SIZE,
                 pair_preference: PairPreference::Raw,
                 cache_root: cache.to_path_buf(),
+                render_cache_bytes: DEFAULT_RENDER_CACHE_BYTES,
                 job_parallelism: 2,
                 raw_parallelism: 1,
                 online_map_permission: OnlineMapPermission::Unknown,
@@ -16223,6 +17001,7 @@ mod stub_tests {
                 owner: owner.as_window(),
                 settings: cfg.settings.clone(),
                 initial_category: None,
+                notice: None,
             })
             .await?;
             let mut sstream = pin!(sdlg.run());
@@ -17927,6 +18706,732 @@ mod stub_tests {
                 back_to_external,
                 "Use Embed URL must restore external video URL editor"
             );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_tree_context_ensure_thumbnails_caches_recursively_on_non_leaf_and_root() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let trips = root.path().join("Trips");
+        let day1 = trips.join("2025").join("Day1");
+        let day2 = trips.join("2025").join("Day2");
+        let other = root.path().join("Other");
+        std::fs::create_dir_all(&day1).unwrap();
+        std::fs::create_dir_all(&day2).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let p_a = day1.join("a.png");
+        let p_b = day2.join("b.png");
+        let p_c = trips.join("c.png");
+        let p_d = other.join("d.png");
+        write_tiny_png(&p_a);
+        write_tiny_png(&p_b);
+        write_tiny_png(&p_c);
+        write_tiny_png(&p_d);
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-ensure-thumbs-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node = |name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.text == name)
+            };
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("Trips").is_some() && find_node("Other").is_some()
+                })
+                .await
+            );
+
+            // Right-click the collapsed, unloaded non-leaf `Trips` node and trigger Ensure Thumbnails.
+            let trips_id = find_node("Trips").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(trips_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            let ensure_item = test_driver::find_menu_item_by_text("Ensure Thumbnails")
+                .expect("Ensure Thumbnails menu item must exist");
+            assert!(test_driver::trigger_menu_item(ensure_item));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    test_driver::find_widget(
+                        WidgetKind::Label,
+                        "Ensured all 3 thumbnails for “Trips”.",
+                    )
+                    .is_some()
+                })
+                .await,
+                "Ensure Thumbnails must complete recursively for non-leaf Trips node"
+            );
+
+            // Verify all 3 thumbnails under Trips exist on disk, while Other/d.png was untouched.
+            let probe_broker = rekesz::scheduler::ResourceBroker::new(1, 1, 1);
+            let probe = rekesz::preview::PreviewRenderer::with_broker(
+                cache.path().to_path_buf(),
+                probe_broker,
+                4,
+            );
+            let variant = rekesz::rendering::RenderVariant::Thumbnail {
+                width: rekesz::controller::DEFAULT_THUMBNAIL_WIDTH,
+            };
+            let identity = rekesz::rendering::RenderIdentity::default();
+            assert!(probe.has_disk_cache(&p_a, variant, identity));
+            assert!(probe.has_disk_cache(&p_b, variant, identity));
+            assert!(probe.has_disk_cache(&p_c, variant, identity));
+            assert!(!probe.has_disk_cache(&p_d, variant, identity));
+
+            // Running Ensure Thumbnails on Trips again reports all already cached.
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(trips_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(ensure_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(
+                        WidgetKind::Label,
+                        "All 3 thumbnails for “Trips” are already cached.",
+                    )
+                    .is_some()
+                })
+                .await,
+                "Second Ensure Thumbnails run should report already cached"
+            );
+
+            // Right-clicking the library root node also ensures Other/d.png.
+            let root_node = test_driver::tree_nodes(tree)[0].clone();
+            let root_id = root_node.id;
+            let root_name = root_node.text;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(root_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(ensure_item));
+            let expected_root_status = format!("Ensured all 4 thumbnails for “{root_name}”.");
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    test_driver::find_widget(WidgetKind::Label, &expected_root_status).is_some()
+                })
+                .await,
+                "Ensure Thumbnails on root node must complete and report all 4 thumbnails"
+            );
+            assert!(probe.has_disk_cache(&p_a, variant, identity));
+            assert!(probe.has_disk_cache(&p_b, variant, identity));
+            assert!(probe.has_disk_cache(&p_c, variant, identity));
+            assert!(probe.has_disk_cache(&p_d, variant, identity));
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_ensure_thumbnails_pops_up_cache_settings_when_too_small_and_resumes_on_save() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let trips = root.path().join("Trips");
+        let day1 = trips.join("Day1");
+        let day2 = trips.join("Day2");
+        std::fs::create_dir_all(&day1).unwrap();
+        std::fs::create_dir_all(&day2).unwrap();
+        let p_a = day1.join("a.png");
+        let p_b = day2.join("b.png");
+        let p_c = trips.join("c.png");
+        write_tiny_png(&p_a);
+        write_tiny_png(&p_b);
+        write_tiny_png(&p_c);
+
+        let mut config = test_config(root.path(), cache.path());
+        // Too small to hold the estimated 3 thumbnails (~225 KiB estimated > 64 KiB).
+        config.settings.render_cache_bytes = 64 * 1024;
+        let settings_path = config.settings_path.clone();
+
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-ensure-thumbs-small-cache-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node = |name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.text == name)
+            };
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("Trips").is_some()
+                })
+                .await
+            );
+
+            let trips_id = find_node("Trips").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(trips_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            let ensure_item = test_driver::find_menu_item_by_text("Ensure Thumbnails")
+                .expect("Ensure Thumbnails menu item must exist");
+            assert!(test_driver::trigger_menu_item(ensure_item));
+
+            // Settings dialog should pop up on Performance tab with the explanation notice.
+            let dialog_shown =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let has_render_cache_label =
+                        test_driver::find_widget(WidgetKind::Label, "Render disk cache limit:")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true);
+                    let has_notice = test_driver::find_widgets_by_kind(WidgetKind::Label)
+                        .into_iter()
+                        .any(|id| {
+                            test_driver::widget_visible(id) == Some(true)
+                                && test_driver::widget_text(id).is_some_and(|t| {
+                                    t.contains("render disk cache limit") && t.contains("Trips")
+                                })
+                        });
+                    has_render_cache_label && has_notice
+                })
+                .await;
+            assert!(
+                dialog_shown,
+                "Settings dialog must pop up on Performance with a cache-too-small explanation"
+            );
+
+            // The render disk cache control is a tick slider with a live size readout.
+            let slider = test_driver::find_widgets_by_kind(WidgetKind::Slider)
+                .into_iter()
+                .find(|&id| test_driver::widget_visible(id) == Some(true))
+                .expect("Render disk cache slider must be visible");
+            assert!(
+                test_driver::find_widget(WidgetKind::Label, "64 KiB").is_some(),
+                "Initial non-preset cache limit (64 KiB) must display verbatim before sliding"
+            );
+
+            // With `64 KiB` inserted at index 0, `1 GiB` is index 1, `2 GiB` is index 2,
+            // and `4 GiB` is index 3. Drag to index 1 first to verify `1 GiB` is directly
+            // selectable, then to index 3 (`4 GiB`) and verify readout updates before saving.
+            assert!(test_driver::set_range_pos(slider, 1));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Label, "1 GiB").is_some()
+                })
+                .await,
+                "Moving the render cache slider from sub-1 GiB stop to index 1 must select '1 GiB'"
+            );
+            assert!(test_driver::set_range_pos(slider, 3));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Label, "4 GiB").is_some()
+                })
+                .await,
+                "Moving the render cache slider to tick 3 must display '4 GiB'"
+            );
+
+            let save_btn =
+                test_driver::find_widget(WidgetKind::Button, "Save").expect("Save button");
+            assert!(test_driver::click_button(save_btn));
+
+            // Saving a larger cache limit should automatically resume and finish caching all 3 thumbnails.
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    test_driver::find_widget(
+                        WidgetKind::Label,
+                        "Ensured all 3 thumbnails for “Trips”.",
+                    )
+                    .is_some()
+                })
+                .await,
+                "Saving a larger cache limit must resume and finish ensuring thumbnails"
+            );
+
+            let saved: AppSettings =
+                serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(saved.render_cache_bytes, 4 * 1024 * 1024 * 1024);
+
+            let probe_broker = rekesz::scheduler::ResourceBroker::new(1, 1, 1);
+            let probe = rekesz::preview::PreviewRenderer::with_broker(
+                cache.path().to_path_buf(),
+                probe_broker,
+                4,
+            );
+            let variant = rekesz::rendering::RenderVariant::Thumbnail {
+                width: rekesz::controller::DEFAULT_THUMBNAIL_WIDTH,
+            };
+            let identity = rekesz::rendering::RenderIdentity::default();
+            assert!(probe.has_disk_cache(&p_a, variant, identity));
+            assert!(probe.has_disk_cache(&p_b, variant, identity));
+            assert!(probe.has_disk_cache(&p_c, variant, identity));
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_ensure_thumbnails_empty_folder_and_cancel_settings_no_loop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let empty_dir = root.path().join("Empty");
+        let many_dir = root.path().join("Many");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(&many_dir).unwrap();
+        // 20 images -> ~1.5 MiB estimated, so 64 KiB and even 1 MiB are both too small.
+        for idx in 0..20 {
+            write_tiny_png(&many_dir.join(format!("img_{idx:02}.png")));
+        }
+
+        let mut config = test_config(root.path(), cache.path());
+        config.settings.render_cache_bytes = 64 * 1024;
+
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-ensure-thumbs-edge-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node = |name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.text == name)
+            };
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node("Empty").is_some() && find_node("Many").is_some()
+                })
+                .await
+            );
+
+            // 1. Empty folder reports "No photos found".
+            let empty_id = find_node("Empty").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(empty_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let ensure_item = test_driver::find_menu_item_by_text("Ensure Thumbnails").unwrap();
+            assert!(test_driver::trigger_menu_item(ensure_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "No photos found in “Empty”.")
+                        .is_some()
+                })
+                .await
+            );
+
+            // 2. Too-small cache on Many -> Cancel closes dialog cleanly without looping.
+            let many_id = find_node("Many").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(many_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(ensure_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Cancel")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await
+            );
+            let cancel_btn = test_driver::find_widget(WidgetKind::Button, "Cancel").unwrap();
+            assert!(test_driver::click_button(cancel_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(
+                        WidgetKind::Label,
+                        "Render disk cache is too small for “Many” thumbnails.",
+                    )
+                    .is_some()
+                })
+                .await
+            );
+
+            // 3. Re-trigger and click Save without increasing above estimated (~1.5 MiB):
+            //    1 MiB > 64 KiB, yet still < estimated -> must report "still too small" and NOT re-pop Settings.
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(many_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(ensure_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Save")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await
+            );
+            let save_btn = test_driver::find_widget(WidgetKind::Button, "Save").unwrap();
+            assert!(test_driver::click_button(save_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widgets_by_kind(WidgetKind::Label)
+                        .into_iter()
+                        .any(|id| {
+                            test_driver::widget_text(id).is_some_and(|t| {
+                                t.contains("is still too small for “Many”")
+                            })
+                        })
+                })
+                .await,
+                "Saving a still-insufficient cache limit must show 'still too small' without re-popping Settings"
+            );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_settings_reset_to_defaults_and_sliding_window_ensure_thumbnails() {
+        use crate::winio_ui::dialogs::settings::{
+            SettingsDialog, SettingsDialogInit, SettingsDialogResult,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let batch_dir = root.path().join("LargeAlbum");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        // 40 images (> ENSURE_THUMBNAILS_BATCH_SIZE = 32) exercises continuous
+        // sliding-window refills plus concurrent periodic & final verification.
+        let mut paths = Vec::new();
+        for idx in 0..40 {
+            let p = batch_dir.join(format!("shot_{idx:02}.png"));
+            write_tiny_png(&p);
+            paths.push(p);
+        }
+
+        // 1. SettingsDialog "Reset to Defaults" populates hardware-recommended
+        //    values while preserving `root` and `cache_root`.
+        let mut cfg = test_config(root.path(), cache.path());
+        cfg.settings.job_parallelism = 1;
+        cfg.settings.raw_parallelism = 1;
+        cfg.settings.pair_preference = PairPreference::Jpeg;
+        let expected_profile = rekesz::config::HardwareProfile::detect(cache.path());
+        let expected_rec = expected_profile.recommended();
+
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-reset-and-window-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            Box::pin(async {
+                let owner = Child::<Window>::init(()).await?;
+                let mut sdlg = Root::<SettingsDialog>::init(SettingsDialogInit {
+                    owner: owner.as_window(),
+                    settings: cfg.settings.clone(),
+                    initial_category: Some("performance"),
+                    notice: None,
+                })
+                .await?;
+                let mut sstream = pin!(sdlg.run());
+                pump_briefly::<SettingsDialog>(&mut sstream).await;
+
+                // 1a. Hardware defaults button lives inside the Performance
+                //     category (not globally on Library) so users know paths
+                //     and preferences are not reset.
+                let reset_btn = test_driver::find_widget(
+                    WidgetKind::Button,
+                    "Use Recommended Hardware Defaults",
+                )
+                .expect("Use Recommended Hardware Defaults button must exist");
+                assert_eq!(test_driver::widget_visible(reset_btn), Some(true));
+                assert!(test_driver::click_button(reset_btn));
+                assert!(
+                    pump_until::<SettingsDialog>(
+                        &mut sstream,
+                        std::time::Duration::from_secs(2),
+                        || {
+                            test_driver::find_widgets_by_kind(WidgetKind::Label)
+                                .into_iter()
+                                .any(|id| {
+                                    test_driver::widget_text(id).is_some_and(|t| {
+                                        t.contains(
+                                            "Applied recommended performance & cache defaults for",
+                                        )
+                                    })
+                                })
+                        }
+                    )
+                    .await,
+                    "Use Recommended Hardware Defaults must show hardware summary message"
+                );
+
+                let save_btn =
+                    test_driver::find_widget(WidgetKind::Button, "Save").expect("Save button");
+                assert!(test_driver::click_button(save_btn));
+                let timeout = pin!(compio::time::sleep(std::time::Duration::from_secs(2)));
+                let sres = match futures::future::select(sstream.next(), timeout).await {
+                    futures::future::Either::Left((Some(RunEvent::Event(r)), _)) => Some(r),
+                    _ => None,
+                };
+                match sres {
+                    Some(SettingsDialogResult::Saved(saved)) => {
+                        assert_eq!(saved.root, root.path());
+                        assert_eq!(saved.cache_root, cache.path());
+                        assert_eq!(
+                            saved.pair_preference,
+                            PairPreference::Jpeg,
+                            "Use Recommended Hardware Defaults must preserve non-hardware user preferences"
+                        );
+                        assert_eq!(saved.job_parallelism, expected_rec.job_parallelism);
+                        assert_eq!(saved.raw_parallelism, expected_rec.raw_parallelism);
+                        assert_eq!(saved.image_cache_size, expected_rec.image_cache_size);
+                        assert_eq!(saved.render_cache_bytes, expected_rec.render_cache_bytes);
+                        assert_eq!(saved.map_cache_bytes, expected_rec.map_cache_bytes);
+                        assert_eq!(saved.face_workers, expected_rec.face_workers);
+                    }
+                    other => panic!("expected Saved after applying hardware defaults, got {other:?}"),
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+            // 1b. On the Library tab, the hardware defaults button is hidden.
+            Box::pin(async {
+                test_driver::reset();
+                let lib_owner = Child::<Window>::init(()).await?;
+                let mut lib_dlg = Root::<SettingsDialog>::init(SettingsDialogInit {
+                    owner: lib_owner.as_window(),
+                    settings: cfg.settings.clone(),
+                    initial_category: Some("library"),
+                    notice: None,
+                })
+                .await?;
+                let mut lstream = pin!(lib_dlg.run());
+                pump_briefly::<SettingsDialog>(&mut lstream).await;
+                let reset_on_lib = test_driver::find_widget(
+                    WidgetKind::Button,
+                    "Use Recommended Hardware Defaults",
+                )
+                .expect("Use Recommended Hardware Defaults button widget");
+                assert_eq!(
+                    test_driver::widget_visible(reset_on_lib),
+                    Some(false),
+                    "Hardware defaults button must be hidden on the Library tab"
+                );
+                let cancel_lib =
+                    test_driver::find_widget(WidgetKind::Button, "Cancel").expect("Cancel button");
+                assert!(test_driver::click_button(cancel_lib));
+                pump_briefly::<SettingsDialog>(&mut lstream).await;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+            // 1c. When opened from a cache-too-small notice, applying hardware
+            //     defaults must NOT lower `render_cache_bytes` below the current value.
+            Box::pin(async {
+                let high_limit = 100u64 * 1024 * 1024 * 1024;
+                let mut notice_settings = cfg.settings.clone();
+                notice_settings.render_cache_bytes = high_limit;
+                test_driver::reset();
+                let notice_owner = Child::<Window>::init(()).await?;
+                let mut notice_dlg = Root::<SettingsDialog>::init(SettingsDialogInit {
+                    owner: notice_owner.as_window(),
+                    settings: notice_settings,
+                    initial_category: Some("performance"),
+                    notice: Some("Render disk cache is too small for this folder.".to_owned()),
+                })
+                .await?;
+                let mut nstream = pin!(notice_dlg.run());
+                pump_briefly::<SettingsDialog>(&mut nstream).await;
+                let reset_btn2 = test_driver::find_widget(
+                    WidgetKind::Button,
+                    "Use Recommended Hardware Defaults",
+                )
+                .expect("Use Recommended Hardware Defaults button must exist");
+                assert!(test_driver::click_button(reset_btn2));
+                assert!(
+                    pump_until::<SettingsDialog>(
+                        &mut nstream,
+                        std::time::Duration::from_secs(2),
+                        || {
+                            test_driver::find_widgets_by_kind(WidgetKind::Label)
+                                .into_iter()
+                                .any(|id| {
+                                    test_driver::widget_text(id).is_some_and(|t| {
+                                        t.contains(
+                                            "Applied recommended performance & cache defaults for",
+                                        )
+                                    })
+                                })
+                        }
+                    )
+                    .await
+                );
+                let save_btn2 =
+                    test_driver::find_widget(WidgetKind::Button, "Save").expect("Save button");
+                assert!(test_driver::click_button(save_btn2));
+                let timeout2 = pin!(compio::time::sleep(std::time::Duration::from_secs(2)));
+                let nres = match futures::future::select(nstream.next(), timeout2).await {
+                    futures::future::Either::Left((Some(RunEvent::Event(r)), _)) => Some(r),
+                    _ => None,
+                };
+                match nres {
+                    Some(SettingsDialogResult::Saved(saved)) => {
+                        assert!(
+                            saved.render_cache_bytes >= high_limit,
+                            "Reset under cache-too-small notice must not lower render_cache_bytes"
+                        );
+                    }
+                    other => panic!("expected Saved after notice Reset, got {other:?}"),
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+
+            // 2. Live parallelism reconfiguration via Settings (no restart needed)
+            //    followed by end-to-end sliding-window Ensure Thumbnails over 40 photos.
+            Box::pin(async {
+                test_driver::reset();
+                let mut app_cfg = test_config(root.path(), cache.path());
+                app_cfg.settings.job_parallelism = 1;
+                app_cfg.settings.raw_parallelism = 1;
+                let mut root_comp = Root::<AppWindow>::init(app_cfg).await?;
+                let mut stream = pin!(root_comp.run());
+                let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+                let find_node = |name: &str| {
+                    test_driver::tree_nodes(tree)
+                        .into_iter()
+                        .find(|n| n.text == name)
+                };
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                        find_node("LargeAlbum").is_some()
+                    })
+                    .await
+                );
+
+                // Open Settings from the menu bar, switch to Performance, click
+                // "Use Recommended Hardware Defaults", and Save — worker counts
+                // must apply live without any restart notice.
+                let settings_item = test_driver::find_menu_item_by_text("Settings…")
+                    .expect("Settings… menu item");
+                assert!(test_driver::trigger_menu_item(settings_item));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                        test_driver::find_widget(WidgetKind::Button, "Save")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                    })
+                    .await
+                );
+                let cat_list = test_driver::find_widgets_by_kind(WidgetKind::ListBox)
+                    .into_iter()
+                    .rfind(|&id| test_driver::widget_visible(id) == Some(true))
+                    .expect("Settings category ListBox");
+                assert!(test_driver::select_list_item(cat_list, 1, true));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::find_widget(
+                            WidgetKind::Button,
+                            "Use Recommended Hardware Defaults",
+                        )
+                        .and_then(test_driver::widget_visible)
+                            == Some(true)
+                    })
+                    .await
+                );
+                let hw_btn = test_driver::find_widget(
+                    WidgetKind::Button,
+                    "Use Recommended Hardware Defaults",
+                )
+                .unwrap();
+                assert!(test_driver::click_button(hw_btn));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                let save_btn =
+                    test_driver::find_widget(WidgetKind::Button, "Save").expect("Save button");
+                assert!(test_driver::click_button(save_btn));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                assert!(
+                    !test_driver::find_widgets_by_kind(WidgetKind::Label)
+                        .into_iter()
+                        .any(|id| {
+                            test_driver::widget_text(id)
+                                .is_some_and(|t| t.contains("Restart Rekesz"))
+                        }),
+                    "Changing thread counts live must not require restarting Rekesz"
+                );
+
+                let album_id = find_node("LargeAlbum").unwrap().id;
+                assert!(test_driver::tree_context_menu(
+                    tree,
+                    Some(album_id),
+                    Point::new(10.0, 10.0),
+                ));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                let ensure_item =
+                    test_driver::find_menu_item_by_text("Ensure Thumbnails").unwrap();
+                assert!(test_driver::trigger_menu_item(ensure_item));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(10), || {
+                        test_driver::find_widget(
+                            WidgetKind::Label,
+                            "Ensured all 40 thumbnails for “LargeAlbum”.",
+                        )
+                        .is_some()
+                    })
+                    .await,
+                    "Sliding-window Ensure Thumbnails must finish all 40 thumbnails"
+                );
+
+                let probe_broker = rekesz::scheduler::ResourceBroker::new(1, 1, 1);
+                let probe = rekesz::preview::PreviewRenderer::with_broker(
+                    cache.path().to_path_buf(),
+                    probe_broker,
+                    4,
+                );
+                let variant = rekesz::rendering::RenderVariant::Thumbnail {
+                    width: rekesz::controller::DEFAULT_THUMBNAIL_WIDTH,
+                };
+                let identity = rekesz::rendering::RenderIdentity::default();
+                for p in &paths {
+                    assert!(
+                        probe.has_disk_cache(p, variant, identity),
+                        "thumbnail missing on disk for {}",
+                        p.display()
+                    );
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
 
             Ok::<(), anyhow::Error>(())
         })

@@ -770,3 +770,303 @@ fn develop_inspector_and_section_mapping() {
     let edits = format_develop_edits(&recipe);
     assert_eq!(edits, vec![("Exposure".to_owned(), "1.25".to_owned())]);
 }
+
+#[test]
+fn ensure_thumbnails_capacity_assessment_and_explanations() {
+    let variant = RenderVariant::Thumbnail { width: 216 };
+    let est = default_estimated_thumbnail_bytes(variant);
+    let hidpi_est = default_estimated_thumbnail_bytes(RenderVariant::Thumbnail { width: 432 });
+    assert!(hidpi_est > est * 3, "2x width should ~4x estimated bytes");
+
+    let fits = assess_thumbnail_cache_capacity(variant, 10, 0, 0, est * 10);
+    assert!(fits.fits());
+    assert_eq!(fits.missing_images, 10);
+
+    let too_small =
+        assess_thumbnail_cache_capacity(variant, 100, 20, 20 * 100_000, 5 * 1024 * 1024);
+    assert!(!too_small.fits());
+    assert_eq!(too_small.estimated_total_bytes, 100 * 100_000);
+    assert!(too_small.recommended_mib() >= 12);
+
+    let upfront_msg = too_small.explanation("Trips", false);
+    assert!(upfront_msg.contains("Trips"));
+    assert!(upfront_msg.contains("Render disk cache limit"));
+    assert!(!upfront_msg.contains("evicted"));
+
+    let evicted_msg = too_small.explanation("Trips", true);
+    assert!(evicted_msg.contains("Trips"));
+    assert!(evicted_msg.contains("evicted"));
+
+    // Eviction alongside other previews (subtree fits in isolation, limit >= estimated)
+    // must not produce a contradictory "needed < limit" message.
+    let shared_eviction = CacheCapacityAssessment {
+        total_images: 10,
+        cached_images: 10,
+        missing_images: 0,
+        cached_bytes: 8 * 1024 * 1024,
+        estimated_total_bytes: 8 * 1024 * 1024,
+        cache_limit_bytes: 16 * 1024 * 1024,
+        recommended_min_bytes: 17 * 1024 * 1024,
+    };
+    let shared_msg = shared_eviction.explanation("Trips", true);
+    assert!(shared_msg.contains("alongside other previews"));
+    assert!(shared_msg.contains("17 MiB"));
+}
+
+#[test]
+fn plan_and_verify_ensure_thumbnails_recurses_respects_hidden_and_detects_eviction() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let trips = root.path().join("Trips");
+    let day1 = trips.join("Day1");
+    let day2 = trips.join("Day2");
+    let hidden_dir = trips.join("Private");
+    let hidden_sub = hidden_dir.join("Nested");
+    fs::create_dir_all(&day1).unwrap();
+    fs::create_dir_all(&day2).unwrap();
+    fs::create_dir_all(&hidden_sub).unwrap();
+
+    // Write distinct noisy 128x128 PNGs so compressed thumbnails have realistic byte sizes.
+    let write_noisy = |path: &Path, seed: u32| {
+        let mut img = image::RgbImage::new(128, 128);
+        let mut state = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        for pixel in img.pixels_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let g = (state >> 24) as u8;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let b = (state >> 24) as u8;
+            *pixel = image::Rgb([r, g, b]);
+        }
+        img.save(path).unwrap();
+    };
+    let p1 = trips.join("cover.png");
+    let p2 = day1.join("a.png");
+    let p3 = day2.join("b.png");
+    let p_hidden = hidden_dir.join("secret.png");
+    let p_hidden_nested = hidden_sub.join("deep.png");
+    write_noisy(&p1, 1);
+    write_noisy(&p2, 2);
+    write_noisy(&p3, 3);
+    write_noisy(&p_hidden, 4);
+    write_noisy(&p_hidden_nested, 5);
+
+    let broker = ResourceBroker::new(2, 1, 2);
+    let scanner = DirectoryScanner::new(broker.clone());
+    let renderer = crate::preview::PreviewRenderer::with_broker_and_disk_cache_limit(
+        cache.path().to_path_buf(),
+        broker,
+        4,
+        16 * 1024 * 1024,
+    );
+    let variant = RenderVariant::Thumbnail { width: 216 };
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Pre-cache p1 so planning observes 1 cached and 2 missing.
+    let state = renderer.render(p1.clone(), variant, false, true, &cancel);
+    assert!(matches!(state, crate::preview::PreviewState::Loaded(_)));
+    renderer.flush_disk_cache_writes(&cancel);
+
+    let hidden = HashSet::from([hidden_dir.clone()]);
+    let plan = plan_ensure_thumbnails(
+        &scanner,
+        &renderer,
+        root.path(),
+        trips.clone(),
+        RawJpegPreference::Raw,
+        &hidden,
+        false,
+        None,
+        variant,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(plan.all_targets.len(), 3, "hidden subtree must be skipped");
+    assert_eq!(plan.already_cached_targets.len(), 1);
+    assert_eq!(plan.missing_targets.len(), 2);
+    assert!(plan.assessment.cached_bytes > 0);
+    assert!(plan.assessment.fits());
+
+    // Explicitly planning on a hidden folder itself MUST still recurse into its
+    // own subdirectories.
+    let hidden_plan = plan_ensure_thumbnails(
+        &scanner,
+        &renderer,
+        root.path(),
+        hidden_dir,
+        RawJpegPreference::Raw,
+        &hidden,
+        false,
+        None,
+        variant,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        hidden_plan.all_targets.len(),
+        2,
+        "explicitly targeting a hidden folder must include its nested subfolders"
+    );
+
+    // Non-eviction unpersisted target (zero LRU evictions, large cache) must
+    // return `Ok { unpersisted_targets }` instead of falsely reporting `CacheTooSmall`.
+    let non_eviction_outcome = verify_ensured_thumbnails_batch(
+        &renderer,
+        variant,
+        3,
+        plan.already_cached_targets.len(),
+        plan.assessment.cached_bytes,
+        plan.initial_evictions,
+        plan.initial_clears,
+        &plan.missing_targets,
+        &plan.already_cached_targets,
+        false,
+        &cancel,
+    );
+    match non_eviction_outcome {
+        BatchVerificationOutcome::Ok {
+            unpersisted_targets,
+            ..
+        } => {
+            assert_eq!(unpersisted_targets.len(), 2);
+        }
+        other => panic!("expected Ok with unpersisted_targets, got {other:?}"),
+    }
+
+    // Clearing the cache mid-run must be reported as `CacheCleared`, not `CacheTooSmall`.
+    renderer.clear_disk_cache().unwrap();
+    let cleared_outcome = verify_ensured_thumbnails_batch(
+        &renderer,
+        variant,
+        3,
+        plan.already_cached_targets.len(),
+        plan.assessment.cached_bytes,
+        plan.initial_evictions,
+        plan.initial_clears,
+        &plan.missing_targets,
+        &plan.already_cached_targets,
+        true,
+        &cancel,
+    );
+    assert_eq!(cleared_outcome, BatchVerificationOutcome::CacheCleared);
+
+    // Re-cache p1, shrink cache, and verify both upfront and runtime eviction detection.
+    let state = renderer.render(p1.clone(), variant, false, true, &cancel);
+    assert!(matches!(state, crate::preview::PreviewState::Loaded(_)));
+    renderer.flush_disk_cache_writes(&cancel);
+
+    let one_thumb_bytes = plan.assessment.cached_bytes;
+    assert!(renderer.set_disk_cache_max_bytes(one_thumb_bytes + 64));
+    renderer.prune_disk_cache().unwrap();
+    let tight_plan = plan_ensure_thumbnails(
+        &scanner,
+        &renderer,
+        root.path(),
+        trips,
+        RawJpegPreference::Raw,
+        &hidden,
+        false,
+        None,
+        variant,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(!tight_plan.assessment.fits());
+
+    // Simulate runtime eviction: render the 2 missing thumbnails into the tiny
+    // cache and verify `verify_ensured_thumbnails_batch` reports CacheTooSmall with evicted=true.
+    for target in &tight_plan.missing_targets {
+        let s = renderer.render(target.display_path.clone(), variant, false, true, &cancel);
+        assert!(matches!(s, crate::preview::PreviewState::Loaded(_)));
+    }
+    let verification = verify_ensured_thumbnails_batch(
+        &renderer,
+        variant,
+        3,
+        tight_plan.already_cached_targets.len(),
+        tight_plan.assessment.cached_bytes,
+        tight_plan.initial_evictions,
+        tight_plan.initial_clears,
+        &tight_plan.missing_targets,
+        &tight_plan.already_cached_targets,
+        true,
+        &cancel,
+    );
+    match verification {
+        BatchVerificationOutcome::CacheTooSmall {
+            assessment,
+            evicted,
+        } => {
+            assert!(evicted, "expected genuine LRU eviction to set evicted=true");
+            assert!(assessment.recommended_min_bytes > renderer.disk_cache_max_bytes());
+        }
+        other => panic!("expected CacheTooSmall, got {other:?}"),
+    }
+
+    // Steady-state unrelated LRU eviction + a single unpersisted batch write
+    // while all sentinels remain intact and total capacity still fits must
+    // return `Ok { unpersisted_targets }` for retry instead of false `CacheTooSmall`.
+    renderer.clear_disk_cache().unwrap();
+    let generous_budget = one_thumb_bytes.saturating_mul(6).max(64 * 1024);
+    renderer.set_disk_cache_max_bytes(generous_budget);
+    // Render sentinel p1 into the cache and confirm it is present.
+    assert!(matches!(
+        renderer.render(p1.clone(), variant, false, true, &cancel),
+        crate::preview::PreviewState::Loaded(_)
+    ));
+    renderer.flush_disk_cache_writes(&cancel);
+    let steady_evictions = renderer.disk_cache_eviction_count();
+    let steady_clears = renderer.disk_cache_clear_count();
+    // Temporarily render an unrelated photo in a tiny budget to bump
+    // `eviction_count`, then restore the generous budget while keeping p1
+    // cached (by rendering p1 again after unrelated eviction).
+    let unrelated = root.path().join("unrelated.png");
+    write_noisy(&unrelated, 6);
+    renderer.set_disk_cache_max_bytes(one_thumb_bytes + 64);
+    assert!(matches!(
+        renderer.render(unrelated.clone(), variant, false, true, &cancel),
+        crate::preview::PreviewState::Loaded(_)
+    ));
+    renderer.flush_disk_cache_writes(&cancel);
+    assert!(
+        renderer.disk_cache_eviction_count() > steady_evictions,
+        "test setup requires at least one unrelated LRU eviction"
+    );
+    renderer.set_disk_cache_max_bytes(generous_budget);
+    assert!(matches!(
+        renderer.render(p1.clone(), variant, false, true, &cancel),
+        crate::preview::PreviewState::Loaded(_)
+    ));
+    renderer.flush_disk_cache_writes(&cancel);
+
+    let steady_outcome = verify_ensured_thumbnails_batch(
+        &renderer,
+        variant,
+        2,
+        1,
+        one_thumb_bytes,
+        steady_evictions,
+        steady_clears,
+        &plan.missing_targets[..1],
+        &plan.already_cached_targets,
+        false,
+        &cancel,
+    );
+    match steady_outcome {
+        BatchVerificationOutcome::Ok {
+            unpersisted_targets,
+            ..
+        } => {
+            assert_eq!(
+                unpersisted_targets.len(),
+                1,
+                "missing batch write with intact sentinels and fitting budget must retry instead of false CacheTooSmall"
+            );
+        }
+        other => panic!("expected Ok with retryable unpersisted target, got {other:?}"),
+    }
+}

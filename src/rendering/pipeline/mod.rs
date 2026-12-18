@@ -49,6 +49,7 @@ pub struct RenderPipeline {
     broker: ResourceBroker,
     cache_writer: Arc<CacheWriter>,
     metrics: Arc<PipelineMetrics>,
+    preloaded_raw_bytes: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -145,6 +146,47 @@ impl PipelineMetrics {
 }
 
 const CACHE_WRITER_QUEUE_CAPACITY: usize = 32;
+/// Hard aggregate RAM ceiling for RAW file buffers pre-read under `DiskIo`
+/// before entering `shared_compute_pool()`. Keeps memory bounded even when
+/// `job_parallelism >> raw_parallelism`.
+const MAX_TOTAL_PRELOADED_RAW_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SINGLE_PRELOADED_RAW_BYTES: u64 = 128 * 1024 * 1024;
+
+struct RawPreloadReservation {
+    counter: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl RawPreloadReservation {
+    fn try_acquire(counter: &Arc<AtomicU64>, bytes: u64) -> Option<Self> {
+        if bytes == 0 || bytes > MAX_SINGLE_PRELOADED_RAW_BYTES {
+            return None;
+        }
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > MAX_TOTAL_PRELOADED_RAW_BYTES {
+                return None;
+            }
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                        bytes,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for RawPreloadReservation {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 /// Live snapshot of the background persistent disk-cache writer queue.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -166,6 +208,8 @@ struct CacheWriterQueue {
     items: VecDeque<CacheWrite>,
     writing: bool,
     closed: bool,
+    enqueued_seq: u64,
+    completed_seq: u64,
 }
 
 struct CacheWriter {
@@ -183,6 +227,8 @@ impl CacheWriter {
                 items: VecDeque::with_capacity(capacity),
                 writing: false,
                 closed: false,
+                enqueued_seq: 0,
+                completed_seq: 0,
             }),
             Condvar::new(),
         ));
@@ -238,6 +284,8 @@ impl CacheWriter {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     queue.writing = false;
+                    queue.completed_seq = queue.completed_seq.wrapping_add(1);
+                    worker_shared.1.notify_all();
                 }
             })
             .expect("failed to start cache writer");
@@ -275,6 +323,7 @@ impl CacheWriter {
             }
             if queue.items.len() < self.capacity {
                 queue.items.push_back(write);
+                queue.enqueued_seq = queue.enqueued_seq.wrapping_add(1);
                 drop(queue);
                 wake.notify_all();
                 return;
@@ -286,6 +335,24 @@ impl CacheWriter {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let (next, _) = wake
+                .wait_timeout(queue, Duration::from_millis(20))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue = next;
+        }
+    }
+
+    /// Waits until every write enqueued *at or before* this call has finished
+    /// persisting to disk (fence semantics, so later foreground writes cannot
+    /// starve callers), or until `cancelled` becomes true.
+    fn wait_fence(&self, cancelled: &AtomicBool) {
+        let (lock, wake) = &*self.shared;
+        let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target_seq = queue.enqueued_seq;
+        while !queue.closed && (queue.completed_seq.wrapping_sub(target_seq) as i64) < 0 {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
@@ -355,6 +422,33 @@ impl RenderPipeline {
             broker,
             cache_writer,
             metrics,
+            preloaded_raw_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn with_broker_and_disk_cache_limit(
+        cache_root: PathBuf,
+        broker: ResourceBroker,
+        source_cache_capacity: usize,
+        disk_cache_max_bytes: u64,
+    ) -> Self {
+        let backend = Arc::new(RenderBackend::with_disk_cache_limit(
+            cache_root,
+            disk_cache_max_bytes,
+        ));
+        let metrics = Arc::new(PipelineMetrics::default());
+        let cache_writer = Arc::new(CacheWriter::new(
+            backend.clone(),
+            metrics.clone(),
+            CACHE_WRITER_QUEUE_CAPACITY,
+        ));
+        Self {
+            backend,
+            decoded_sources: Arc::new(DecodedSourceCache::new(source_cache_capacity)),
+            broker,
+            cache_writer,
+            metrics,
+            preloaded_raw_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -394,6 +488,50 @@ impl RenderPipeline {
             return false;
         };
         self.backend.has_disk_cache(&request, identity.as_ref())
+    }
+
+    /// Returns the on-disk byte size of a cached derivative if present. When
+    /// `touch` is true, also refreshes the entry's LRU recency in memory.
+    pub fn disk_cache_entry_bytes(
+        &self,
+        path: &std::path::Path,
+        variant: RenderVariant,
+        render_identity: RenderIdentity,
+        touch: bool,
+    ) -> Option<u64> {
+        if matches!(variant, RenderVariant::Full) {
+            return None;
+        }
+        let request = RenderRequest::with_identity(path.to_path_buf(), variant, render_identity);
+        let identity = self.backend.source_identity(&request).ok()?;
+        self.backend
+            .disk_cache_entry_bytes(&request, identity.as_ref(), touch)
+    }
+
+    pub fn disk_cache_max_bytes(&self) -> u64 {
+        self.backend.disk_cache_max_bytes()
+    }
+
+    pub fn disk_cache_eviction_count(&self) -> u64 {
+        self.backend.disk_cache_eviction_count()
+    }
+
+    pub fn disk_cache_clear_count(&self) -> u64 {
+        self.backend.disk_cache_clear_count()
+    }
+
+    pub fn set_disk_cache_max_bytes(&self, max_bytes: u64) -> bool {
+        self.backend.set_disk_cache_max_bytes(max_bytes)
+    }
+
+    pub fn prune_disk_cache(&self) -> Result<(), String> {
+        self.backend.prune_disk_cache()
+    }
+
+    /// Waits until all disk-cache writes enqueued up to this point have
+    /// finished persisting to disk (or `cancelled` becomes true).
+    pub fn flush_disk_cache_writes(&self, cancelled: &AtomicBool) {
+        self.cache_writer.wait_fence(cancelled);
     }
 
     pub fn stats(&self) -> PipelineStats {
@@ -581,32 +719,86 @@ impl RenderPipeline {
         let decode_started = Instant::now();
         let is_raw = plan.is_raw_decode();
         let decode_with_permits = || {
+            // Read RAW files under `DiskIo` *before* acquiring `Cpu`/`RawDecode`
+            // and *outside* `shared_compute_pool().install(...)` so large RAW
+            // reads neither thrash spinning disks across all CPU workers nor
+            // park Rayon compute threads in blocking disk I/O (`MAP_POPULATE`).
+            // Skip pre-buffering under `analysis_memory_budget` (which enforces
+            // strict per-image budgets and usually reads only an embedded JPEG
+            // preview) or when the aggregate 512 MiB preload RAM cap is full.
+            let (_preload_guard, preloaded_raw) = if is_raw
+                && plan.analysis_memory_budget().is_none()
+                && let Some(file_len) = identity.map(|id| id.length)
+                && let Some(reservation) =
+                    RawPreloadReservation::try_acquire(&self.preloaded_raw_bytes, file_len)
+            {
+                let _io = self
+                    .acquire_permit(ResourceKind::DiskIo, priority, mode.promotion(), cancelled)
+                    .ok_or_else(cancelled_image_error)?;
+                let source = self.backend.preload_raw_source(
+                    plan.request().path(),
+                    file_len.min(MAX_SINGLE_PRELOADED_RAW_BYTES),
+                    cancelled,
+                )?;
+                (Some(reservation), Some(source))
+            } else {
+                (None, None)
+            };
+            check_cancelled_image(cancelled)?;
             let (_cpu, _raw) =
                 self.acquire_compute_permits(is_raw, priority, mode.promotion(), cancelled)?;
             if is_raw {
-                crate::scheduler::shared_compute_pool()
-                    .install(|| self.backend.decode_source(plan, cancelled))
+                crate::scheduler::shared_compute_pool().install(|| {
+                    self.backend
+                        .decode_source_with_raw(plan, preloaded_raw, cancelled)
+                })
             } else {
                 self.backend.decode_source(plan, cancelled)
             }
         };
         // Acquire CPU/RAW decode permits ONLY inside the miss closure so
         // concurrent waiters on `DecodedSourceCache::Loading` and cache hits
-        // never pin decode permits while waiting.
-        let decoded = if mode.caches_decoded_source() && plan.caches_decoded_source() {
-            match identity {
-                Some(identity) => {
-                    let key = DecodedSourceKey::new(
-                        plan.request().path().to_path_buf(),
-                        identity.clone(),
-                    );
-                    self.decoded_sources
-                        .get_or_decode(key, cancelled, decode_with_permits)
-                }
-                None => decode_with_permits(),
+        // never pin decode permits while waiting. Skip inserting one-shot
+        // speculative background thumbnails into `DecodedSourceCache` (while
+        // still coalescing with in-flight `Loading` decodes, reusing any ready
+        // entry, and caching if promoted to foreground mid-decode) so bulk
+        // thumbnail warming does not pin dozens of full-resolution RAW buffers
+        // in RAM or evict actively viewed photos.
+        let effective_priority = mode
+            .promotion()
+            .map_or(priority, |cell| cell.get().max(priority));
+        let insert_decoded_source = mode.caches_decoded_source()
+            && plan.caches_decoded_source()
+            && !(effective_priority <= TaskPriority::Speculative
+                && matches!(plan.request().variant(), RenderVariant::Thumbnail { .. }));
+        let decoded = match (
+            mode.caches_decoded_source() && plan.caches_decoded_source(),
+            identity,
+        ) {
+            (true, Some(identity)) if insert_decoded_source => {
+                let key =
+                    DecodedSourceKey::new(plan.request().path().to_path_buf(), identity.clone());
+                self.decoded_sources
+                    .get_or_decode(key, cancelled, decode_with_permits)
             }
-        } else {
-            decode_with_permits()
+            (true, Some(identity)) => {
+                let key =
+                    DecodedSourceKey::new(plan.request().path().to_path_buf(), identity.clone());
+                match self.decoded_sources.get_or_wait_ready(&key, cancelled)? {
+                    Some(ready) => Ok(ready),
+                    None => {
+                        let result = decode_with_permits()?;
+                        let promoted = mode
+                            .promotion()
+                            .is_some_and(|cell| cell.get() > TaskPriority::Speculative);
+                        if promoted {
+                            self.decoded_sources.insert_ready(key, result.clone());
+                        }
+                        Ok(result)
+                    }
+                }
+            }
+            _ => decode_with_permits(),
         };
         self.metrics.source_decode.record(decode_started);
         decoded

@@ -35,6 +35,22 @@ impl PreviewRenderer {
         }
     }
 
+    pub fn with_broker_and_disk_cache_limit(
+        cache_root: PathBuf,
+        broker: ResourceBroker,
+        source_cache_capacity: usize,
+        disk_cache_max_bytes: u64,
+    ) -> Self {
+        Self {
+            pipeline: CoreRenderPipeline::with_broker_and_disk_cache_limit(
+                cache_root,
+                broker,
+                source_cache_capacity,
+                disk_cache_max_bytes,
+            ),
+        }
+    }
+
     pub fn with_source_cache_capacity(
         cache_root: PathBuf,
         parallelism: usize,
@@ -70,6 +86,41 @@ impl PreviewRenderer {
         render_identity: RenderIdentity,
     ) -> bool {
         self.pipeline.has_disk_cache(path, variant, render_identity)
+    }
+
+    pub fn disk_cache_entry_bytes(
+        &self,
+        path: &std::path::Path,
+        variant: RenderVariant,
+        render_identity: RenderIdentity,
+        touch: bool,
+    ) -> Option<u64> {
+        self.pipeline
+            .disk_cache_entry_bytes(path, variant, render_identity, touch)
+    }
+
+    pub fn disk_cache_max_bytes(&self) -> u64 {
+        self.pipeline.disk_cache_max_bytes()
+    }
+
+    pub fn disk_cache_eviction_count(&self) -> u64 {
+        self.pipeline.disk_cache_eviction_count()
+    }
+
+    pub fn disk_cache_clear_count(&self) -> u64 {
+        self.pipeline.disk_cache_clear_count()
+    }
+
+    pub fn set_disk_cache_max_bytes(&self, max_bytes: u64) -> bool {
+        self.pipeline.set_disk_cache_max_bytes(max_bytes)
+    }
+
+    pub fn prune_disk_cache(&self) -> Result<(), String> {
+        self.pipeline.prune_disk_cache()
+    }
+
+    pub fn flush_disk_cache_writes(&self, cancelled: &AtomicBool) {
+        self.pipeline.flush_disk_cache_writes(cancelled);
     }
 
     pub fn disk_cache_usage(&self) -> Result<crate::rendering::pipeline::DiskCacheUsage, String> {

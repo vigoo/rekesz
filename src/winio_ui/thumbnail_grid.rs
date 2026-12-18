@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::SystemTime,
 };
 
@@ -19,7 +19,6 @@ use rekesz::{
         thumbnail_display_path_for,
     },
     preview::{PreviewCache, PreviewState},
-    rendering::{RenderIdentity, RenderMode},
     ui::{self, ThemePalette},
 };
 
@@ -431,17 +430,4 @@ pub fn paint_thumbnail_grid(
     Ok((metrics, visible_rows, device_lost))
 }
 
-pub fn render_identity_for_path(
-    path: &Path,
-    developed: bool,
-    recipes: Option<&HashMap<PathBuf, catalog::RecipeEntry>>,
-) -> RenderIdentity {
-    if developed && let Some(entry) = recipes.and_then(|map| map.get(path)) {
-        return RenderIdentity {
-            mode: RenderMode::Developed,
-            recipe_digest: entry.digest,
-            renderer_model: catalog::RENDERER_MODEL_VERSION,
-        };
-    }
-    RenderIdentity::default()
-}
+pub use rekesz::controller::render_identity_for_path;

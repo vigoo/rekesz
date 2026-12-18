@@ -28,7 +28,7 @@ use crate::{
 mod broker;
 pub use broker::{
     BrokerSnapshot, PoolSnapshot, PromotionCell, ResourceBroker, ResourceKind, ResourcePermit,
-    TaskPriority, shared_compute_pool,
+    TaskPriority, configure_shared_compute_pool, shared_compute_pool,
 };
 
 mod tracker;
@@ -174,9 +174,20 @@ type PromotableExecutor = dyn Fn(&JobKey, JobPriority, &PromotionCell, &Arc<Atom
     + 'static;
 type DiskCacheProbe = dyn Fn(&JobKey) -> bool + Send + Sync + 'static;
 
+struct WorkerSlot {
+    retire: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+struct WorkerPool {
+    active: Vec<WorkerSlot>,
+    retired: Vec<JoinHandle<()>>,
+    next_id: usize,
+}
+
 pub struct RenderScheduler {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Mutex<WorkerPool>,
     maintenance_admission: MaintenanceAdmission,
 }
 
@@ -212,6 +223,7 @@ struct Job {
     queued_at: Instant,
     cancelled: Arc<AtomicBool>,
     promotion: PromotionCell,
+    worker_retire: Option<Arc<AtomicBool>>,
 }
 
 struct Subscriber {
@@ -321,6 +333,7 @@ impl RenderScheduler {
         broker: Option<ResourceBroker>,
     ) -> Self {
         assert!(parallelism > 0, "render parallelism must be positive");
+        let parallelism = parallelism.clamp(1, crate::config::MAX_JOB_PARALLELISM);
         let maintenance_admission = MaintenanceAdmission::new();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -343,25 +356,91 @@ impl RenderScheduler {
             aging_interval,
             maintenance_admission: maintenance_admission.clone(),
         });
-        let workers = (0..parallelism)
+        let active = (0..parallelism)
             .map(|index| {
                 let shared = shared.clone();
-                // With more than one slot, keep one worker free of near and
-                // speculative work. It may serve visible thumbnails while the
-                // user is looking at the grid; opening an image clears that
-                // scope and cooperatively cancels the thumbnail if necessary.
-                let foreground_only = parallelism > 1 && index == 0;
-                thread::Builder::new()
+                let retire = Arc::new(AtomicBool::new(false));
+                let retire_worker = Arc::clone(&retire);
+                let handle = thread::Builder::new()
                     .name(format!("rekesz-render-{index}"))
-                    .spawn(move || worker_loop(shared, foreground_only))
-                    .expect("failed to start render worker")
+                    .spawn(move || worker_loop(shared, index, retire_worker))
+                    .expect("failed to start render worker");
+                WorkerSlot { retire, handle }
             })
             .collect();
         Self {
             shared,
-            workers,
+            workers: Mutex::new(WorkerPool {
+                active,
+                retired: Vec::new(),
+                next_id: parallelism,
+            }),
             maintenance_admission,
         }
+    }
+
+    /// Returns the currently configured render worker count.
+    pub fn parallelism(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .parallelism
+    }
+
+    /// Live-resizes the render worker pool without cancelling or dropping
+    /// in-flight jobs. Extra workers retire cleanly after finishing their
+    /// current job; new workers start immediately and begin draining the queue.
+    pub fn set_parallelism(&self, parallelism: usize) {
+        let target = parallelism.clamp(1, crate::config::MAX_JOB_PARALLELISM);
+        let mut pool = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.retired.retain(|handle| !handle.is_finished());
+
+        // Hold `shared.state` across `state.parallelism` update AND setting
+        // `retire = true` on drained slots (strict lock order `workers -> state`)
+        // so retiring workers cannot observe `retire == false` and steal a new
+        // job or miss the condvar wakeup.
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.shutdown {
+            return;
+        }
+        state.parallelism = target;
+
+        let current = pool.active.len();
+        if target > current {
+            for index in current..target {
+                let shared = self.shared.clone();
+                let retire = Arc::new(AtomicBool::new(false));
+                let retire_worker = Arc::clone(&retire);
+                let thread_id = pool.next_id;
+                pool.next_id = pool.next_id.wrapping_add(1);
+                let handle = thread::Builder::new()
+                    .name(format!("rekesz-render-{thread_id}"))
+                    .spawn(move || worker_loop(shared, index, retire_worker))
+                    .expect("failed to start render worker");
+                pool.active.push(WorkerSlot { retire, handle });
+            }
+        } else if target < current {
+            let WorkerPool {
+                active, retired, ..
+            } = &mut *pool;
+            for slot in active.drain(target..) {
+                slot.retire.store(true, Ordering::Release);
+                if !slot.handle.is_finished() {
+                    retired.push(slot.handle);
+                }
+            }
+        }
+        drop(state);
+        drop(pool);
+        self.shared.wake.notify_all();
     }
 
     /// Atomically replaces all demand belonging to `scope` and returns
@@ -371,33 +450,71 @@ impl RenderScheduler {
         scope: DemandScopeId,
         demands: Vec<JobDemand>,
     ) -> Vec<Subscription> {
-        let desired: HashSet<JobKey> = demands.iter().map(|demand| demand.key.clone()).collect();
+        self.apply_scope_demands(scope, demands, true)
+    }
+
+    /// Adds demands to `scope` without removing or re-submitting existing
+    /// entries in `scope`. Useful for continuous sliding-window background
+    /// queues so already-completed items are never accidentally re-queued.
+    pub fn add_to_scope(&self, scope: DemandScopeId, demands: Vec<JobDemand>) -> Vec<Subscription> {
+        if demands.is_empty() {
+            return Vec::new();
+        }
+        self.apply_scope_demands(scope, demands, false)
+    }
+
+    fn apply_scope_demands(
+        &self,
+        scope: DemandScopeId,
+        demands: Vec<JobDemand>,
+        replace_existing: bool,
+    ) -> Vec<Subscription> {
         let mut cancelled_senders = Vec::new();
         let mut subscriptions = Vec::new();
         let mut state = self.shared.state.lock().unwrap();
 
-        let existing_keys: Vec<JobKey> = state
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.demands.contains_key(&scope))
-            .map(|(key, _)| key.clone())
-            .chain(
-                state
-                    .pending
-                    .iter()
-                    .filter(|(_, job)| job.demands.contains_key(&scope))
-                    .map(|(key, _)| key.clone()),
-            )
-            .collect();
-        for key in existing_keys {
-            if desired.contains(&key) {
-                continue;
+        if replace_existing {
+            let desired: HashSet<JobKey> =
+                demands.iter().map(|demand| demand.key.clone()).collect();
+            let existing_keys: Vec<JobKey> = state
+                .jobs
+                .iter()
+                .filter(|(_, job)| job.demands.contains_key(&scope))
+                .map(|(key, _)| key.clone())
+                .chain(
+                    state
+                        .pending
+                        .iter()
+                        .filter(|(_, job)| job.demands.contains_key(&scope))
+                        .map(|(key, _)| key.clone()),
+                )
+                .collect();
+            for key in existing_keys {
+                if desired.contains(&key) {
+                    continue;
+                }
+                remove_scope_interest(&mut state, &key, scope, &mut cancelled_senders);
             }
-            remove_scope_interest(&mut state, &key, scope, &mut cancelled_senders);
+        }
+
+        // Merge duplicate keys in `demands` by taking the highest priority and
+        // OR'ing `subscribe` so duplicate entries never downgrade priority or
+        // attach redundant subscribers.
+        let mut merged_demands: Vec<JobDemand> = Vec::with_capacity(demands.len());
+        let mut merged_index: HashMap<JobKey, usize> = HashMap::with_capacity(demands.len());
+        for demand in demands {
+            if let Some(&idx) = merged_index.get(&demand.key) {
+                let existing = &mut merged_demands[idx];
+                existing.priority = existing.priority.max(demand.priority);
+                existing.subscribe |= demand.subscribe;
+            } else {
+                merged_index.insert(demand.key.clone(), merged_demands.len());
+                merged_demands.push(demand);
+            }
         }
 
         let mut promoted_running = false;
-        for demand in demands {
+        for demand in merged_demands {
             let needs_successor = state.jobs.get(&demand.key).is_some_and(|job| {
                 job.status == JobStatus::Running && job.cancelled.load(Ordering::Acquire)
             });
@@ -413,6 +530,7 @@ impl RenderScheduler {
                     state.pending.get_mut(&demand.key).unwrap(),
                     scope,
                     &demand,
+                    replace_existing,
                     &mut subscriptions,
                 );
                 continue;
@@ -425,7 +543,7 @@ impl RenderScheduler {
                     .insert(demand.key.clone(), new_queued_job(sequence));
             }
             let job = state.jobs.get_mut(&demand.key).unwrap();
-            let promoted = add_demand(job, scope, &demand, &mut subscriptions);
+            let promoted = add_demand(job, scope, &demand, replace_existing, &mut subscriptions);
             if promoted && job.status == JobStatus::Running {
                 promoted_running = true;
             }
@@ -555,11 +673,19 @@ fn has_foreground_demand(state: &State) -> bool {
         })
 }
 
+fn job_is_retiring(job: &Job) -> bool {
+    job.worker_retire
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn preempt_lower_priority(state: &mut State) {
     // Derive needed worker slots directly from all currently queued foreground
     // jobs so in-place priority updates on already-running jobs never cause
     // spurious preemption and back-to-back `replace_scope` calls never
-    // double-count idle/cancelling slots.
+    // double-count idle/cancelling slots. Exclude retiring workers from both
+    // slot counts and preemption targets because cancelling a retiring worker
+    // causes it to exit rather than pick up the queued foreground job.
     let mut queued_foreground: Vec<JobPriority> = state
         .queue
         .iter()
@@ -570,11 +696,20 @@ fn preempt_lower_priority(state: &mut State) {
         return;
     }
     queued_foreground.sort_by(|left, right| right.cmp(left));
-    let idle_workers = state.parallelism.saturating_sub(state.running);
+    let active_running = state
+        .jobs
+        .values()
+        .filter(|job| job.status == JobStatus::Running && !job_is_retiring(job))
+        .count();
+    let idle_workers = state.parallelism.saturating_sub(active_running);
     let already_cancelling = state
         .jobs
         .values()
-        .filter(|job| job.status == JobStatus::Running && job.cancelled.load(Ordering::Acquire))
+        .filter(|job| {
+            job.status == JobStatus::Running
+                && !job_is_retiring(job)
+                && job.cancelled.load(Ordering::Acquire)
+        })
         .count();
     let available_slots = idle_workers.saturating_add(already_cancelling);
     if queued_foreground.len() <= available_slots {
@@ -587,6 +722,7 @@ fn preempt_lower_priority(state: &mut State) {
             .iter()
             .filter(|(_, job)| {
                 job.status == JobStatus::Running
+                    && !job_is_retiring(job)
                     && !job.cancelled.load(Ordering::Acquire)
                     && effective_priority(job)
                         .is_some_and(|priority| priority.class < incoming_priority.class)
@@ -649,7 +785,19 @@ impl Drop for RenderScheduler {
             self.maintenance_admission.set_foreground_blocked(false);
         }
         self.shared.wake.notify_all();
-        let workers = std::mem::take(&mut self.workers);
+        let workers: Vec<JoinHandle<()>> = {
+            let mut pool = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut all = Vec::with_capacity(pool.active.len() + pool.retired.len());
+            for slot in pool.active.drain(..) {
+                slot.retire.store(true, Ordering::Release);
+                all.push(slot.handle);
+            }
+            all.append(&mut pool.retired);
+            all
+        };
         if !workers.is_empty() {
             // PictureBrowser is dropped on the UI thread. Reap workers without
             // blocking window shutdown on a currently non-preemptible RAW call.
@@ -691,6 +839,7 @@ fn new_queued_job(sequence: u64) -> Job {
         queued_at: Instant::now(),
         cancelled: Arc::new(AtomicBool::new(false)),
         promotion: PromotionCell::new(TaskPriority::Speculative),
+        worker_retire: None,
     }
 }
 
@@ -698,12 +847,27 @@ fn add_demand(
     job: &mut Job,
     scope: DemandScopeId,
     demand: &JobDemand,
+    replace_existing: bool,
     subscriptions: &mut Vec<Subscription>,
 ) -> bool {
-    job.demands.insert(scope, demand.priority);
-    let promoted = job
-        .promotion
-        .promote(TaskPriority::from(demand.priority.class));
+    if replace_existing {
+        job.demands.insert(scope, demand.priority);
+    } else {
+        job.demands
+            .entry(scope)
+            .and_modify(|existing| *existing = (*existing).max(demand.priority))
+            .or_insert(demand.priority);
+    }
+    // Only promote `job.promotion` once the job is actively `Running`; queued
+    // jobs initialize a fresh `PromotionCell` upon dispatch in `worker_loop` so
+    // temporary foreground interest that disappears before execution never
+    // permanently pins the job at foreground priority.
+    let promoted = if job.status == JobStatus::Running {
+        job.promotion
+            .promote(TaskPriority::from(demand.priority.class))
+    } else {
+        false
+    };
     if demand.subscribe {
         let (sender, receiver) = oneshot::channel();
         job.subscribers.push(Subscriber { scope, sender });
@@ -847,14 +1011,19 @@ fn pop_next_job(state: &mut State, foreground_only: bool) -> Option<(JobKey, Job
     Some((key, priority))
 }
 
-fn worker_loop(shared: Arc<Shared>, foreground_only: bool) {
+fn worker_loop(shared: Arc<Shared>, worker_index: usize, retire: Arc<AtomicBool>) {
     loop {
         let (key, mut priority, promotion, cancellation, has_subscribers, started_at) = {
             let mut state = shared.state.lock().unwrap();
             loop {
-                if state.shutdown {
+                if state.shutdown || retire.load(Ordering::Acquire) {
                     return;
                 }
+                // With more than one slot, keep worker 0 free of near and
+                // speculative work. It may serve visible thumbnails while the
+                // user is looking at the grid; opening an image clears that
+                // scope and cooperatively cancels the thumbnail if necessary.
+                let foreground_only = state.parallelism > 1 && worker_index == 0;
                 if !foreground_only {
                     age_queued_jobs(&mut state, shared.aging_interval);
                 }
@@ -864,7 +1033,8 @@ fn worker_loop(shared: Arc<Shared>, foreground_only: bool) {
                             continue;
                         };
                         job.status = JobStatus::Running;
-                        job.promotion.promote(TaskPriority::from(priority.class));
+                        job.promotion = PromotionCell::new(TaskPriority::from(priority.class));
+                        job.worker_retire = Some(Arc::clone(&retire));
                         (
                             job.promotion.clone(),
                             job.cancelled.clone(),

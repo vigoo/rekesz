@@ -21,6 +21,27 @@ use super::{
     tracker::{TaskGuard, TaskRegistry, TrackedTaskKind, TrackedTaskSnapshot, TrackedTaskStatus},
 };
 
+const MAX_COMPUTE_POOL_THREADS: usize = crate::config::MAX_JOB_PARALLELISM;
+static COMPUTE_POOL_THREADS: AtomicUsize = AtomicUsize::new(0);
+static COMPUTE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+/// Records a startup thread-count floor for [`shared_compute_pool`] before it
+/// is first initialized. Returns `true` if accepted before pool creation, or
+/// `false` if the singleton pool was already initialized. The pool always
+/// allocates at least `available_parallelism()` threads (bounded to `2..=64`)
+/// so live `job_parallelism` increases can utilize all host cores without
+/// restarting.
+pub fn configure_shared_compute_pool(threads: usize) -> bool {
+    if COMPUTE_POOL.get().is_some() {
+        return false;
+    }
+    COMPUTE_POOL_THREADS.store(
+        threads.clamp(1, MAX_COMPUTE_POOL_THREADS),
+        Ordering::Release,
+    );
+    true
+}
+
 /// Shared bounded Rayon compute pool for pure CPU compute work (RAW decode &
 /// linear transform and recognition HNSW index builds).
 ///
@@ -28,12 +49,17 @@ use super::{
 /// *before* entering `install(...)` so compute threads never park waiting on
 /// each other.
 pub fn shared_compute_pool() -> &'static rayon::ThreadPool {
-    static COMPUTE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     COMPUTE_POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
+        let host = std::thread::available_parallelism()
             .map(usize::from)
-            .unwrap_or(2)
-            .clamp(2, 8);
+            .unwrap_or(2);
+        let configured = COMPUTE_POOL_THREADS.load(Ordering::Acquire);
+        // Size the process-wide compute pool to at least the host's logical
+        // CPU count (or an explicit higher startup setting) so raising
+        // `job_parallelism` live in Settings immediately utilizes all cores
+        // without restarting. Concurrency stays strictly bounded by
+        // `ResourceBroker`.
+        let threads = host.max(configured).clamp(2, MAX_COMPUTE_POOL_THREADS);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("rekesz-compute-{index}"))
@@ -306,8 +332,8 @@ impl Drop for ResourcePermit {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.available = (state.available + self.units).min(self.pool.capacity);
         state.active = state.active.saturating_sub(self.units);
+        state.available = state.capacity.saturating_sub(state.active);
         if self.foreground {
             state.foreground_active = state.foreground_active.saturating_sub(1);
         }
@@ -323,13 +349,13 @@ struct ResourcePool {
     name: &'static str,
     state: Mutex<PoolState>,
     wake: Condvar,
-    capacity: usize,
-    foreground_reserve: usize,
     background_grace: Duration,
     foreground: Arc<ForegroundTracker>,
 }
 
 struct PoolState {
+    capacity: usize,
+    foreground_reserve: usize,
     available: usize,
     active: usize,
     foreground_active: usize,
@@ -398,12 +424,28 @@ impl ResourceBroker {
         }
     }
 
-    /// Derives default pool capacities from application settings.
+    /// Derives default pool capacities from application settings. Keeps at
+    /// least 2 `DiskIo` slots (1 foreground reserve + 1 background) even on
+    /// single-worker configurations so foreground directory/cache reads stay
+    /// responsive during background scans.
     pub fn for_parallelism(job_parallelism: usize, raw_parallelism: usize) -> Self {
-        let cpu = job_parallelism.max(1);
-        let raw_decode = raw_parallelism.max(1);
-        let disk_io = if cpu <= 1 { 1 } else { (cpu + 1).min(6) };
+        let cpu = job_parallelism.clamp(1, crate::config::MAX_JOB_PARALLELISM);
+        let raw_decode = raw_parallelism.clamp(1, cpu);
+        let disk_io = (cpu + 1).clamp(2, 6);
         Self::new(cpu, raw_decode, disk_io)
+    }
+
+    /// Live-updates CPU, RAW decode, and Disk I/O permit capacities for all
+    /// subsystems sharing this broker without restarting or interrupting
+    /// in-flight permits.
+    pub fn reconfigure_parallelism(&self, job_parallelism: usize, raw_parallelism: usize) {
+        let cpu = job_parallelism.clamp(1, crate::config::MAX_JOB_PARALLELISM);
+        let raw_decode = raw_parallelism.clamp(1, cpu);
+        let disk_io = (cpu + 1).clamp(2, 6);
+        self.cpu.set_capacity(cpu, usize::from(cpu > 1));
+        self.raw_decode
+            .set_capacity(raw_decode, usize::from(raw_decode > 1));
+        self.disk_io.set_capacity(disk_io, usize::from(disk_io > 1));
     }
 
     #[cfg(test)]
@@ -577,6 +619,8 @@ impl ResourcePool {
         Self {
             name,
             state: Mutex::new(PoolState {
+                capacity,
+                foreground_reserve: foreground_reserve.min(capacity.saturating_sub(1)),
                 available: capacity,
                 active: 0,
                 foreground_active: 0,
@@ -584,11 +628,22 @@ impl ResourcePool {
                 waiters: HashMap::new(),
             }),
             wake: Condvar::new(),
-            capacity,
-            foreground_reserve: foreground_reserve.min(capacity.saturating_sub(1)),
             background_grace,
             foreground,
         }
+    }
+
+    fn set_capacity(&self, capacity: usize, foreground_reserve: usize) {
+        let capacity = capacity.max(1);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.capacity = capacity;
+        state.foreground_reserve = foreground_reserve.min(capacity.saturating_sub(1));
+        state.available = capacity.saturating_sub(state.active);
+        drop(state);
+        self.wake.notify_all();
     }
 
     fn snapshot(&self) -> PoolSnapshot {
@@ -602,7 +657,7 @@ impl ResourcePool {
             .filter(|waiter| waiter.priority.current().is_foreground())
             .count();
         PoolSnapshot {
-            capacity: self.capacity,
+            capacity: state.capacity,
             active: state.active,
             waiters: state.waiters.len(),
             foreground_active: state.foreground_active,
@@ -630,7 +685,7 @@ impl ResourcePool {
         &self,
         base: TaskPriority,
         units: usize,
-        available: usize,
+        state: &PoolState,
         grace_elapsed: bool,
     ) -> bool {
         // While an Interactive operation (e.g. full-screen RAW decode or
@@ -644,10 +699,10 @@ impl ResourcePool {
             units
         } else {
             units
-                .saturating_add(self.foreground_reserve)
-                .min(self.capacity)
+                .saturating_add(state.foreground_reserve)
+                .min(state.capacity)
         };
-        available >= required
+        state.available >= required
     }
 
     fn acquire(
@@ -659,7 +714,7 @@ impl ResourcePool {
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        let units = requested.min(self.capacity).max(1);
+        let requested_units = requested.max(1);
         let enqueued = Instant::now();
         let mut next_heartbeat = Duration::from_secs(10);
 
@@ -677,7 +732,7 @@ impl ResourcePool {
             ticket,
             Waiter {
                 priority,
-                units,
+                units: requested_units,
                 enqueued,
                 foreground_guard: initial_fg,
             },
@@ -699,6 +754,7 @@ impl ResourcePool {
             // Snapshot each waiter's priority once per iteration so concurrent
             // `PromotionCell::promote` calls cannot cause torn decisions or
             // misreport the admitted priority.
+            let capacity = state.capacity;
             let (my_base, my_enqueued, my_units) = {
                 let me = state.waiters.get_mut(&ticket).expect("waiter registered");
                 let base = me.priority.current();
@@ -713,11 +769,11 @@ impl ResourcePool {
                         }
                     }
                 }
-                (base, me.enqueued, me.units)
+                (base, me.enqueued, me.units.min(capacity).max(1))
             };
             let (my_effective, my_grace_elapsed) =
                 self.waiter_effective_priority(my_base, my_enqueued, now);
-            let my_fits = self.waiter_can_fit(my_base, my_units, state.available, my_grace_elapsed);
+            let my_fits = self.waiter_can_fit(my_base, my_units, &state, my_grace_elapsed);
 
             let admissible = if my_fits {
                 // Strict `(effective_priority, FIFO)` ordering prevents both
@@ -756,8 +812,8 @@ impl ResourcePool {
                 } else {
                     None
                 };
-                state.available -= units;
-                state.active += units;
+                state.available -= my_units;
+                state.active += my_units;
                 if foreground {
                     state.foreground_active += 1;
                 }
@@ -768,7 +824,7 @@ impl ResourcePool {
                         self.name,
                         crate::trace::secs(waited),
                         state.active,
-                        self.capacity,
+                        state.capacity,
                         state.waiters.len(),
                     ));
                 } else if !foreground && waited >= Duration::from_secs(5) {
@@ -791,7 +847,7 @@ impl ResourcePool {
                 return Some((
                     ResourcePermit {
                         pool: Arc::clone(self),
-                        units,
+                        units: my_units,
                         foreground,
                         foreground_guard,
                     },

@@ -8,7 +8,8 @@ use winio::prelude::*;
 use rekesz::{
     config::{
         AppSettings, FaceCropDiskCachePolicy, FaceGpuPolicy, FaceRecognitionSensitivity,
-        OnlineMapPermission, PairPreference,
+        HardwareProfile, MAX_JOB_PARALLELISM, OnlineMapPermission, PairPreference,
+        format_render_cache_limit, render_cache_slider_stops,
     },
     controller::{SETTINGS_CATEGORIES, settings_row_visible},
     ui,
@@ -18,6 +19,7 @@ pub struct SettingsDialogInit<'a> {
     pub owner: BorrowedWindow<'a>,
     pub settings: AppSettings,
     pub initial_category: Option<&'static str>,
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,7 +32,15 @@ pub struct SettingsDialog {
     draft: AppSettings,
     active_category: &'static str,
     search_query: String,
+    has_notice: bool,
+    notice_len: usize,
+    error_text_len: usize,
+    initial_render_cache_bytes: u64,
+    render_cache_bytes: u64,
+    render_cache_stops: Vec<u64>,
+    synced_slider_pos: usize,
 
+    notice_label: Child<Label>,
     category_list: Child<ListBox>,
     search_edit: Child<Edit>,
 
@@ -49,10 +59,15 @@ pub struct SettingsDialog {
 
     img_cache_label: Child<Label>,
     img_cache_edit: Child<Edit>,
+    render_cache_label: Child<Label>,
+    render_cache_slider: Child<Slider>,
+    render_cache_value_label: Child<Label>,
     job_par_label: Child<Label>,
     job_par_edit: Child<Edit>,
     raw_par_label: Child<Label>,
     raw_par_edit: Child<Edit>,
+    hw_defaults_hint: Child<Label>,
+    hw_defaults_btn: Child<Button>,
 
     auto_face_check: Child<CheckBox>,
     face_workers_label: Child<Label>,
@@ -89,11 +104,51 @@ pub enum SettingsDialogMessage {
     SearchChanged,
     BrowseRoot,
     BrowseCache,
+    RenderCacheSliderChanged,
+    ResetToDefaults,
     Save,
     Cancel,
 }
 
 impl SettingsDialog {
+    fn sync_render_cache_slider(&mut self, bytes: u64) -> Result<()> {
+        if bytes > 0 && !self.render_cache_stops.contains(&bytes) {
+            self.render_cache_stops.push(bytes);
+            self.render_cache_stops.sort_unstable();
+            self.render_cache_slider
+                .set_maximum(self.render_cache_stops.len().saturating_sub(1))?;
+        }
+        let pos = self
+            .render_cache_stops
+            .iter()
+            .position(|&stop| stop == bytes)
+            .unwrap_or(0);
+        self.render_cache_bytes = bytes;
+        self.synced_slider_pos = pos;
+        self.render_cache_slider.set_pos(pos)?;
+        self.render_cache_value_label
+            .set_text(format_render_cache_limit(bytes))?;
+        Ok(())
+    }
+
+    fn populate_hardware_controls(&mut self, s: &AppSettings) -> Result<()> {
+        self.img_cache_edit
+            .set_text(s.image_cache_size.to_string())?;
+        self.sync_render_cache_slider(s.render_cache_bytes)?;
+        self.job_par_edit.set_text(s.job_parallelism.to_string())?;
+        self.raw_par_edit.set_text(s.raw_parallelism.to_string())?;
+        self.face_workers_edit
+            .set_text(s.face_workers.to_string())?;
+        self.face_mem_edit
+            .set_text((s.face_worker_memory_bytes / (1024 * 1024)).to_string())?;
+        self.map_cache_edit.set_text(
+            (s.map_cache_bytes / (1024 * 1024 * 1024))
+                .max(1)
+                .to_string(),
+        )?;
+        Ok(())
+    }
+
     fn apply_visibility(&mut self) -> Result<()> {
         let heading = if self.search_query.trim().is_empty() {
             SETTINGS_CATEGORIES
@@ -126,6 +181,11 @@ impl SettingsDialog {
         self.img_cache_label.set_visible(v_ic)?;
         self.img_cache_edit.set_visible(v_ic)?;
 
+        let v_rc = vis("performance", "Render disk cache limit");
+        self.render_cache_label.set_visible(v_rc)?;
+        self.render_cache_slider.set_visible(v_rc)?;
+        self.render_cache_value_label.set_visible(v_rc)?;
+
         let v_jp = vis("performance", "Render worker threads");
         self.job_par_label.set_visible(v_jp)?;
         self.job_par_edit.set_visible(v_jp)?;
@@ -133,6 +193,13 @@ impl SettingsDialog {
         let v_rp = vis("performance", "RAW decode concurrency");
         self.raw_par_label.set_visible(v_rp)?;
         self.raw_par_edit.set_visible(v_rp)?;
+
+        let v_hw = vis(
+            "performance",
+            "Use recommended hardware defaults auto-detect thread counts cache limits",
+        );
+        self.hw_defaults_hint.set_visible(v_hw)?;
+        self.hw_defaults_btn.set_visible(v_hw)?;
 
         let v_af = vis("faces", "Automatic face analysis");
         self.auto_face_check.set_visible(v_af)?;
@@ -206,6 +273,7 @@ impl SettingsDialog {
             .parse::<usize>()
             .map_err(|_| "Image cache size must be a positive integer.".to_owned())?
             .max(1);
+        next.render_cache_bytes = self.render_cache_bytes;
         next.job_parallelism = self
             .job_par_edit
             .text()
@@ -213,7 +281,7 @@ impl SettingsDialog {
             .trim()
             .parse::<usize>()
             .map_err(|_| "Render workers must be a positive integer.".to_owned())?
-            .max(1);
+            .clamp(1, MAX_JOB_PARALLELISM);
         next.raw_parallelism = self
             .raw_par_edit
             .text()
@@ -221,7 +289,7 @@ impl SettingsDialog {
             .trim()
             .parse::<usize>()
             .map_err(|_| "RAW decode concurrency must be a positive integer.".to_owned())?
-            .max(1);
+            .clamp(1, next.job_parallelism);
         next.automatic_face_analysis = self
             .auto_face_check
             .is_checked()
@@ -232,7 +300,8 @@ impl SettingsDialog {
             .map_err(|e| e.to_string())?
             .trim()
             .parse::<usize>()
-            .map_err(|_| "Face workers must be a non-negative integer.".to_owned())?;
+            .map_err(|_| "Face workers must be a positive integer.".to_owned())?
+            .clamp(1, next.job_parallelism);
         let mem_mib = self
             .face_mem_edit
             .text()
@@ -241,7 +310,9 @@ impl SettingsDialog {
             .parse::<u64>()
             .map_err(|_| "Face worker memory must be a positive integer (MiB).".to_owned())?
             .max(128);
-        next.face_worker_memory_bytes = mem_mib * 1024 * 1024;
+        next.face_worker_memory_bytes = mem_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "Face worker memory limit is too large.".to_owned())?;
 
         next.face_crop_disk_cache = match self
             .face_cache_combo
@@ -278,7 +349,9 @@ impl SettingsDialog {
             .parse::<u64>()
             .map_err(|_| "Map cache limit must be an integer (GiB).".to_owned())?
             .max(1);
-        next.map_cache_bytes = map_gib * 1024 * 1024 * 1024;
+        next.map_cache_bytes = map_gib
+            .checked_mul(1024 * 1024 * 1024)
+            .ok_or_else(|| "Map cache limit is too large.".to_owned())?;
         next.import_include_duplicates = self
             .import_dups_check
             .is_checked()
@@ -295,11 +368,26 @@ impl Component for SettingsDialog {
 
     async fn init(init: Self::Init<'_>, _sender: &ComponentSender<Self>) -> Result<Self> {
         let s = init.settings.clone();
+        let notice_text = init.notice.unwrap_or_default();
+        let has_notice = !notice_text.trim().is_empty();
+        let notice_len = notice_text.chars().count();
+        let render_cache_stops = render_cache_slider_stops(&[s.render_cache_bytes]);
+        let initial_render_cache_pos = render_cache_stops
+            .iter()
+            .position(|&stop| stop == s.render_cache_bytes)
+            .unwrap_or(0);
+        let initial_render_cache_label = format_render_cache_limit(s.render_cache_bytes);
+        let dialog_height = if has_notice { 604.0 } else { 540.0 };
         let dialog_init = DialogInit::new(init.owner).modal(true).resizable(true);
         init! {
             dialog: Dialog = (dialog_init) => {
                 text: "Settings",
-                size: Size::new(760.0, 540.0),
+                size: Size::new(760.0, dialog_height),
+            },
+            notice_label: Label = (&dialog) => {
+                text: notice_text,
+                word_wrap: true,
+                visible: has_notice,
             },
             category_list: ListBox = (&dialog),
             search_edit: Edit = (&dialog) => {
@@ -324,10 +412,27 @@ impl Component for SettingsDialog {
 
             img_cache_label: Label = (&scroll) => { text: "Image cache size (entries):" },
             img_cache_edit: Edit = (&scroll) => { text: s.image_cache_size.to_string() },
+            render_cache_label: Label = (&scroll) => { text: "Render disk cache limit:" },
+            render_cache_slider: Slider = (&scroll) => {
+                minimum: 0,
+                maximum: render_cache_stops.len().saturating_sub(1),
+                pos: initial_render_cache_pos,
+                freq: 1,
+                tick_pos: TickPosition::BottomRight,
+            },
+            render_cache_value_label: Label = (&scroll) => {
+                text: initial_render_cache_label,
+                halign: HAlign::Right,
+            },
             job_par_label: Label = (&scroll) => { text: "Render worker threads:" },
             job_par_edit: Edit = (&scroll) => { text: s.job_parallelism.to_string() },
             raw_par_label: Label = (&scroll) => { text: "RAW decode concurrency:" },
             raw_par_edit: Edit = (&scroll) => { text: s.raw_parallelism.to_string() },
+            hw_defaults_hint: Label = (&scroll) => {
+                text: "Auto-detect thread counts and cache limits for this computer (keeps library paths and preferences unchanged).",
+                word_wrap: true,
+            },
+            hw_defaults_btn: Button = (&scroll) => { text: "Use Recommended Hardware Defaults" },
 
             auto_face_check: CheckBox = (&scroll) => {
                 text: "Automatic background face analysis",
@@ -405,14 +510,27 @@ impl Component for SettingsDialog {
             OnlineMapPermission::Disabled => 2,
         })?;
 
+        if has_notice {
+            notice_label.set_text_color(Some(ui::ThemePalette::current().error_text()))?;
+        }
+        hw_defaults_hint.set_text_color(Some(ui::ThemePalette::current().system.secondary_text))?;
         error_label.set_text_color(Some(ui::ThemePalette::current().error_text()))?;
         dialog.set_default_button(Some(&save_btn))?;
         dialog.center_on_owner()?;
 
+        let render_cache_bytes = s.render_cache_bytes;
         let mut dlg = Self {
             draft: s,
             active_category: initial_cat,
             search_query: String::new(),
+            has_notice,
+            notice_len,
+            error_text_len: 0,
+            initial_render_cache_bytes: render_cache_bytes,
+            render_cache_bytes,
+            render_cache_stops,
+            synced_slider_pos: initial_render_cache_pos,
+            notice_label,
             category_list,
             search_edit,
             section_heading,
@@ -426,10 +544,15 @@ impl Component for SettingsDialog {
             pair_combo,
             img_cache_label,
             img_cache_edit,
+            render_cache_label,
+            render_cache_slider,
+            render_cache_value_label,
             job_par_label,
             job_par_edit,
             raw_par_label,
             raw_par_edit,
+            hw_defaults_hint,
+            hw_defaults_btn,
             auto_face_check,
             face_workers_label,
             face_workers_edit,
@@ -465,6 +588,7 @@ impl Component for SettingsDialog {
                 DialogEvent::Accept => SettingsDialogMessage::Save,
                 DialogEvent::Cancel | DialogEvent::Close => SettingsDialogMessage::Cancel,
             },
+            self.notice_label => {},
             self.category_list => {
                 ListBoxEvent::Select => SettingsDialogMessage::CategoryChanged,
             },
@@ -483,10 +607,17 @@ impl Component for SettingsDialog {
             self.pair_combo => {},
             self.img_cache_label => {},
             self.img_cache_edit => {},
+            self.render_cache_label => {},
+            self.render_cache_slider => {
+                SliderEvent::Change => SettingsDialogMessage::RenderCacheSliderChanged,
+            },
+            self.render_cache_value_label => {},
             self.job_par_label => {},
             self.job_par_edit => {},
             self.raw_par_label => {},
             self.raw_par_edit => {},
+            self.hw_defaults_hint => {},
+            self.hw_defaults_btn => { ButtonEvent::Click => SettingsDialogMessage::ResetToDefaults },
             self.auto_face_check => {},
             self.face_workers_label => {},
             self.face_workers_edit => {},
@@ -512,6 +643,7 @@ impl Component for SettingsDialog {
     async fn update_children(&mut self) -> Result<bool> {
         let a: Result<bool> = update_children!(
             self.dialog,
+            self.notice_label,
             self.category_list,
             self.search_edit,
             self.scroll,
@@ -526,6 +658,9 @@ impl Component for SettingsDialog {
             self.pair_combo,
             self.img_cache_label,
             self.img_cache_edit,
+            self.render_cache_label,
+            self.render_cache_slider,
+            self.render_cache_value_label,
             self.job_par_label,
             self.job_par_edit,
             self.raw_par_label,
@@ -548,6 +683,8 @@ impl Component for SettingsDialog {
             self.map_cache_label,
             self.map_cache_edit,
             self.import_dups_check,
+            self.hw_defaults_hint,
+            self.hw_defaults_btn,
             self.error_label,
             self.save_btn,
             self.cancel_btn
@@ -601,6 +738,59 @@ impl Component for SettingsDialog {
                 }
                 Ok(true)
             }
+            SettingsDialogMessage::RenderCacheSliderChanged => {
+                let pos = self.render_cache_slider.pos()?;
+                // Ignore programmatic `Slider::set_pos` notifications emitted
+                // on Qt6 / Win32 when `pos` matches what we already synced.
+                if pos == self.synced_slider_pos {
+                    return Ok(false);
+                }
+                self.synced_slider_pos = pos;
+                let bytes = self
+                    .render_cache_stops
+                    .get(pos)
+                    .copied()
+                    .or_else(|| self.render_cache_stops.last().copied())
+                    .unwrap_or(self.render_cache_bytes);
+                self.render_cache_bytes = bytes;
+                self.render_cache_value_label
+                    .set_text(format_render_cache_limit(bytes))?;
+                Ok(true)
+            }
+            SettingsDialogMessage::ResetToDefaults => {
+                if self.lib_path_edit.text()?.trim().is_empty() {
+                    self.lib_path_edit
+                        .set_text(self.draft.root.to_string_lossy().as_ref())?;
+                }
+                let cache_text = self.cache_path_edit.text()?.trim().to_owned();
+                let cache_dir = if cache_text.is_empty() {
+                    self.cache_path_edit
+                        .set_text(self.draft.cache_root.to_string_lossy().as_ref())?;
+                    self.draft.cache_root.clone()
+                } else {
+                    PathBuf::from(cache_text)
+                };
+                let profile = HardwareProfile::detect(&cache_dir);
+                let mut next = self.draft.clone();
+                next.apply_hardware_defaults(&profile);
+                if self.has_notice {
+                    // When opened from a cache-too-small warning, never lower
+                    // the render disk cache limit below the initial limit that
+                    // triggered the warning.
+                    next.render_cache_bytes =
+                        next.render_cache_bytes.max(self.initial_render_cache_bytes);
+                }
+                self.populate_hardware_controls(&next)?;
+                let msg = format!(
+                    "Applied recommended performance & cache defaults for {} — click Save to apply.",
+                    profile.summary()
+                );
+                self.error_text_len = msg.chars().count();
+                self.error_label
+                    .set_text_color(Some(ui::ThemePalette::current().system.secondary_text))?;
+                self.error_label.set_text(msg)?;
+                Ok(true)
+            }
             SettingsDialogMessage::Save => match self.collect_draft() {
                 Ok(saved) => {
                     self.dialog.hide()?;
@@ -608,6 +798,9 @@ impl Component for SettingsDialog {
                     Ok(false)
                 }
                 Err(err) => {
+                    self.error_text_len = err.chars().count();
+                    self.error_label
+                        .set_text_color(Some(ui::ThemePalette::current().error_text()))?;
                     self.error_label.set_text(err)?;
                     Ok(true)
                 }
@@ -632,14 +825,43 @@ impl Component for SettingsDialog {
             self.cancel_btn => { column: 1, row: 0, width: 88.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 8.0, 0.0) },
             self.save_btn => { column: 2, row: 0, width: 88.0, valign: VAlign::Center },
         };
-        let mut root = layout! {
-            Grid::from_str("180,1*", "1*,auto,auto").unwrap(),
-            sidebar => { column: 0, row: 0, margin: ui::margin_ltrb(14.0, 14.0, 10.0, 8.0) },
-            self.scroll => { column: 1, row: 0, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(4.0, 14.0, 14.0, 8.0) },
-            self.error_label => { column: 0, row: 1, column_span: 2, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 4.0) },
-            buttons => { column: 0, row: 2, column_span: 2, margin: ui::margin_ltrb(14.0, 4.0, 14.0, 14.0) },
+        let avail_w = (csize.width - 28.0).max(200.0);
+        let chars_per_line = (avail_w / 7.0).max(20.0);
+        // Reserve explicit multi-line height because winio-layout's `"auto"`
+        // row does not perform height-for-width re-measurement on wrapped Labels.
+        let error_row_spec = if self.error_text_len > 0 {
+            let err_lines = ((self.error_text_len as f64) / chars_per_line)
+                .ceil()
+                .max(1.0);
+            let err_h = (err_lines * 20.0 + 8.0).clamp(24.0, 96.0);
+            format!("{err_h:.0}")
+        } else {
+            "auto".to_owned()
         };
-        root.set_size(csize)?;
+        if self.has_notice {
+            let lines = ((self.notice_len as f64) / chars_per_line).ceil().max(2.0);
+            let notice_row_h = (lines * 21.0 + 28.0).clamp(64.0, 160.0);
+            let rows_spec = format!("{notice_row_h:.0},1*,{error_row_spec},auto");
+            let mut root = layout! {
+                Grid::from_str("180,1*", &rows_spec).unwrap(),
+                self.notice_label => { column: 0, row: 0, column_span: 2, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(14.0, 14.0, 14.0, 4.0) },
+                sidebar => { column: 0, row: 1, margin: ui::margin_ltrb(14.0, 8.0, 10.0, 8.0) },
+                self.scroll => { column: 1, row: 1, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(4.0, 8.0, 14.0, 8.0) },
+                self.error_label => { column: 0, row: 2, column_span: 2, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 4.0) },
+                buttons => { column: 0, row: 3, column_span: 2, margin: ui::margin_ltrb(14.0, 4.0, 14.0, 14.0) },
+            };
+            root.set_size(csize)?;
+        } else {
+            let rows_spec = format!("1*,{error_row_spec},auto");
+            let mut root = layout! {
+                Grid::from_str("180,1*", &rows_spec).unwrap(),
+                sidebar => { column: 0, row: 0, margin: ui::margin_ltrb(14.0, 14.0, 10.0, 8.0) },
+                self.scroll => { column: 1, row: 0, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(4.0, 14.0, 14.0, 8.0) },
+                self.error_label => { column: 0, row: 1, column_span: 2, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 4.0) },
+                buttons => { column: 0, row: 2, column_span: 2, margin: ui::margin_ltrb(14.0, 4.0, 14.0, 14.0) },
+            };
+            root.set_size(csize)?;
+        }
 
         // Position visible rows linearly inside the ScrollView.
         let scroll_w = (self.scroll.size()?.width - 24.0).max(240.0);
@@ -678,10 +900,10 @@ impl Component for SettingsDialog {
                 return Ok(());
             }
             label.set_loc(Point::new(8.0, *y + 4.0))?;
-            label.set_size(Size::new(220.0, 22.0))?;
+            label.set_size(Size::new(236.0, 22.0))?;
             control_loc(
-                Point::new(236.0, *y),
-                Size::new((scroll_w - 236.0).max(120.0), row_h),
+                Point::new(252.0, *y),
+                Size::new((scroll_w - 252.0).max(120.0), row_h),
             )?;
             *y += row_h + gap;
             Ok(())
@@ -709,6 +931,20 @@ impl Component for SettingsDialog {
             self.img_cache_edit.set_size(s)?;
             Ok(())
         })?;
+        place_pair(&mut y, &mut self.render_cache_label, &mut |p, s| {
+            let value_w = 92.0;
+            let gap_x = 8.0;
+            let slider_w = (s.width - value_w - gap_x).max(40.0);
+            self.render_cache_slider.set_loc(p)?;
+            self.render_cache_slider
+                .set_size(Size::new(slider_w, s.height))?;
+            let value_x = (p.x + s.width - value_w).max(p.x + slider_w + gap_x);
+            self.render_cache_value_label
+                .set_loc(Point::new(value_x, p.y + 4.0))?;
+            self.render_cache_value_label
+                .set_size(Size::new(value_w, 22.0))?;
+            Ok(())
+        })?;
         place_pair(&mut y, &mut self.job_par_label, &mut |p, s| {
             self.job_par_edit.set_loc(p)?;
             self.job_par_edit.set_size(s)?;
@@ -719,6 +955,26 @@ impl Component for SettingsDialog {
             self.raw_par_edit.set_size(s)?;
             Ok(())
         })?;
+        if self.hw_defaults_btn.is_visible()? {
+            y += 4.0;
+            let hint_chars_per_line = (scroll_w / 6.3).max(20.0);
+            let hint_lines = (109.0_f64 / hint_chars_per_line).ceil().max(1.0);
+            let hint_h = (hint_lines * 20.0 + 8.0).clamp(24.0, 120.0);
+            self.hw_defaults_hint.set_loc(Point::new(8.0, y))?;
+            self.hw_defaults_hint
+                .set_size(Size::new(scroll_w, hint_h))?;
+            y += hint_h + 6.0;
+            let btn_w = self
+                .hw_defaults_btn
+                .measure()
+                .map(|m| m.preferred.width + 16.0)
+                .unwrap_or(310.0)
+                .max(300.0)
+                .min(scroll_w);
+            self.hw_defaults_btn.set_loc(Point::new(8.0, y))?;
+            self.hw_defaults_btn.set_size(Size::new(btn_w, row_h))?;
+            y += row_h + gap;
+        }
         if self.auto_face_check.is_visible()? {
             self.auto_face_check.set_loc(Point::new(8.0, y))?;
             self.auto_face_check.set_size(Size::new(scroll_w, 26.0))?;

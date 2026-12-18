@@ -7,6 +7,7 @@ use std::{
 
 use super::{
     combine_dng_baseline_exposure, decode_raw, raw_allocation_within_budget, raw_decode_admitted,
+    read_raw_source,
 };
 use crate::rendering::photographic::{PhotographicSettings, render_raw};
 use test_r::test;
@@ -46,7 +47,11 @@ fn synthetic_oriented_dng_decodes_through_the_real_raw_path() {
     raw.finalize().unwrap();
     dng.close().unwrap();
 
-    let decoded = decode_raw(&path, &Arc::new(AtomicBool::new(false)), None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let preloaded = read_raw_source(&path, 16 * 1024 * 1024, &cancel).unwrap();
+    let decoded = decode_raw(&path, Some(preloaded), &cancel, None).unwrap();
+    let cancelled = AtomicBool::new(true);
+    assert!(read_raw_source(&path, 16 * 1024 * 1024, &cancelled).is_err());
     assert_eq!((decoded.raw().width, decoded.raw().height), (256, 192));
     assert_eq!(decoded.orientation().map(|value| value.to_exif()), Some(6));
     let (rendered, _) = render_raw(
@@ -144,7 +149,7 @@ fn synthetic_dng_parses_baseline_exposure_gain_table_and_profile_tone_curve() {
     raw.finalize().unwrap();
     dng.close().unwrap();
 
-    let decoded = decode_raw(&path, &Arc::new(AtomicBool::new(false)), None).unwrap();
+    let decoded = decode_raw(&path, None, &Arc::new(AtomicBool::new(false)), None).unwrap();
     assert!((decoded.dng().baseline_exposure().unwrap() - 1.5).abs() < 1e-5);
     assert!(decoded.dng().gain_table_map().is_some());
     assert!(decoded.dng().profile_tone_curve().is_some());
@@ -231,7 +236,7 @@ fn report_reference_raw_exposure_and_white_balance() {
     ];
     let cancelled = Arc::new(AtomicBool::new(false));
     for path in samples {
-        let decoded = decode_raw(Path::new(path), &cancelled, None).unwrap();
+        let decoded = decode_raw(Path::new(path), None, &cancelled, None).unwrap();
         let (_, metadata) = render_raw(
             &decoded,
             &PhotographicSettings::default(),

@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::catalog;
+use crate::{
+    catalog,
+    rendering::{RenderIdentity, RenderMode},
+};
 
 pub const DEVELOP_PANEL_WIDTH: f32 = 320.0;
 
@@ -14,6 +17,21 @@ pub fn has_develop_recipe(
     path: &Path,
 ) -> bool {
     recipes.is_some_and(|recipes| recipes.contains_key(path))
+}
+
+pub fn render_identity_for_path(
+    path: &Path,
+    developed: bool,
+    recipes: Option<&HashMap<PathBuf, catalog::RecipeEntry>>,
+) -> RenderIdentity {
+    if developed && let Some(entry) = recipes.and_then(|map| map.get(path)) {
+        return RenderIdentity {
+            mode: RenderMode::Developed,
+            recipe_digest: entry.digest,
+            renderer_model: catalog::RENDERER_MODEL_VERSION,
+        };
+    }
+    RenderIdentity::default()
 }
 
 /// The inspector section an edit name belongs to. Unknown names fall through to

@@ -6,8 +6,24 @@ mod heif;
 mod raw;
 mod standard;
 
+pub(super) fn preload_raw_source(
+    path: &std::path::Path,
+    max_bytes: u64,
+    cancelled: &AtomicBool,
+) -> image::ImageResult<rawler::rawsource::RawSource> {
+    raw::read_raw_source(path, max_bytes, cancelled)
+}
+
 pub(super) fn decode(
     plan: &super::plan::RenderPlan,
+    cancelled: &Arc<AtomicBool>,
+) -> image::ImageResult<DecodedSource> {
+    decode_with_raw(plan, None, cancelled)
+}
+
+pub(super) fn decode_with_raw(
+    plan: &super::plan::RenderPlan,
+    preloaded_raw: Option<rawler::rawsource::RawSource>,
     cancelled: &Arc<AtomicBool>,
 ) -> image::ImageResult<DecodedSource> {
     check_cancelled(cancelled)?;
@@ -19,6 +35,7 @@ pub(super) fn decode(
         ),
         super::plan::DecodePlan::Raw => raw::decode(
             plan.request().path(),
+            preloaded_raw,
             cancelled,
             plan.analysis_memory_budget(),
         ),

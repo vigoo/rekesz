@@ -20,7 +20,7 @@ use crate::rendering::{
 };
 
 const CACHE_VERSION: &str = "render-v2";
-const DEFAULT_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DEFAULT_CACHE_BYTES: u64 = crate::config::DEFAULT_RENDER_CACHE_BYTES;
 const CLEANUP_INTERVAL: u64 = 32;
 const LRU_INDEX_FILENAME: &str = "_lru_index.v1";
 const LRU_INDEX_MAGIC: &[u8; 8] = b"RKZLRU01";
@@ -88,7 +88,9 @@ impl CacheIndex {
 #[derive(Debug)]
 struct DiskCacheInner {
     root: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
+    evictions: AtomicU64,
+    clears: AtomicU64,
     /// Serializes writes to `_lru_index.v1`. Lock order: `index_flush_lock` -> `lock` -> `index`.
     index_flush_lock: Mutex<()>,
     lock: RwLock<()>,
@@ -164,13 +166,132 @@ impl DiskRenderCache {
         Self {
             inner: Arc::new(DiskCacheInner {
                 root,
-                max_bytes,
+                max_bytes: AtomicU64::new(max_bytes.max(1)),
+                evictions: AtomicU64::new(0),
+                clears: AtomicU64::new(0),
                 index_flush_lock: Mutex::new(()),
                 lock: RwLock::new(()),
                 index: Mutex::new(CacheIndex::default()),
                 stores_since_cleanup: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub(crate) fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn eviction_count(&self) -> u64 {
+        self.inner.evictions.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_count(&self) -> u64 {
+        self.inner.clears.load(Ordering::Acquire)
+    }
+
+    /// Updates the cache byte budget atomically without blocking on disk I/O.
+    /// Returns `true` if the budget was lowered and the caller should invoke
+    /// [`Self::prune_to_budget`] on a background I/O task.
+    pub(crate) fn set_max_bytes(&self, max_bytes: u64) -> bool {
+        let next = max_bytes.max(1);
+        let prev = self.inner.max_bytes.swap(next, Ordering::AcqRel);
+        next < prev
+    }
+
+    /// Runs LRU eviction against the current `max_bytes` budget. Intended for
+    /// background I/O tasks holding a `ResourceKind::DiskIo` permit.
+    pub(crate) fn prune_to_budget(&self) -> Result<(), String> {
+        self.cleanup_lru()
+    }
+
+    /// Metadata-only existence and byte-size check without reading, decoding,
+    /// or mutating LRU state.
+    pub(crate) fn entry_bytes(
+        &self,
+        request: &RenderRequest,
+        identity: &SourceIdentity,
+        settings: &PhotographicSettings,
+    ) -> Option<u64> {
+        let Ok(key) = cache_key(request, identity, settings) else {
+            return None;
+        };
+        let extension = cache_extension(request.variant());
+        let image_path = self.inner.root.join(format!("{key}.{extension}"));
+        let metadata_path = self.inner.root.join(format!("{key}.json"));
+        let _guard = self
+            .inner
+            .lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let image_meta = fs::metadata(&image_path).ok()?;
+        let metadata_meta = fs::metadata(&metadata_path).ok()?;
+        if !image_meta.is_file() || !metadata_meta.is_file() {
+            return None;
+        }
+        Some(image_meta.len().saturating_add(metadata_meta.len()))
+    }
+
+    /// Metadata-only existence and byte-size check that also refreshes the
+    /// entry's in-memory LRU recency when present so subsequent writes for the
+    /// same subtree evict older unrelated cache entries first.
+    pub(crate) fn touch_and_entry_bytes(
+        &self,
+        request: &RenderRequest,
+        identity: &SourceIdentity,
+        settings: &PhotographicSettings,
+    ) -> Option<u64> {
+        let Ok(key) = cache_key(request, identity, settings) else {
+            return None;
+        };
+        let ext = cache_image_ext(request.variant());
+        let image_path = self.inner.root.join(format!("{key}.{}", ext.as_str()));
+        let metadata_path = self.inner.root.join(format!("{key}.json"));
+        // Follow lock order `lock -> index` so concurrent `cleanup_lru` / `clear`
+        // cannot evict the entry between the filesystem stat and index lookup.
+        let (entry_bytes, should_flush) = {
+            let _guard = self
+                .inner
+                .lock
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let image_meta = fs::metadata(&image_path).ok()?;
+            let metadata_meta = fs::metadata(&metadata_path).ok()?;
+            if !image_meta.is_file() || !metadata_meta.is_file() {
+                return None;
+            }
+            let entry_bytes = image_meta.len().saturating_add(metadata_meta.len());
+            let mut idx = self
+                .inner
+                .index
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if idx.entries.contains_key(&key) {
+                let ts = idx.next_access_nanos();
+                if let Some(meta) = idx.entries.get_mut(&key) {
+                    meta.last_access_nanos = ts;
+                }
+            } else if !idx.initialized {
+                let ts = idx.next_access_nanos();
+                idx.entries.insert(
+                    key,
+                    CacheEntryMeta {
+                        ext,
+                        size_bytes: entry_bytes,
+                        last_access_nanos: ts,
+                    },
+                );
+                idx.total_bytes = idx.total_bytes.saturating_add(entry_bytes);
+            } else {
+                return None;
+            }
+            idx.dirty_updates = idx.dirty_updates.saturating_add(1);
+            let should_flush = idx.dirty_updates >= LRU_INDEX_FLUSH_INTERVAL;
+            (entry_bytes, should_flush)
+        };
+        if should_flush {
+            let _ = self.flush_lru_index();
+        }
+        Some(entry_bytes)
     }
 
     /// Metadata-only existence check: verifies both the image and metadata
@@ -287,7 +408,7 @@ impl DiskRenderCache {
             Ok(directory) => directory,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(DiskCacheUsage {
-                    max_bytes: self.inner.max_bytes,
+                    max_bytes: self.max_bytes(),
                     ..DiskCacheUsage::default()
                 });
             }
@@ -321,7 +442,7 @@ impl DiskRenderCache {
         }
 
         let mut usage = DiskCacheUsage {
-            max_bytes: self.inner.max_bytes,
+            max_bytes: self.max_bytes(),
             ..DiskCacheUsage::default()
         };
         for (stem, img_len) in image_sizes {
@@ -354,6 +475,7 @@ impl DiskRenderCache {
                 idx.initialized = true;
                 idx.dirty_updates = 0;
                 self.inner.stores_since_cleanup.store(0, Ordering::Release);
+                self.inner.clears.fetch_add(1, Ordering::AcqRel);
                 return Ok(());
             }
             Err(error) => return Err(error.to_string()),
@@ -405,6 +527,7 @@ impl DiskRenderCache {
             idx.dirty_updates = 0;
         }
         self.inner.stores_since_cleanup.store(0, Ordering::Release);
+        self.inner.clears.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -441,12 +564,37 @@ impl DiskRenderCache {
                     image::DynamicImage::ImageRgb8(rendered.image.to_rgb8())
                 };
                 &converted
+            } else if format == ImageFormat::Png
+                && matches!(
+                    rendered.image,
+                    image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_)
+                )
+            {
+                // PNG does not support 32-bit float samples; normalize EXR/HDR/
+                // float-TIFF derivatives to 16-bit integer before encoding.
+                converted = if rendered.image.color().has_alpha() {
+                    image::DynamicImage::ImageRgba16(rendered.image.to_rgba16())
+                } else {
+                    image::DynamicImage::ImageRgb16(rendered.image.to_rgb16())
+                };
+                &converted
             } else {
                 &rendered.image
             };
-            image_to_write
-                .write_to(&mut writer, format)
-                .map_err(|error| error.to_string())?;
+            if format == ImageFormat::Png {
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut writer,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Sub,
+                );
+                image_to_write
+                    .write_with_encoder(encoder)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                image_to_write
+                    .write_to(&mut writer, format)
+                    .map_err(|error| error.to_string())?;
+            }
             writer.flush().map_err(|error| error.to_string())?;
         }
         let image_len = image_temp
@@ -497,7 +645,7 @@ impl DiskRenderCache {
             idx.total_bytes = idx.total_bytes.saturating_add(entry_bytes);
             idx.dirty_updates = idx.dirty_updates.saturating_add(1);
             (
-                idx.total_bytes > self.inner.max_bytes,
+                idx.total_bytes > self.max_bytes(),
                 idx.dirty_updates >= LRU_INDEX_FLUSH_INTERVAL,
             )
         };
@@ -738,13 +886,14 @@ impl DiskRenderCache {
     fn cleanup_lru(&self) -> Result<(), String> {
         self.ensure_initialized()?;
 
+        let max_bytes = self.max_bytes();
         let over_budget = {
             let idx = self
                 .inner
                 .index
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            idx.total_bytes > self.inner.max_bytes
+            idx.total_bytes > max_bytes
         };
         if !over_budget {
             return Ok(());
@@ -763,7 +912,8 @@ impl DiskRenderCache {
                     .index
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if idx.total_bytes <= self.inner.max_bytes {
+                let max_bytes = self.max_bytes();
+                if idx.total_bytes <= max_bytes {
                     return Ok(());
                 }
 
@@ -784,7 +934,7 @@ impl DiskRenderCache {
                 let mut remaining = idx.total_bytes;
                 let mut remove_list = Vec::new();
                 for (_, size, ext, key) in ordered {
-                    if remaining <= self.inner.max_bytes {
+                    if remaining <= max_bytes {
                         break;
                     }
                     if idx.entries.remove(&key).is_some() {
@@ -803,6 +953,11 @@ impl DiskRenderCache {
                 let _ = fs::remove_file(self.inner.root.join(format!("{key}.{}", ext.as_str())));
                 let _ = fs::remove_file(self.inner.root.join(format!("{key}.json")));
                 let _ = fs::remove_file(self.inner.root.join(format!("{key}.access")));
+            }
+            if !to_remove.is_empty() {
+                self.inner
+                    .evictions
+                    .fetch_add(to_remove.len() as u64, Ordering::AcqRel);
             }
             !to_remove.is_empty()
         };
