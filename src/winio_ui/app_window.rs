@@ -5,7 +5,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Result;
@@ -35,10 +35,12 @@ use rekesz::{
         self, DEFAULT_THUMBNAIL_WIDTH, DirectoryViewMode, GRID_SCOPE, GridSelectionMode,
         HIDDEN_NODE, IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE,
         ImageSelection, ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE,
-        PeopleDecision, PeopleFaceKey, ThumbnailTooltipData, TriageQueueSource, WorkProgress,
-        ZoomLevel, auto_selection_name, format_bytes, format_tooltip_capture_time,
-        format_tooltip_format, format_tooltip_resolution, has_develop_recipe, path_display_name,
-        photo_count_label, thumbnail_display_path_for, zoom_map_camera,
+        PeopleDecision, PeopleFaceKey, PreviewAction, PreviewViewport, STORY_PICKER_SCOPE,
+        STORY_STRIP_SCOPE, StoriesIndexState, StoryStudioState, StudioViewMode,
+        ThumbnailTooltipData, TriageQueueSource, WorkProgress, ZoomLevel, auto_selection_name,
+        format_bytes, format_tooltip_capture_time, format_tooltip_format,
+        format_tooltip_resolution, has_develop_recipe, path_display_name, photo_count_label,
+        thumbnail_display_path_for, zoom_map_camera,
     },
     discovery::{
         DirectoryContents, DirectoryModel, DirectoryScan, DirectoryScanPriority, DirectoryScanner,
@@ -61,6 +63,12 @@ use rekesz::{
     sources::{
         PathSource, SourceBacking, SourceEntry, SourceKind, SourceRegistry,
         scanner::{self as scanner_src, escl},
+    },
+    stories::{
+        self, SiteConfig, Story, StoryBlock, StorySummary, StoryTheme,
+        generator::{SiteBuildReport, build_static_site, export_single_story_html},
+        preview_server::{PreviewInitialData, PreviewServerHandle},
+        raw_export::{RawExportReport, export_story_raw_bundle},
     },
     ui::{self, ThemePalette},
 };
@@ -91,6 +99,12 @@ use super::{
             SelectionCrudDialog, SelectionCrudInit, SelectionCrudMode, SelectionCrudResult,
         },
         settings::{SettingsDialog, SettingsDialogInit, SettingsDialogResult},
+        story_dialogs::{
+            SiteSettingsDialog, SiteSettingsDialogInit, SiteSettingsDialogResult, StoryDraftDialog,
+            StoryDraftDialogInit, StoryDraftDialogResult, StoryMetaDialog, StoryMetaDialogInit,
+            StoryMetaDialogResult, StoryPickDialog, StoryPickDialogInit, StoryPickDialogResult,
+            StoryRawExportDialog, StoryRawExportDialogInit, StoryRawExportDialogResult,
+        },
     },
     image_viewer::{ViewerPaintParams, paint_image_viewer},
     import_view::{ImportSourceItem, ImportViewState, paint_import_canvas},
@@ -100,6 +114,12 @@ use super::{
     },
     menu_bar::{RekeszMenuBar, RekeszMenuEvent, RekeszMenuMessage},
     people_view::{PeopleHitTarget, PeopleSubView, PeopleViewState, paint_people_view},
+    stories_view::{
+        StoriesCanvasState, StoriesDragKind, StoriesDragState, StoriesIndexHit,
+        StoryPickerCanvasState, StudioBlockHit, index_to_layout, layout_to_index,
+        open_localhost_url_in_browser, paint_stories_index, paint_story_editor_canvas,
+        paint_story_picker_canvas,
+    },
     thumbnail_grid::{
         GridMetrics, GridPaintContext, paint_thumbnail_grid, render_identity_for_path,
     },
@@ -430,6 +450,43 @@ pub struct AppWindow {
     people_a11y_snapshot: Option<PeopleAccessibilitySnapshot>,
     people_batch_seq: u64,
     import_state: ImportViewState,
+    stories_index: StoriesIndexState,
+    story_studio: Option<StoryStudioState>,
+    stories_canvas: StoriesCanvasState,
+    story_picker: StoryPickerCanvasState,
+    story_picker_dirs: Vec<PathBuf>,
+    story_picker_sel_names: Vec<Option<String>>,
+    story_picker_load_seq: u64,
+    story_usage_by_path: HashMap<PathBuf, Vec<String>>,
+    story_usage_seq: u64,
+    story_usage_cancel: Option<Arc<AtomicBool>>,
+    story_draft_seq: u64,
+    story_preview_server: Option<PreviewServerHandle>,
+    story_preview_session: u64,
+    story_index_load_seq: u64,
+    story_open_seq: u64,
+    story_save_seq: u64,
+    in_flight_story_save: Option<PendingStorySave>,
+    pending_story_save_queue: VecDeque<PendingStorySave>,
+    pending_after_story_saves: Vec<AppMessage>,
+    story_cover_op_seq: u64,
+    story_create_in_flight: bool,
+    story_create_seq: u64,
+    story_meta_seq: u64,
+    story_pin_seq: u64,
+    story_grid_add_seq: u64,
+    story_site_config_seq: u64,
+    story_build_cancel: Option<Arc<AtomicBool>>,
+    story_build_seq: u64,
+    story_raw_export_cancel: Option<Arc<AtomicBool>>,
+    story_raw_export_seq: u64,
+    story_draft_cancel: Option<Arc<AtomicBool>>,
+    story_map_job_cancel: Option<Arc<AtomicBool>>,
+    story_map_job_seq: u64,
+    story_video_job_cancel: Option<Arc<AtomicBool>>,
+    story_video_job_seq: u64,
+    ffmpeg_available: bool,
+    last_story_card_click: Option<(i64, Instant)>,
     #[cfg(feature = "screenshot-tour")]
     tour_runner: Option<super::screenshot_tour::TourRunner>,
 
@@ -475,6 +532,7 @@ pub struct AppWindow {
     #[allow(dead_code)]
     ctx_sep_2: Child<SeparatorMenuItem>,
     ctx_export: Child<MenuItem>,
+    ctx_draft_story: Child<MenuItem>,
     tree_context_menu: Child<PopupMenu>,
 
     // Grid thumbnail context PopupMenu + items
@@ -484,6 +542,8 @@ pub struct AppWindow {
     #[allow(dead_code)]
     grid_ctx_sep: Child<SeparatorMenuItem>,
     grid_ctx_export: Child<MenuItem>,
+    grid_ctx_add_to_story: Child<MenuItem>,
+    grid_ctx_draft_story: Child<MenuItem>,
     grid_context_menu: Child<PopupMenu>,
 
     // Rich hover tooltip Popover (child label before popover!)
@@ -552,6 +612,52 @@ pub struct AppWindow {
     scan_preview_btn: Child<Button>,
     scan_run_btn: Child<Button>,
     scan_batch_label: Child<Label>,
+    // Stories Index & Studio controls (children of splitter, declared BEFORE splitter!)
+    stories_new_btn: Child<Button>,
+    stories_draft_btn: Child<Button>,
+    stories_open_btn: Child<Button>,
+    stories_delete_btn: Child<Button>,
+    stories_site_settings_btn: Child<Button>,
+    stories_build_btn: Child<Button>,
+    story_progress: Child<Progress>,
+    // Story Studio multi-directory Picker Drawer (children of splitter.first())
+    story_picker_heading: Child<Label>,
+    story_picker_source_combo: Child<ComboBox>,
+    story_picker_pin_btn: Child<Button>,
+    story_picker_unpin_btn: Child<Button>,
+    story_picker_sel_combo: Child<ComboBox>,
+    story_picker_unused_check: Child<CheckBox>,
+    story_picker_add_btn: Child<Button>,
+    story_picker_cover_btn: Child<Button>,
+    story_picker_canvas: Child<Canvas>,
+    story_back_btn: Child<Button>,
+    story_meta_btn: Child<Button>,
+    story_view_combo: Child<ComboBox>,
+    story_theme_combo: Child<ComboBox>,
+    story_viewport_btn: Child<ToggleButton>,
+    story_browser_btn: Child<Button>,
+    story_raw_export_btn: Child<Button>,
+    story_add_heading_btn: Child<Button>,
+    story_add_text_btn: Child<Button>,
+    story_add_photos_btn: Child<Button>,
+    story_add_map_btn: Child<Button>,
+    story_add_video_btn: Child<Button>,
+    story_block_up_btn: Child<Button>,
+    story_block_down_btn: Child<Button>,
+    story_block_delete_btn: Child<Button>,
+    story_group_layout_combo: Child<ComboBox>,
+    story_group_balance_btn: Child<Button>,
+    story_map_profile_combo: Child<ComboBox>,
+    story_map_compute_btn: Child<Button>,
+    story_map_gpx_btn: Child<Button>,
+    story_map_seed_btn: Child<Button>,
+    story_map_area_btn: Child<Button>,
+    story_video_local_btn: Child<Button>,
+    story_video_external_btn: Child<Button>,
+    story_video_transcode_check: Child<CheckBox>,
+    story_block_textbox: Child<TextBox>,
+    story_block_apply_btn: Child<Button>,
+    story_webview: Child<WebView>,
     workspace_canvas: Child<Canvas>,
     grid_scrollbar: Child<ScrollBar>,
     develop_inspector_canvas: Child<Canvas>,
@@ -569,6 +675,39 @@ pub struct AppWindow {
 
     // Parent window MUST stay the LAST field for Qt 6 destructor safety.
     window: Child<Window>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoryMapRoutePayload {
+    pub stops: Vec<stories::MapStop>,
+    pub area_view: Option<(f64, f64, f64)>,
+    pub route: stories::CachedRoute,
+    pub bounds: Option<stories::MapBounds>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoryMapGpxPayload {
+    pub relative_path: String,
+    pub label: Option<String>,
+    pub route: stories::CachedRoute,
+    pub bounds: Option<stories::MapBounds>,
+}
+
+pub struct DraftStoryFinishedPayload {
+    story: Story,
+    asset_paths: HashMap<i64, PathBuf>,
+    summaries: Vec<StorySummary>,
+    site_cfg: Option<SiteConfig>,
+}
+
+pub type LoadedStoryPayload = (Box<Story>, HashMap<i64, PathBuf>);
+
+struct PendingStorySave {
+    root: PathBuf,
+    story: Story,
+    revision: u64,
+    session_id: u64,
+    reload_index: bool,
 }
 
 pub enum AppMessage {
@@ -613,6 +752,7 @@ pub enum AppMessage {
     CtxMoveTo,
     CtxToggleHide,
     CtxExport,
+    CtxDraftStory,
 
     // Grid banner & selections bar actions
     GridBannerAction,
@@ -641,6 +781,8 @@ pub enum AppMessage {
     GridCtxCopyPath,
     GridCtxToggleSelection,
     GridCtxExport,
+    GridCtxAddToStory,
+    GridCtxDraftStory,
     ShowHoverTooltip {
         generation: u64,
         index: usize,
@@ -766,6 +908,219 @@ pub enum AppMessage {
         recovered: Vec<(PathBuf, PathBuf)>,
         result: Result<MoveOutcome, MoveProblem>,
     },
+    // Photo Stories Index & Story Studio
+    StoriesNew,
+    StoriesOpenSelected,
+    StoriesDeleteSelected,
+    StoriesSiteSettings,
+    StoriesBuildSite,
+    StoriesBuildFinished {
+        work_id: u64,
+        seq: u64,
+        root: PathBuf,
+        result: Result<SiteBuildReport, String>,
+    },
+    StoryStudioBack,
+    StoryStudioMeta,
+    StoryStudioViewModeChanged,
+    StoryStudioThemeChanged,
+    StoryStudioViewportToggled,
+    StoryStudioOpenBrowser,
+    StoryStudioRawExport,
+    StoryStudioRawExportFinished {
+        work_id: u64,
+        seq: u64,
+        root: PathBuf,
+        result: Result<RawExportReport, String>,
+    },
+    StoryAddHeading,
+    StoryAddText,
+    StoryAddPhotoGroup,
+    StoryAddMap,
+    StoryAddVideo,
+    StoryBlockMoveUp,
+    StoryBlockMoveDown,
+    StoryBlockDelete,
+    StoryGroupLayoutChanged,
+    StoryGroupBalance,
+    StoryBlockApplyEdit,
+    StoryPreviewActionReceived {
+        session_id: u64,
+        action: PreviewAction,
+    },
+    StoriesBuildProgress {
+        seq: u64,
+        root: PathBuf,
+        label: String,
+        completed: usize,
+        total: usize,
+    },
+    StoriesAutoDraft,
+    StoriesDraftProgress {
+        seq: u64,
+        root: PathBuf,
+        label: String,
+        completed: usize,
+        total: usize,
+    },
+    StoriesDraftFinished {
+        work_id: u64,
+        seq: u64,
+        root: PathBuf,
+        result: std::result::Result<Box<DraftStoryFinishedPayload>, String>,
+    },
+    GridAddToStoryFinished {
+        work_id: u64,
+        root: PathBuf,
+        result: std::result::Result<(i64, usize, String), String>,
+    },
+    StoryUsageLoaded {
+        seq: u64,
+        root: PathBuf,
+        usage: HashMap<PathBuf, Vec<String>>,
+    },
+    StoryPickerSourceChanged,
+    StoryPickerPinFolder,
+    StoryPickerUnpinFolder,
+    StoryPickerSelectionChanged,
+    StoryPickerUnusedToggled,
+    StoryPickerAddSelected,
+    StoryPickerSetCover,
+    StoryPickerRedraw,
+    StoryPickerMouseDown(MouseEvent),
+    StoryPickerMouseWheel(MouseWheelEvent),
+    StoryPickerDirLoaded {
+        seq: u64,
+        root: PathBuf,
+        dir: PathBuf,
+        images: Vec<PathBuf>,
+        companions: HashMap<PathBuf, PathBuf>,
+    },
+    StoriesIndexLoaded {
+        seq: u64,
+        root: PathBuf,
+        site_config: Option<stories::SiteConfig>,
+        summaries: Option<Vec<stories::StorySummary>>,
+        cover_paths: HashMap<i64, PathBuf>,
+    },
+    StoryOpenLoaded {
+        seq: u64,
+        root: PathBuf,
+        result: std::result::Result<Option<LoadedStoryPayload>, String>,
+    },
+    StoryPersistFinished {
+        seq: u64,
+        session_id: u64,
+        saved_revision: u64,
+        root: PathBuf,
+        reload_index: bool,
+        result: std::result::Result<(Box<Story>, HashMap<i64, PathBuf>), String>,
+    },
+    StoryCreated {
+        seq: u64,
+        root: PathBuf,
+        result: std::result::Result<Box<Story>, String>,
+    },
+    StoryDeleted {
+        root: PathBuf,
+        deleted_id: i64,
+        result: std::result::Result<(), String>,
+    },
+    StorySiteConfigSaved {
+        seq: u64,
+        root: PathBuf,
+        result: std::result::Result<Box<stories::SiteConfig>, String>,
+    },
+    StoryMetaSlugsLoaded {
+        seq: u64,
+        session_id: u64,
+        root: PathBuf,
+        taken_slugs: Vec<String>,
+    },
+    StoriesOpenDeferred {
+        seq: u64,
+        root: PathBuf,
+        story_id: i64,
+    },
+    StoryDeleteDeferred {
+        root: PathBuf,
+        id: i64,
+        title: String,
+    },
+    GridAddToStoryDeferred {
+        root: PathBuf,
+        story_id_opt: Option<i64>,
+        fallback_title: String,
+        paths: Vec<PathBuf>,
+    },
+    GridAddToStorySummariesLoaded {
+        seq: u64,
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+        fallback_title: String,
+        summaries: Vec<stories::StorySummary>,
+    },
+    StoryAddPathsResolved {
+        session_id: u64,
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+        clear_picker_selection: bool,
+        result: std::result::Result<HashMap<PathBuf, i64>, String>,
+    },
+    StorySetCoverResolved {
+        seq: u64,
+        session_id: u64,
+        root: PathBuf,
+        path: PathBuf,
+        result: std::result::Result<HashMap<PathBuf, i64>, String>,
+    },
+    StoryPickerPinResolved {
+        seq: u64,
+        session_id: u64,
+        root: PathBuf,
+        result: std::result::Result<PathBuf, String>,
+    },
+    FfmpegAvailabilityProbed(bool),
+    StoryMapProfileChanged,
+    StoryMapToggleAreaMode,
+    StoryMapComputeRoute,
+    StoryMapImportGpx,
+    StoryMapSeedFromPhotos,
+    StoryMapRouteFinished {
+        work_id: u64,
+        seq: u64,
+        session_id: u64,
+        block_id: String,
+        expected_labels: Vec<String>,
+        expect_area: bool,
+        result: std::result::Result<Box<StoryMapRoutePayload>, String>,
+    },
+    StoryMapGpxFinished {
+        work_id: u64,
+        seq: u64,
+        session_id: u64,
+        block_id: String,
+        result: std::result::Result<Box<StoryMapGpxPayload>, String>,
+    },
+    StoryMapSeedFinished {
+        work_id: u64,
+        seq: u64,
+        session_id: u64,
+        block_id: String,
+        result: std::result::Result<Vec<stories::MapStop>, String>,
+    },
+    StoryVideoPickLocal,
+    StoryVideoUseExternal,
+    StoryVideoAttachFinished {
+        work_id: u64,
+        seq: u64,
+        session_id: u64,
+        root: PathBuf,
+        story_uuid: String,
+        block_id: String,
+        result: std::result::Result<(String, Option<f32>), String>,
+    },
+    StoryVideoTranscodeToggled,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -876,10 +1231,15 @@ impl AppWindow {
             DirectoryViewMode::Grid => Some(0),
             DirectoryViewMode::Map => Some(1),
             DirectoryViewMode::People => Some(2),
+            DirectoryViewMode::Stories => Some(3),
             DirectoryViewMode::Import => None,
         };
-        for (idx, btn) in self.mode_switcher[..].iter_mut().enumerate() {
-            btn.set_checked(active == Some(idx))?;
+        if let Some(idx) = active {
+            self.mode_switcher.set_selection(idx)?;
+        } else {
+            for btn in &mut self.mode_switcher[..] {
+                btn.set_checked(false)?;
+            }
         }
         Ok(())
     }
@@ -992,6 +1352,7 @@ impl AppWindow {
                 "Baseline"
             })?;
         } else {
+            let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
             let breadcrumb = if in_import {
                 if let Some(src) = self
                     .import_state
@@ -1001,6 +1362,12 @@ impl AppWindow {
                     format!("Import  ›  {}", src.label())
                 } else {
                     "Import".to_owned()
+                }
+            } else if in_stories {
+                if let Some(studio) = &self.story_studio {
+                    format!("Stories  ›  {}", studio.story.title)
+                } else {
+                    "Stories".to_owned()
                 }
             } else {
                 selected_path
@@ -1024,9 +1391,19 @@ impl AppWindow {
                 MainView::Dir(_, sel) => sel.indices.len(),
                 MainView::Image(_) => 0,
             };
-            self.count_label.set_text(photo_count_label(count))?;
+            self.count_label.set_text(if in_stories {
+                if let Some(studio) = &self.story_studio {
+                    photo_count_label(studio.story.photo_count())
+                } else {
+                    let n = self.stories_index.summaries.len();
+                    format!("{n} {}", if n == 1 { "story" } else { "stories" })
+                }
+            } else {
+                photo_count_label(count)
+            })?;
             self.count_label.set_visible(!in_import)?;
-            let show_sel_count = !in_import && sel_count > 0 && self.is_grid_dir_view();
+            let show_sel_count =
+                !in_import && !in_stories && sel_count > 0 && self.is_grid_dir_view();
             self.sel_count_label
                 .set_text(format!("{sel_count} selected"))?;
             self.sel_count_label.set_visible(show_sel_count)?;
@@ -1041,7 +1418,7 @@ impl AppWindow {
                 self.is_grid_dir_view() && !self.visible_grid_images().is_empty();
             self.sel_new_btn.set_visible(show_sel_actions)?;
             self.sel_quick_btn.set_visible(show_sel_actions)?;
-            self.developed_btn.set_visible(!in_import)?;
+            self.developed_btn.set_visible(!in_import && !in_stories)?;
             self.developed_btn.set_text(if self.developed {
                 "Developed"
             } else {
@@ -1054,6 +1431,13 @@ impl AppWindow {
             (DirectoryViewMode::Import, _) => "Rekesz — Import".to_owned(),
             (DirectoryViewMode::Map, _) => "Rekesz — Map".to_owned(),
             (DirectoryViewMode::People, _) => "Rekesz — People".to_owned(),
+            (DirectoryViewMode::Stories, _) => {
+                if let Some(studio) = &self.story_studio {
+                    format!("Rekesz — Story: {}", studio.story.title)
+                } else {
+                    "Rekesz — Stories".to_owned()
+                }
+            }
             (DirectoryViewMode::Grid, MainView::Image(state)) => {
                 format!("Rekesz — {}", path_display_name(&state.path))
             }
@@ -1382,6 +1766,50 @@ impl AppWindow {
         }
     }
 
+    /// Canonical thumbnail variant shared across the Main Grid, Stories Index,
+    /// Story Studio photo strips, and Story Picker so already-rendered grid
+    /// thumbnails hit the memory & disk cache immediately instead of
+    /// re-rendering at different widths.
+    fn grid_thumbnail_variant(&self) -> RenderVariant {
+        RenderVariant::Thumbnail {
+            width: ((f64::from(DEFAULT_THUMBNAIL_WIDTH) * self.scale_factor).round() as u32)
+                .max(128),
+        }
+    }
+
+    fn resolve_grid_thumbnail(&self, path: &Path) -> (PathBuf, RenderIdentity) {
+        let display_path = thumbnail_display_path_for(
+            path,
+            self.developed,
+            self.recipes.as_ref(),
+            &self.companions,
+        );
+        let identity =
+            render_identity_for_path(&display_path, self.developed, self.recipes.as_ref());
+        (display_path, identity)
+    }
+
+    fn cached_dimensions_for_assets(
+        &self,
+        asset_paths: &HashMap<i64, PathBuf>,
+    ) -> HashMap<i64, (u32, u32)> {
+        let variant = self.grid_thumbnail_variant();
+        let mut dims = HashMap::with_capacity(asset_paths.len());
+        for (&id, path) in asset_paths {
+            let (display_path, identity) = self.resolve_grid_thumbnail(path);
+            if let PreviewState::Loaded(preview) =
+                self.thumbnails
+                    .state_for_variant(&display_path, identity, variant)
+            {
+                let (w, h) = preview.metadata.output_dimensions;
+                if w > 0 && h > 0 {
+                    dims.insert(id, (w, h));
+                }
+            }
+        }
+        dims
+    }
+
     fn sync_grid_demand(&mut self, visible_rows: Range<usize>, metrics: GridMetrics) {
         if !self.is_grid_dir_view() {
             self.scheduler.clear_scope(GRID_SCOPE);
@@ -1396,10 +1824,7 @@ impl AppWindow {
             self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
             return;
         }
-        let variant = RenderVariant::Thumbnail {
-            width: ((f64::from(DEFAULT_THUMBNAIL_WIDTH) * self.scale_factor).round() as u32)
-                .max(128),
-        };
+        let variant = self.grid_thumbnail_variant();
 
         let vis_start = (visible_rows.start * metrics.columns).min(images.len());
         let vis_end = (visible_rows.end * metrics.columns).min(images.len());
@@ -2296,6 +2721,56 @@ impl AppWindow {
         if self.directory_view_mode == DirectoryViewMode::People {
             self.refresh_people_subview();
         }
+        // Relocate any cached or queued Photo Stories paths so an open Studio
+        // never saves stale directories after an album move/rename.
+        for path in self.stories_canvas.asset_paths.values_mut() {
+            *path = controller::relocated_by(path, moved);
+        }
+        for pending in &mut self.pending_story_save_queue {
+            for src in &mut pending.story.sources {
+                src.directory = controller::relocated_by(&src.directory, moved);
+            }
+        }
+        if let Some(studio) = self.story_studio.as_mut() {
+            let sources_changed = studio.relocate_paths(moved);
+            if let Some(dir) = &mut self.story_picker.active_dir {
+                *dir = controller::relocated_by(dir, moved);
+            }
+            for p in &mut self.story_picker.dir_images {
+                *p = controller::relocated_by(p, moved);
+            }
+            self.story_picker.selected_paths = self
+                .story_picker
+                .selected_paths
+                .drain()
+                .map(|p| controller::relocated_by(&p, moved))
+                .collect();
+            self.story_picker.used_paths = self
+                .story_picker
+                .used_paths
+                .drain()
+                .map(|p| controller::relocated_by(&p, moved))
+                .collect();
+            let story_clone = studio.story.clone();
+            let cached_dims = self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+            if let Some(server) = &self.story_preview_server {
+                server.seed_assets(
+                    &self.stories_canvas.asset_paths,
+                    &cached_dims,
+                    self.recipes.as_ref(),
+                );
+                server.update_story_async(self.stories_index.site_config.clone(), story_clone);
+            }
+            if sources_changed {
+                self.sync_story_picker_sources_and_load()?;
+            } else {
+                self.recompute_story_picker_candidates();
+            }
+            self.sync_stories_chrome()?;
+        } else if self.directory_view_mode == DirectoryViewMode::Stories {
+            self.load_stories_index();
+        }
+        self.refresh_story_usage_async();
         self.update_header()?;
         let status = self.status_text();
         self.status_label.set_text(status)?;
@@ -2744,8 +3219,51 @@ impl AppWindow {
         };
         if let SettingsDialogResult::Saved(boxed) = SettingsDialog::run_until_event(init).await? {
             let new_settings = *boxed;
-            let root_or_pair_changed = new_settings.root != self.settings.root
-                || new_settings.pair_preference != self.settings.pair_preference;
+            let root_changed = new_settings.root != self.settings.root;
+            let root_or_pair_changed =
+                root_changed || new_settings.pair_preference != self.settings.pair_preference;
+            if root_changed {
+                if let Some(cancel) = self.story_build_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.story_build_seq = self.story_build_seq.wrapping_add(1);
+                if let Some(cancel) = self.story_raw_export_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.story_raw_export_seq = self.story_raw_export_seq.wrapping_add(1);
+                if let Some(cancel) = self.story_draft_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.story_draft_seq = self.story_draft_seq.wrapping_add(1);
+                if let Some(cancel) = self.story_map_job_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+                if let Some(cancel) = self.story_video_job_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.story_video_job_seq = self.story_video_job_seq.wrapping_add(1);
+                self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
+                self.story_index_load_seq = self.story_index_load_seq.wrapping_add(1);
+                self.story_open_seq = self.story_open_seq.wrapping_add(1);
+                self.story_cover_op_seq = self.story_cover_op_seq.wrapping_add(1);
+                self.story_create_in_flight = false;
+                self.story_create_seq = self.story_create_seq.wrapping_add(1);
+                self.story_meta_seq = self.story_meta_seq.wrapping_add(1);
+                self.story_pin_seq = self.story_pin_seq.wrapping_add(1);
+                self.story_grid_add_seq = self.story_grid_add_seq.wrapping_add(1);
+                self.story_site_config_seq = self.story_site_config_seq.wrapping_add(1);
+                self.pending_after_story_saves.clear();
+                // Close Studio before switching `self.settings.root` while keeping
+                // the save queue intact so any in-flight/final old-root save drains
+                // strictly sequentially without racing on the old SQLite file.
+                let _ = self.close_story_studio(true);
+                self.stories_index = StoriesIndexState::default();
+                self.story_usage_by_path.clear();
+                self.active_export_status = None;
+                let _ = self.story_progress.set_indeterminate(false);
+                let _ = self.story_progress.set_visible(false);
+            }
             let _ = config::save(&self.settings_path, &new_settings);
             self.previews
                 .set_capacity(new_settings.image_cache_size.max(1));
@@ -2759,6 +3277,14 @@ impl AppWindow {
             self.settings = new_settings;
             if root_or_pair_changed {
                 self.reload_library_tree(None)?;
+            }
+            if root_changed {
+                self.refresh_story_usage_async();
+            }
+            if root_changed && self.directory_view_mode == DirectoryViewMode::Stories {
+                self.load_stories_index();
+                self.sync_stories_chrome()?;
+                self.update_header()?;
             }
             return Ok(true);
         }
@@ -2829,7 +3355,7 @@ impl AppWindow {
 
         let (w, h) = MapViewState::render_dimensions(self.map_state.last_viewport);
         let camera = self.map_state.camera;
-        let cache_path = self.settings.cache_root.join("map-tiles");
+        let cache_path = self.settings.cache_root.join("map").join("ambient.sqlite3");
         let cache_capacity = self.settings.map_cache_bytes;
         let online_access = OnlineMapAccess::from_permission(self.settings.online_map_permission);
         let broker = self.broker.clone();
@@ -3564,6 +4090,14 @@ impl AppWindow {
     }
 
     fn enter_import_mode(&mut self) -> Result<()> {
+        if self.story_studio.is_some() && !self.close_story_studio(false)? {
+            self.sync_stories_chrome()?;
+            self.update_header()?;
+            return Ok(());
+        }
+        self.story_open_seq = self.story_open_seq.wrapping_add(1);
+        self.story_create_seq = self.story_create_seq.wrapping_add(1);
+        self.story_create_in_flight = false;
         if matches!(self.main_view, MainView::Image(_)) {
             let dir = self.selected_dir_path();
             self.main_view = MainView::Dir(dir, ImageSelection::default());
@@ -3576,9 +4110,12 @@ impl AppWindow {
         self.scheduler.clear_scope(NEAR_GRID_SCOPE);
         self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
         self.scheduler.clear_scope(PEOPLE_SCOPE);
+        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
         self.refresh_import_sources_list()?;
         self.sync_scanner_combos()?;
         self.sync_people_chrome()?;
+        self.sync_stories_chrome()?;
         self.sync_import_chrome()?;
         self.update_header()?;
         self.refresh_import_sources_async();
@@ -3624,6 +4161,7 @@ impl AppWindow {
         let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
         self.sync_import_chrome()?;
         self.sync_people_chrome()?;
+        self.sync_stories_chrome()?;
         self.sync_grid_chrome()?;
         self.update_header()?;
         Ok(())
@@ -3941,18 +4479,26 @@ impl AppWindow {
 
     fn sync_import_chrome(&mut self) -> Result<()> {
         let in_import = self.directory_view_mode == DirectoryViewMode::Import;
+        let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_story_studio = in_stories && self.story_studio.is_some();
         let scanner = in_import && self.import_state.is_scanner_active();
         let photo_src = in_import && !scanner;
 
         // Full-window Import hides library sidebar and Develop Inspector so it
-        // never overlaps the right-side Destination panel.
+        // never overlaps the right-side Destination panel. Story Studio uses
+        // `splitter.first()` for the Multi-Directory Story Picker Drawer.
         self.develop_inspector_canvas
-            .set_visible(!in_import && self.show_develop_inspector)?;
-        self.album_tree.set_visible(!in_import)?;
-        self.tree_filter_edit.set_visible(!in_import)?;
-        self.tree_scroll_to_btn.set_visible(!in_import)?;
-        self.tree_collapse_all_btn.set_visible(!in_import)?;
-        self.tree_import_btn.set_visible(!in_import)?;
+            .set_visible(!in_import && !in_stories && self.show_develop_inspector)?;
+        self.album_tree
+            .set_visible(!in_import && !in_story_studio)?;
+        self.tree_filter_edit
+            .set_visible(!in_import && !in_story_studio)?;
+        self.tree_scroll_to_btn
+            .set_visible(!in_import && !in_story_studio)?;
+        self.tree_collapse_all_btn
+            .set_visible(!in_import && !in_story_studio)?;
+        self.tree_import_btn
+            .set_visible(!in_import && !in_story_studio)?;
         self.import_back_btn.set_visible(in_import)?;
         self.import_back_btn
             .set_text(if self.import_state.importing {
@@ -4242,7 +4788,1516 @@ impl AppWindow {
         if data.developed {
             lines.push("Develop edits available".to_owned());
         }
+        if let Some(story_titles) = self.story_usage_by_path.get(path)
+            && !story_titles.is_empty()
+        {
+            let noun = if story_titles.len() == 1 {
+                "story"
+            } else {
+                "stories"
+            };
+            let preview: Vec<&str> = story_titles.iter().take(3).map(String::as_str).collect();
+            let suffix = if story_titles.len() > 3 { ", …" } else { "" };
+            lines.push(format!(
+                "In {} {noun}: {}{suffix}",
+                story_titles.len(),
+                preview.join(", ")
+            ));
+        }
         lines
+    }
+
+    fn refresh_story_usage_async(&mut self) {
+        if let Some(prev) = self.story_usage_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.story_usage_seq = self.story_usage_seq.wrapping_add(1);
+        let seq = self.story_usage_seq;
+        let root = self.settings.root.clone();
+        // Query all images in the loaded directory (or recursive view) so
+        // switching Saved Selection chips within the same folder never drops tooltips.
+        let paths: Vec<PathBuf> = if let Some(rec) = &self.recursive_images {
+            rec.clone()
+        } else {
+            self.model
+                .loaded(self.selected)
+                .map(|c| c.images.clone())
+                .unwrap_or_default()
+        };
+        if paths.is_empty() {
+            self.story_usage_by_path.clear();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.story_usage_cancel = Some(Arc::clone(&cancel));
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let Some(_permit) =
+                broker.acquire(ResourceKind::DiskIo, TaskPriority::NearViewport, &cancel)
+            else {
+                return AppMessage::StoryUsageLoaded {
+                    seq: 0,
+                    root,
+                    usage: HashMap::new(),
+                };
+            };
+            if cancel.load(Ordering::Acquire) {
+                return AppMessage::StoryUsageLoaded {
+                    seq: 0,
+                    root,
+                    usage: HashMap::new(),
+                };
+            }
+            let raw = catalog::stories::story_usage_by_path(&root, &paths).unwrap_or_default();
+            let usage: HashMap<PathBuf, Vec<String>> = raw
+                .into_iter()
+                .map(|(p, stories)| (p, stories.into_iter().map(|(_, title)| title).collect()))
+                .collect();
+            AppMessage::StoryUsageLoaded { seq, root, usage }
+        });
+    }
+
+    fn load_stories_index(&mut self) {
+        self.story_index_load_seq = self.story_index_load_seq.wrapping_add(1);
+        let seq = self.story_index_load_seq;
+        let root = self.settings.root.clone();
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+            let site_config = catalog::stories::load_site_config(&root).ok();
+            let summaries = catalog::stories::list_story_summaries(&root).ok();
+            let cover_paths = summaries
+                .as_ref()
+                .map(|list| {
+                    let cover_ids: Vec<i64> =
+                        list.iter().filter_map(|s| s.cover_asset_id).collect();
+                    catalog::stories::resolve_asset_paths(&root, &cover_ids).unwrap_or_default()
+                })
+                .unwrap_or_default();
+            AppMessage::StoriesIndexLoaded {
+                seq,
+                root,
+                site_config,
+                summaries,
+                cover_paths,
+            }
+        });
+    }
+
+    #[cfg(feature = "screenshot-tour")]
+    fn load_stories_index_sync(&mut self) {
+        let root = &self.settings.root;
+        if let Ok(cfg) = catalog::stories::load_site_config(root) {
+            self.stories_index.site_config = cfg;
+        }
+        if let Ok(summaries) = catalog::stories::list_story_summaries(root) {
+            let cover_ids: Vec<i64> = summaries.iter().filter_map(|s| s.cover_asset_id).collect();
+            if let Ok(paths) = catalog::stories::resolve_asset_paths(root, &cover_ids) {
+                self.stories_canvas.asset_paths = paths;
+            }
+            if self
+                .stories_index
+                .selected_story_id
+                .is_none_or(|id| !summaries.iter().any(|s| s.id == id))
+            {
+                self.stories_index.selected_story_id = summaries.first().map(|s| s.id);
+            }
+            self.stories_index.summaries = summaries;
+        }
+    }
+
+    fn sync_story_cover_demand(&mut self, paths: &[PathBuf]) {
+        let variant = self.grid_thumbnail_variant();
+        let mut requests = HashMap::new();
+        let mut demands = Vec::new();
+        for (rank, path) in paths.iter().enumerate() {
+            let (display_path, identity) = self.resolve_grid_thumbnail(path);
+            if !self
+                .thumbnails
+                .needs_work_for(&display_path, variant, identity)
+            {
+                continue;
+            }
+            let subscribe =
+                if let Some(req) = self.thumbnails.begin_for(&display_path, variant, identity) {
+                    requests.insert((display_path.clone(), identity, variant), req);
+                    true
+                } else {
+                    false
+                };
+            let recipe = if self.developed {
+                self.recipes
+                    .as_ref()
+                    .and_then(|map| map.get(&display_path))
+                    .map(|entry| Arc::new(entry.recipe.clone()))
+            } else {
+                None
+            };
+            demands.push(JobDemand {
+                key: JobKey {
+                    path: display_path,
+                    variant,
+                    render_identity: identity,
+                    recipe,
+                },
+                priority: JobPriority::visible(-(rank as i32)),
+                subscribe,
+            });
+        }
+        let subs = self.scheduler.replace_scope(STORY_STRIP_SCOPE, demands);
+        self.drain_evicted_textures();
+        self.dispatch_subscriptions(subs, &requests);
+    }
+
+    fn sync_story_studio_thumbnail_demand(&mut self, paths: &[PathBuf]) {
+        let variant = self.grid_thumbnail_variant();
+        let mut requests = HashMap::new();
+        let mut demands = Vec::new();
+        for (rank, path) in paths.iter().enumerate() {
+            let (display_path, identity) = self.resolve_grid_thumbnail(path);
+            if !self
+                .thumbnails
+                .needs_work_for(&display_path, variant, identity)
+            {
+                continue;
+            }
+            let subscribe =
+                if let Some(req) = self.thumbnails.begin_for(&display_path, variant, identity) {
+                    requests.insert((display_path.clone(), identity, variant), req);
+                    true
+                } else {
+                    false
+                };
+            let recipe = if self.developed {
+                self.recipes
+                    .as_ref()
+                    .and_then(|map| map.get(&display_path))
+                    .map(|entry| Arc::new(entry.recipe.clone()))
+            } else {
+                None
+            };
+            demands.push(JobDemand {
+                key: JobKey {
+                    path: display_path,
+                    variant,
+                    render_identity: identity,
+                    recipe,
+                },
+                priority: JobPriority::visible(-(rank as i32)),
+                subscribe,
+            });
+        }
+        let subs = self.scheduler.replace_scope(STORY_STRIP_SCOPE, demands);
+        self.drain_evicted_textures();
+        self.dispatch_subscriptions(subs, &requests);
+    }
+
+    fn has_pending_story_saves_for_root(&self, root: &Path) -> bool {
+        self.in_flight_story_save
+            .as_ref()
+            .is_some_and(|s| s.root == root)
+            || self.pending_story_save_queue.iter().any(|s| s.root == root)
+    }
+
+    fn has_pending_story_save_for_id(&self, root: &Path, story_id: i64) -> bool {
+        self.in_flight_story_save
+            .as_ref()
+            .is_some_and(|s| s.root == root && s.story.id == Some(story_id))
+            || self
+                .pending_story_save_queue
+                .iter()
+                .any(|s| s.root == root && s.story.id == Some(story_id))
+    }
+
+    fn open_story_in_studio(&mut self, story_id: i64) -> Result<()> {
+        self.story_open_seq = self.story_open_seq.wrapping_add(1);
+        self.story_create_seq = self.story_create_seq.wrapping_add(1);
+        self.story_create_in_flight = false;
+        let seq = self.story_open_seq;
+        let root = self.settings.root.clone();
+        if self.has_pending_story_save_for_id(&root, story_id) {
+            self.pending_after_story_saves
+                .push(AppMessage::StoriesOpenDeferred {
+                    seq,
+                    root,
+                    story_id,
+                });
+            return Ok(());
+        }
+        self.spawn_open_story_in_studio(seq, root, story_id);
+        Ok(())
+    }
+
+    fn spawn_open_story_in_studio(&self, seq: u64, root: PathBuf, story_id: i64) {
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let result = (|| -> Result<Option<LoadedStoryPayload>> {
+                let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                let Some(story) = catalog::stories::load_story(&root, story_id)? else {
+                    return Ok(None);
+                };
+                let asset_ids: Vec<i64> = story
+                    .referenced_asset_entries()
+                    .into_iter()
+                    .map(|(id, _, _)| id)
+                    .collect();
+                let paths =
+                    catalog::stories::resolve_asset_paths(&root, &asset_ids).unwrap_or_default();
+                Ok(Some((Box::new(story), paths)))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            AppMessage::StoryOpenLoaded { seq, root, result }
+        });
+    }
+
+    #[cfg(feature = "screenshot-tour")]
+    fn open_story_in_studio_sync(&mut self, story_id: i64) -> Result<()> {
+        let Some(story) = catalog::stories::load_story(&self.settings.root, story_id)? else {
+            self.stories_index.status_banner =
+                Some("Story could not be found in catalog".to_owned());
+            return Ok(());
+        };
+        let asset_ids: Vec<i64> = story
+            .referenced_asset_entries()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let paths = catalog::stories::resolve_asset_paths(&self.settings.root, &asset_ids)
+            .unwrap_or_default();
+        self.open_loaded_story_in_studio_with_assets(story, Some(paths))
+    }
+
+    #[cfg(feature = "screenshot-tour")]
+    fn open_loaded_story_in_studio(&mut self, story: stories::Story) -> Result<()> {
+        self.open_loaded_story_in_studio_with_assets(story, Some(HashMap::new()))
+    }
+
+    fn open_loaded_story_in_studio_with_assets(
+        &mut self,
+        story: stories::Story,
+        preloaded_assets: Option<HashMap<i64, PathBuf>>,
+    ) -> Result<()> {
+        if !self.close_story_studio(false)? {
+            return Ok(());
+        }
+        // Invalidate any earlier concurrent open/create requests so they cannot
+        // hijack the newly opened Studio session.
+        self.story_open_seq = self.story_open_seq.wrapping_add(1);
+        self.story_create_seq = self.story_create_seq.wrapping_add(1);
+        self.story_create_in_flight = false;
+        self.stories_canvas.asset_paths = preloaded_assets.unwrap_or_default();
+        self.stories_canvas.scroll_y = 0.0;
+        self.stories_canvas.drag = None;
+        self.story_preview_session = self.story_preview_session.wrapping_add(1);
+        let session_id = self.story_preview_session;
+
+        let initial_dimensions =
+            self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+        let initial_recipes: Option<HashMap<PathBuf, catalog::RecipeEntry>> =
+            self.recipes.as_ref().map(|all| {
+                self.stories_canvas
+                    .asset_paths
+                    .values()
+                    .filter_map(|p| all.get(p).map(|e| (p.clone(), e.clone())))
+                    .collect()
+            });
+        let initial_data = PreviewInitialData {
+            asset_paths: self.stories_canvas.asset_paths.clone(),
+            asset_dimensions: initial_dimensions,
+            recipes: initial_recipes,
+            map_cache_db: Some(self.settings.cache_root.join("map").join("ambient.sqlite3")),
+        };
+
+        let tx = self.async_bridge.sender();
+        let preview_handle = PreviewServerHandle::start_on_compio(
+            self.settings.root.clone(),
+            self.render_pipeline.pipeline.clone(),
+            self.stories_index.site_config.clone(),
+            story.clone(),
+            initial_data,
+            Arc::new(move |action| {
+                let _ = tx
+                    .unbounded_send(AppMessage::StoryPreviewActionReceived { session_id, action });
+            }),
+        );
+        match preview_handle {
+            Ok(handle) => {
+                let url = handle.story_url();
+                let _ = self.story_webview.navigate(&url);
+                self.story_preview_server = Some(handle);
+                self.stories_index.status_banner = None;
+            }
+            Err(err) => {
+                self.stories_index.status_banner =
+                    Some(format!("Live preview server unavailable: {err:#}"));
+            }
+        }
+
+        self.story_studio = Some(StoryStudioState::open(story));
+        self.sync_story_picker_sources_and_load()?;
+        self.sync_story_block_inspector()?;
+        self.sync_stories_chrome()?;
+        self.update_header()?;
+        Ok(())
+    }
+
+    fn persist_active_story(&mut self) -> Result<()> {
+        self.schedule_persist_active_story(false)
+    }
+
+    fn enqueue_story_save(&mut self, req: PendingStorySave) {
+        if self.in_flight_story_save.is_some() {
+            if let Some(back) = self.pending_story_save_queue.back_mut()
+                && back.root == req.root
+                && back.story.uuid == req.story.uuid
+            {
+                let reload = back.reload_index || req.reload_index;
+                *back = PendingStorySave {
+                    reload_index: reload,
+                    ..req
+                };
+            } else {
+                self.pending_story_save_queue.push_back(req);
+            }
+            return;
+        }
+        self.spawn_story_save(req);
+    }
+
+    fn spawn_story_save(&mut self, req: PendingStorySave) {
+        self.story_save_seq = self.story_save_seq.wrapping_add(1);
+        let seq = self.story_save_seq;
+        let root = req.root.clone();
+        let story_clone = req.story.clone();
+        let saved_revision = req.revision;
+        let session_id = req.session_id;
+        let reload_index = req.reload_index;
+        self.in_flight_story_save = Some(req);
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let result = (|| -> Result<(Box<Story>, HashMap<i64, PathBuf>)> {
+                let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                let saved = catalog::stories::save_story(&root, &story_clone)?;
+                let asset_ids: Vec<i64> = saved
+                    .referenced_asset_entries()
+                    .into_iter()
+                    .map(|(id, _, _)| id)
+                    .collect();
+                let asset_paths =
+                    catalog::stories::resolve_asset_paths(&root, &asset_ids).unwrap_or_default();
+                Ok((Box::new(saved), asset_paths))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            AppMessage::StoryPersistFinished {
+                seq,
+                session_id,
+                saved_revision,
+                root,
+                reload_index,
+                result,
+            }
+        });
+    }
+
+    fn schedule_persist_active_story(&mut self, reload_index: bool) -> Result<()> {
+        let Some(studio) = self.story_studio.as_ref() else {
+            return Ok(());
+        };
+        if !studio.dirty || studio.transient {
+            return Ok(());
+        }
+        #[cfg(feature = "screenshot-tour")]
+        if super::screenshot_tour::real_suite_tour_active() {
+            return Ok(());
+        }
+        // Validate in-memory synchronously (microseconds) so invalid edits
+        // surface immediately without touching SQLite on the UI thread.
+        studio.story.validate()?;
+
+        let story_clone = studio.story.clone();
+        let saved_revision = studio.revision;
+        let session_id = self.story_preview_session;
+
+        // Immediately push the latest in-memory story to the local preview server
+        // so live preview updates with zero SQLite wait.
+        let cached_dims = self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+        if let Some(server) = &self.story_preview_server {
+            server.seed_assets(
+                &self.stories_canvas.asset_paths,
+                &cached_dims,
+                self.recipes.as_ref(),
+            );
+            server.update_story_async(self.stories_index.site_config.clone(), story_clone.clone());
+        }
+        self.recompute_story_picker_candidates();
+
+        self.enqueue_story_save(PendingStorySave {
+            root: self.settings.root.clone(),
+            story: story_clone,
+            revision: saved_revision,
+            session_id,
+            reload_index,
+        });
+        Ok(())
+    }
+
+    fn flush_and_close_stories_for_quit(&mut self) {
+        if let Some(cancel) = self.story_build_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.story_raw_export_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.story_draft_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.story_map_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.story_video_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let skip_persist = self.story_studio.as_ref().is_some_and(|s| s.transient);
+        #[cfg(feature = "screenshot-tour")]
+        let skip_persist = skip_persist || super::screenshot_tour::real_suite_tour_active();
+        if !skip_persist {
+            let _ = self.commit_pending_story_textbox_edit();
+            while let Some(pending) = self.pending_story_save_queue.pop_front() {
+                let _ = catalog::stories::save_story(&pending.root, &pending.story);
+            }
+            if let Some(studio) = self.story_studio.as_mut()
+                && studio.dirty
+                && studio.story.validate().is_ok()
+            {
+                let _ = catalog::stories::save_story(&self.settings.root, &studio.story);
+                studio.dirty = false;
+            }
+        }
+        let _ = self.close_story_studio(true);
+    }
+
+    fn cancel_story_drag(&mut self) -> bool {
+        if self.stories_canvas.drag.take().is_some() {
+            let _ = self.workspace_canvas.set_mouse_capture(false);
+            let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_story_preview_and_save(&mut self) {
+        if let Err(err) = self.persist_active_story() {
+            if let (Some(studio), Some(server)) = (&self.story_studio, &self.story_preview_server) {
+                server.update_story_async(
+                    self.stories_index.site_config.clone(),
+                    studio.story.clone(),
+                );
+            }
+            self.stories_index.status_banner = Some(format!("Story save failed: {err}"));
+        } else {
+            self.stories_index.status_banner = None;
+        }
+    }
+
+    fn sync_story_progress_visibility(&mut self) {
+        let in_import = self.directory_view_mode == DirectoryViewMode::Import;
+        let import_progress_active = in_import && self.import_state.importing;
+        let story_busy = self.stories_index.build_in_progress || self.story_draft_cancel.is_some();
+        if !story_busy {
+            let _ = self.story_progress.set_indeterminate(false);
+        }
+        let _ = self
+            .story_progress
+            .set_visible(story_busy && !import_progress_active);
+    }
+
+    fn cleanup_orphaned_story_files(
+        &self,
+        root: PathBuf,
+        story_uuid: String,
+        rel_paths: Vec<String>,
+    ) {
+        if rel_paths.is_empty() {
+            return;
+        }
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Maintenance, &cancel);
+            if let Ok(attach_dir) = stories::story_attachments_dir(&root, &story_uuid) {
+                for rel in rel_paths {
+                    if stories::validate_story_relative_path(&rel).is_ok() {
+                        let _ = std::fs::remove_file(attach_dir.join(rel));
+                    }
+                }
+            }
+            AppMessage::Redraw
+        });
+    }
+
+    /// Commits any unapplied text sitting in `story_block_textbox` into the
+    /// currently selected block before changing selection, mutating blocks, or
+    /// leaving Story Studio.
+    ///
+    /// Returns `Ok(Ok(changed))` on success, or `Ok(Err(validation_message))`
+    /// when the textbox contains invalid input (e.g. malformed video URL) so
+    /// callers can keep Studio open or preserve the error banner.
+    fn commit_pending_story_textbox_edit(&mut self) -> Result<std::result::Result<bool, String>> {
+        if self.story_studio.is_none() || !self.story_block_textbox.is_visible()? {
+            return Ok(Ok(false));
+        }
+        let text = self.story_block_textbox.text()?;
+        let mut parse_error: Option<String> = None;
+        let changed =
+            if let Some(studio) = self.story_studio.as_mut()
+                && let Some(id) = studio.selected_block_id.clone()
+            {
+                match studio.selected_block() {
+                    Some(StoryBlock::Heading { .. } | StoryBlock::Text { .. }) => {
+                        studio.update_heading_or_text(&id, text)
+                    }
+                    Some(StoryBlock::Map {
+                        mode: stories::MapMode::RoadRoute { profile, .. },
+                        ..
+                    }) => {
+                        let profile = *profile;
+                        let stops: Vec<stories::MapStop> = text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(|l| {
+                                let coords = stories::routing::parse_direct_lat_lon(l);
+                                stories::MapStop {
+                                    label: l.to_owned(),
+                                    lat: coords.map(|(la, _)| la),
+                                    lon: coords.map(|(_, lo)| lo),
+                                }
+                            })
+                            .collect();
+                        studio.update_map_stops(&id, stops, profile)
+                    }
+                    Some(StoryBlock::Map {
+                        mode: stories::MapMode::AreaPins { .. },
+                        ..
+                    }) => {
+                        let pins: Vec<stories::MapStop> = text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(|l| {
+                                let coords = stories::routing::parse_direct_lat_lon(l);
+                                stories::MapStop {
+                                    label: l.to_owned(),
+                                    lat: coords.map(|(la, _)| la),
+                                    lon: coords.map(|(_, lo)| lo),
+                                }
+                            })
+                            .collect();
+                        studio.update_map_stops(&id, pins, stories::RouteProfile::Driving)
+                    }
+                    Some(StoryBlock::Video {
+                        source:
+                            stories::VideoSource::External {
+                                url: current_url, ..
+                            },
+                        aspect_ratio,
+                        ..
+                    }) => {
+                        let trimmed = text.trim();
+                        if trimmed == current_url.trim() {
+                            false
+                        } else {
+                            let ar = *aspect_ratio;
+                            match stories::parse_external_video_url(trimmed) {
+                                Ok((provider, video_id, canonical_url)) => studio
+                                    .set_external_video(&id, canonical_url, provider, video_id, ar),
+                                Err(err) => {
+                                    parse_error = Some(format!("Invalid video URL: {err}"));
+                                    false
+                                }
+                            }
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+        if let Some(err) = parse_error {
+            self.stories_index.status_banner = Some(err.clone());
+            return Ok(Err(err));
+        }
+        if changed {
+            let cancelled = self.cancel_in_flight_story_map_job();
+            self.refresh_story_preview_and_save();
+            if cancelled {
+                self.sync_stories_chrome()?;
+            }
+        }
+        Ok(Ok(changed))
+    }
+
+    fn cancel_in_flight_story_map_job(&mut self) -> bool {
+        if let Some(cancel) = self.story_map_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_in_flight_story_video_job(&mut self) -> bool {
+        if let Some(cancel) = self.story_video_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.story_video_job_seq = self.story_video_job_seq.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes Story Studio. When `force` is `false`, returns `Ok(false)` and
+    /// keeps Studio open with an error banner if validation or persisting a
+    /// dirty story fails so user edits are never silently discarded.
+    fn close_story_studio(&mut self, force: bool) -> Result<bool> {
+        let skip_persist = self.story_studio.as_ref().is_some_and(|s| s.transient);
+        #[cfg(feature = "screenshot-tour")]
+        let skip_persist = skip_persist || super::screenshot_tour::real_suite_tour_active();
+        if !skip_persist {
+            if let Ok(Err(err)) = self.commit_pending_story_textbox_edit() {
+                self.stories_index.status_banner = Some(format!("Cannot leave Studio — {err}"));
+                if !force {
+                    return Ok(false);
+                }
+            }
+            if self.story_studio.is_some()
+                && let Err(err) = self.schedule_persist_active_story(true)
+            {
+                self.stories_index.status_banner =
+                    Some(format!("Cannot leave Studio — save failed: {err}"));
+                if !force {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(cancel) = self.story_map_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+        }
+        if let Some(cancel) = self.story_video_job_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.story_video_job_seq = self.story_video_job_seq.wrapping_add(1);
+        }
+        if let Some(server) = self.story_preview_server.take() {
+            server.shutdown();
+        }
+        let _ = self.story_webview.navigate("about:blank");
+        self.story_preview_session = self.story_preview_session.wrapping_add(1);
+        self.story_studio = None;
+        self.cancel_story_drag();
+        self.stories_canvas.scroll_y = 0.0;
+        self.story_picker = StoryPickerCanvasState::default();
+        self.story_picker_dirs.clear();
+        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+        Ok(true)
+    }
+
+    // ─── Stage 4: Multi-Directory Story Picker & Auto-Draft Helpers ──────────
+
+    fn sync_story_picker_sources_and_load(&mut self) -> Result<()> {
+        let Some(studio) = &self.story_studio else {
+            return Ok(());
+        };
+        let root = self.settings.root.clone();
+        let current_tree_dir = self.selected_dir_path();
+
+        let mut dirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for src in &studio.story.sources {
+            let abs = src.directory.clone();
+            if seen.insert(abs.clone()) {
+                let label = abs
+                    .strip_prefix(&root)
+                    .ok()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| format!("★ {}", p.display()))
+                    .unwrap_or_else(|| "Library Root (Pinned)".to_owned());
+                dirs.push((abs, label));
+            }
+        }
+        if seen.insert(current_tree_dir.clone()) {
+            let label = current_tree_dir
+                .strip_prefix(&root)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| format!("Active: {}", p.display()))
+                .unwrap_or_else(|| "Active: Library Root".to_owned());
+            dirs.push((current_tree_dir, label));
+        }
+
+        self.story_picker_source_combo.clear()?;
+        self.story_picker_dirs.clear();
+        for (abs, label) in dirs {
+            self.story_picker_source_combo.push(label)?;
+            self.story_picker_dirs.push(abs);
+        }
+
+        let target_dir = studio
+            .picker_active_dir
+            .as_ref()
+            .filter(|abs| self.story_picker_dirs.contains(*abs))
+            .cloned()
+            .or_else(|| self.story_picker_dirs.first().cloned());
+
+        let selected_idx = target_dir
+            .as_ref()
+            .and_then(|d| self.story_picker_dirs.iter().position(|x| x == d))
+            .unwrap_or(0);
+        if !self.story_picker_dirs.is_empty() {
+            let _ = self.story_picker_source_combo.set_selection(selected_idx);
+        }
+
+        if let Some(dir) = target_dir {
+            let needs_load = self.story_picker.active_dir.as_ref() != Some(&dir);
+            self.story_picker.active_dir = Some(dir.clone());
+            self.sync_story_picker_selections()?;
+            if needs_load {
+                self.load_story_picker_dir_async(dir);
+            } else {
+                self.recompute_story_picker_candidates();
+            }
+        }
+        Ok(())
+    }
+
+    fn load_story_picker_dir_async(&mut self, dir: PathBuf) {
+        self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
+        let seq = self.story_picker_load_seq;
+        let root = self.settings.root.clone();
+        self.story_picker.dir_images.clear();
+        self.story_picker.visible_candidates.clear();
+        self.story_picker.selected_paths.clear();
+        self.story_picker.scroll_y = 0.0;
+
+        let scanner = self.directory_scanner.clone();
+        let pref = self.settings.pair_preference.into();
+        let dir_clone = dir.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let (images, companions) = scanner
+                .scan_with_priority(
+                    &dir_clone,
+                    pref,
+                    rekesz::discovery::DirectoryScanPriority::Interactive,
+                )
+                .map(|(scan, _)| (scan.images, scan.companions))
+                .unwrap_or_default();
+            AppMessage::StoryPickerDirLoaded {
+                seq,
+                root,
+                dir: dir_clone,
+                images,
+                companions,
+            }
+        });
+    }
+
+    fn sync_story_picker_selections(&mut self) -> Result<()> {
+        self.story_picker_sel_combo.clear()?;
+        self.story_picker_sel_names.clear();
+        self.story_picker_sel_combo.push("All photos")?;
+        self.story_picker_sel_names.push(None);
+
+        let active_sel = self
+            .story_studio
+            .as_ref()
+            .and_then(|s| s.picker_active_selection.clone());
+        let mut selected_idx = 0usize;
+
+        if let Some(dir) = &self.story_picker.active_dir
+            && let Some(sels) = self.selections_by_dir.get(dir)
+        {
+            for sel in sels {
+                let idx = self.story_picker_sel_names.len();
+                self.story_picker_sel_combo.push(format!(
+                    "{} ({})",
+                    sel.name,
+                    sel.members.len()
+                ))?;
+                if active_sel.as_deref() == Some(sel.name.as_str()) {
+                    selected_idx = idx;
+                }
+                self.story_picker_sel_names.push(Some(sel.name.clone()));
+            }
+        }
+        let _ = self.story_picker_sel_combo.set_selection(selected_idx);
+        if selected_idx == 0
+            && let Some(studio) = self.story_studio.as_mut()
+        {
+            studio.picker_active_selection = None;
+        }
+        Ok(())
+    }
+
+    fn recompute_story_picker_candidates(&mut self) {
+        let used_ids: HashSet<i64> = self
+            .story_studio
+            .as_ref()
+            .map(StoryStudioState::used_asset_ids)
+            .unwrap_or_default();
+        self.story_picker.used_paths = self
+            .stories_canvas
+            .asset_paths
+            .iter()
+            .filter(|(id, _)| used_ids.contains(id))
+            .map(|(_, path)| path.clone())
+            .collect();
+        let unused_only = self
+            .story_studio
+            .as_ref()
+            .is_some_and(|s| s.picker_unused_only);
+        let active_sel_members: Option<HashSet<PathBuf>> =
+            self.story_picker.active_dir.as_ref().and_then(|dir| {
+                let sel_name = self
+                    .story_studio
+                    .as_ref()
+                    .and_then(|s| s.picker_active_selection.as_deref())?;
+                self.selections_by_dir
+                    .get(dir)?
+                    .iter()
+                    .find(|s| s.name == sel_name)
+                    .map(|s| s.members.iter().cloned().collect())
+            });
+
+        self.story_picker.visible_candidates = self
+            .story_picker
+            .dir_images
+            .iter()
+            .filter(|p| active_sel_members.as_ref().is_none_or(|m| m.contains(*p)))
+            .filter(|p| !unused_only || !self.story_picker.used_paths.contains(*p))
+            .cloned()
+            .collect();
+        let vis_set: HashSet<&PathBuf> = self.story_picker.visible_candidates.iter().collect();
+        self.story_picker
+            .selected_paths
+            .retain(|p| vis_set.contains(p));
+    }
+
+    fn sync_story_picker_thumbnail_demand(&mut self, paths: &[PathBuf]) {
+        let variant = self.grid_thumbnail_variant();
+        let mut requests = HashMap::new();
+        let mut demands = Vec::new();
+        for (rank, path) in paths.iter().enumerate() {
+            let (display_path, identity) = self.resolve_grid_thumbnail(path);
+            if !self
+                .thumbnails
+                .needs_work_for(&display_path, variant, identity)
+            {
+                continue;
+            }
+            let subscribe =
+                if let Some(req) = self.thumbnails.begin_for(&display_path, variant, identity) {
+                    requests.insert((display_path.clone(), identity, variant), req);
+                    true
+                } else {
+                    false
+                };
+            let recipe = if self.developed {
+                self.recipes
+                    .as_ref()
+                    .and_then(|map| map.get(&display_path))
+                    .map(|entry| Arc::new(entry.recipe.clone()))
+            } else {
+                None
+            };
+            demands.push(JobDemand {
+                key: JobKey {
+                    path: display_path,
+                    variant,
+                    render_identity: identity,
+                    recipe,
+                },
+                priority: JobPriority::visible(-(rank as i32)),
+                subscribe,
+            });
+        }
+        let subs = self.scheduler.replace_scope(STORY_PICKER_SCOPE, demands);
+        self.drain_evicted_textures();
+        self.dispatch_subscriptions(subs, &requests);
+    }
+
+    fn paint_story_picker_drawer(&mut self, sender: &ComponentSender<Self>) -> Result<()> {
+        if self.directory_view_mode != DirectoryViewMode::Stories || self.story_studio.is_none() {
+            return Ok(());
+        }
+        let size = self.story_picker_canvas.size()?;
+        if size.width <= 1.0 || size.height <= 1.0 {
+            return Ok(());
+        }
+        let thumb_variant = self.grid_thumbnail_variant();
+        let developed = self.developed;
+        let recipes_ref = self.recipes.as_ref();
+        let companions_ref = &self.companions;
+        let (device_lost, visible_paths) = {
+            let mut ctx = self.story_picker_canvas.context()?;
+            paint_story_picker_canvas(
+                &mut ctx,
+                size,
+                &mut self.story_picker,
+                &self.thumbnails,
+                &mut self.canvas_image_cache,
+                self.palette,
+                thumb_variant,
+                |p| {
+                    let display =
+                        thumbnail_display_path_for(p, developed, recipes_ref, companions_ref);
+                    let id = render_identity_for_path(&display, developed, recipes_ref);
+                    (display, id)
+                },
+            )?
+        };
+        if device_lost {
+            self.canvas_image_cache.clear();
+            sender.post(AppMessage::StoryPickerRedraw);
+        }
+        self.sync_story_picker_thumbnail_demand(&visible_paths);
+        Ok(())
+    }
+
+    fn add_paths_to_active_story(
+        &mut self,
+        paths: &[PathBuf],
+        clear_picker_selection: bool,
+    ) -> Result<bool> {
+        if paths.is_empty() || self.story_studio.is_none() {
+            return Ok(false);
+        }
+        if self.commit_pending_story_textbox_edit()?.is_err() {
+            return Ok(true);
+        }
+        let session_id = self.story_preview_session;
+        let root = self.settings.root.clone();
+        let broker = self.broker.clone();
+        let paths_owned = paths.to_vec();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _task = broker.track_task(
+                TrackedTaskKind::StoryBuild,
+                "Registering story photos",
+                TaskPriority::Visible,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            let result = (|| -> Result<HashMap<PathBuf, i64>> {
+                let _io = broker
+                    .acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                    .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+                if cancel.load(Ordering::Acquire) {
+                    anyhow::bail!("cancelled");
+                }
+                catalog::stories::ensure_asset_ids_best_effort(&root, &paths_owned)
+            })()
+            .map_err(|e| format!("{e:#}"));
+            AppMessage::StoryAddPathsResolved {
+                session_id,
+                root,
+                paths: paths_owned,
+                clear_picker_selection,
+                result,
+            }
+        });
+        Ok(true)
+    }
+
+    fn set_cover_from_path(&mut self, path: &Path) -> Result<bool> {
+        if self.story_studio.is_none() {
+            return Ok(false);
+        }
+        if self.commit_pending_story_textbox_edit()?.is_err() {
+            return Ok(true);
+        }
+        self.story_cover_op_seq = self.story_cover_op_seq.wrapping_add(1);
+        let seq = self.story_cover_op_seq;
+        let session_id = self.story_preview_session;
+        let root = self.settings.root.clone();
+        let broker = self.broker.clone();
+        let path_owned = path.to_path_buf();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let result = {
+                let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                catalog::stories::ensure_asset_ids(&root, std::slice::from_ref(&path_owned))
+            }
+            .map_err(|e| format!("{e:#}"));
+            AppMessage::StorySetCoverResolved {
+                seq,
+                session_id,
+                root,
+                path: path_owned,
+                result,
+            }
+        });
+        Ok(true)
+    }
+
+    async fn launch_story_draft_dialog(
+        &mut self,
+        paths: Vec<PathBuf>,
+        scan_dir_if_empty: Option<PathBuf>,
+        default_title: String,
+        sources: Vec<stories::StorySource>,
+    ) -> Result<bool> {
+        if paths.is_empty() && scan_dir_if_empty.is_none() {
+            let msg = "No photos available in the active folder/selection to draft a story";
+            self.stories_index.status_banner = Some(msg.to_owned());
+            self.update_header()?;
+            return Ok(true);
+        }
+        if self.story_draft_cancel.is_some() || self.stories_index.build_in_progress {
+            let msg = if self.stories_index.build_in_progress {
+                "Wait for the current story export/build to finish before auto-drafting"
+            } else {
+                "Story auto-draft is already running"
+            };
+            self.stories_index.status_banner = Some(msg.to_owned());
+            self.update_header()?;
+            return Ok(true);
+        }
+        let init = StoryDraftDialogInit {
+            owner: self.window.as_window(),
+            default_title,
+            photo_count: if paths.is_empty() && scan_dir_if_empty.is_some() {
+                None
+            } else {
+                Some(paths.len())
+            },
+        };
+        if let StoryDraftDialogResult::Draft {
+            title,
+            theme,
+            include_daily_maps,
+        } = StoryDraftDialog::run_until_event(init).await?
+        {
+            self.story_draft_seq = self.story_draft_seq.wrapping_add(1);
+            let seq = self.story_draft_seq;
+            let lib_root = self.settings.root.clone();
+            let progress_root = lib_root.clone();
+            let broker = self.broker.clone();
+            let scanner = self.directory_scanner.clone();
+            let pref = self.settings.pair_preference.into();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.story_draft_cancel = Some(Arc::clone(&cancel));
+            let thumb_variant = self.grid_thumbnail_variant();
+            let mut preloaded: HashMap<PathBuf, stories::draft::DraftPreloadedMeta> =
+                HashMap::with_capacity(paths.len());
+            for p in &paths {
+                let capture_time = self.capture_times.get(p).copied();
+                let gps = self.photo_coordinates.get(p).copied();
+                let (display_path, identity) = self.resolve_grid_thumbnail(p);
+                let dimensions =
+                    match self
+                        .thumbnails
+                        .state_for_variant(&display_path, identity, thumb_variant)
+                    {
+                        PreviewState::Loaded(preview) => {
+                            let (w, h) = preview.metadata.output_dimensions;
+                            (w > 0 && h > 0).then_some((w, h))
+                        }
+                        _ => None,
+                    };
+                if capture_time.is_some() || gps.is_some() || dimensions.is_some() {
+                    preloaded.insert(
+                        p.clone(),
+                        stories::draft::DraftPreloadedMeta {
+                            capture_time,
+                            gps,
+                            dimensions,
+                        },
+                    );
+                }
+            }
+            let work_id = self.work.start(format!("Drafting story: {title}"));
+            self.stories_index.status_banner = Some(format!("Drafting \"{title}\"…"));
+            self.active_export_status = Some(format!("Drafting \"{title}\"…"));
+            let _ = self.story_progress.set_indeterminate(true);
+            let _ = self.story_progress.set_visible(true);
+            self.sync_stories_chrome()?;
+            self.update_header()?;
+            let tx = self.async_bridge.sender();
+            let progress_tx = tx.clone();
+            spawn_blocking_msg(tx, move || {
+                let res = (|| -> Result<Box<DraftStoryFinishedPayload>> {
+                    if cancel.load(Ordering::Acquire) {
+                        anyhow::bail!("story draft cancelled");
+                    }
+                    let input_paths = if paths.is_empty() {
+                        if let Some(dir) = scan_dir_if_empty {
+                            scanner
+                                .scan_with_priority(
+                                    &dir,
+                                    pref,
+                                    rekesz::discovery::DirectoryScanPriority::Interactive,
+                                )
+                                .map(|(scan, _)| scan.images)?
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        paths
+                    };
+                    let rt = stories::draft::DraftStoryRuntime {
+                        library_root: &lib_root,
+                        broker: &broker,
+                        cancel: &cancel,
+                    };
+                    let (drafted, asset_paths) =
+                        stories::draft::draft_story_from_paths_with_progress(
+                            &rt,
+                            &input_paths,
+                            sources,
+                            stories::draft::DraftStoryOptions {
+                                title,
+                                theme,
+                                include_daily_maps,
+                                ..Default::default()
+                            },
+                            &preloaded,
+                            |completed, total, label| {
+                                let _ =
+                                    progress_tx.unbounded_send(AppMessage::StoriesDraftProgress {
+                                        seq,
+                                        root: progress_root.clone(),
+                                        label: label.to_owned(),
+                                        completed,
+                                        total,
+                                    });
+                            },
+                        )?;
+                    let _io = broker
+                        .acquire(ResourceKind::DiskIo, TaskPriority::UserBatch, &cancel)
+                        .ok_or_else(|| anyhow::anyhow!("story draft cancelled"))?;
+                    let saved = catalog::stories::save_story(&lib_root, &drafted)?;
+                    let summaries =
+                        catalog::stories::list_story_summaries(&lib_root).unwrap_or_default();
+                    let site_cfg = catalog::stories::load_site_config(&lib_root).ok();
+                    Ok(Box::new(DraftStoryFinishedPayload {
+                        story: saved,
+                        asset_paths,
+                        summaries,
+                        site_cfg,
+                    }))
+                })()
+                .map_err(|e| format!("{e:#}"));
+                AppMessage::StoriesDraftFinished {
+                    work_id,
+                    seq,
+                    root: lib_root,
+                    result: res,
+                }
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn sync_story_block_inspector(&mut self) -> Result<()> {
+        let Some(studio) = &self.story_studio else {
+            return Ok(());
+        };
+        let selected = studio.selected_block().cloned();
+        match selected {
+            Some(StoryBlock::Heading { text, .. }) => {
+                self.story_block_textbox.set_text(text)?;
+                self.story_block_apply_btn.set_text("Apply Heading")?;
+            }
+            Some(StoryBlock::Text { markdown, .. }) => {
+                self.story_block_textbox.set_text(markdown)?;
+                self.story_block_apply_btn.set_text("Apply Text")?;
+            }
+            Some(StoryBlock::PhotoGroup { layout, .. }) => {
+                self.story_group_layout_combo
+                    .set_selection(layout_to_index(layout))?;
+            }
+            Some(StoryBlock::Map { mode, .. }) => match mode {
+                stories::MapMode::RoadRoute { stops, profile } => {
+                    let prof_idx = stories::RouteProfile::ALL
+                        .iter()
+                        .position(|p| *p == profile)
+                        .unwrap_or(0);
+                    let _ = self.story_map_profile_combo.set_selection(prof_idx);
+                    let text = stops
+                        .iter()
+                        .map(|s| s.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.story_block_textbox.set_text(text)?;
+                    self.story_block_apply_btn.set_text("Update Stops")?;
+                    self.story_map_compute_btn.set_text("Compute Route")?;
+                    self.story_map_area_btn.set_text("Area / Pins")?;
+                }
+                stories::MapMode::AreaPins { pins, .. } => {
+                    let text = pins
+                        .iter()
+                        .map(|s| s.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.story_block_textbox.set_text(text)?;
+                    self.story_block_apply_btn.set_text("Update Pins")?;
+                    self.story_map_compute_btn.set_text("Render Map")?;
+                    self.story_map_area_btn.set_text("Road Route")?;
+                }
+                stories::MapMode::GpxTrack { .. } => {
+                    self.story_map_area_btn.set_text("Area / Pins")?;
+                }
+            },
+            Some(StoryBlock::Video { source, .. }) => match source {
+                stories::VideoSource::External { url, .. } => {
+                    self.story_block_textbox.set_text(url)?;
+                    self.story_block_apply_btn.set_text("Apply Video")?;
+                }
+                stories::VideoSource::Local {
+                    transcode_for_web, ..
+                } => {
+                    self.story_video_transcode_check
+                        .set_checked(transcode_for_web)?;
+                }
+            },
+            None => {
+                self.story_block_textbox.set_text("")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_stories_chrome(&mut self) -> Result<()> {
+        let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_studio = in_stories && self.story_studio.is_some();
+        let in_index = in_stories && !in_studio;
+
+        self.stories_new_btn.set_visible(in_index)?;
+        self.stories_draft_btn.set_visible(in_index)?;
+        self.stories_draft_btn.set_enabled(
+            !self.stories_index.build_in_progress && self.story_draft_cancel.is_none(),
+        )?;
+        self.stories_open_btn.set_visible(in_index)?;
+        self.stories_open_btn
+            .set_enabled(self.stories_index.selected_story_id.is_some())?;
+        self.stories_delete_btn.set_visible(in_index)?;
+        self.stories_delete_btn
+            .set_enabled(self.stories_index.selected_story_id.is_some())?;
+        self.stories_site_settings_btn.set_visible(in_index)?;
+        self.stories_build_btn.set_visible(in_stories)?;
+        self.stories_build_btn.set_enabled(
+            self.stories_index.build_in_progress || self.story_draft_cancel.is_none(),
+        )?;
+        self.stories_build_btn
+            .set_text(if self.stories_index.build_in_progress {
+                if in_studio {
+                    "Cancel Export"
+                } else {
+                    "Cancel Build"
+                }
+            } else if in_studio {
+                "Export HTML…"
+            } else {
+                "Build Site"
+            })?;
+        let in_import = self.directory_view_mode == DirectoryViewMode::Import;
+        let import_progress_active = in_import && self.import_state.importing;
+        let story_busy = self.stories_index.build_in_progress || self.story_draft_cancel.is_some();
+        self.story_progress
+            .set_visible(story_busy && !import_progress_active)?;
+
+        self.story_back_btn.set_visible(in_studio)?;
+        self.story_meta_btn.set_visible(in_studio)?;
+        self.story_view_combo.set_visible(in_studio)?;
+        self.story_theme_combo.set_visible(in_studio)?;
+        self.story_viewport_btn.set_visible(in_studio)?;
+        self.story_browser_btn.set_visible(in_studio)?;
+        self.story_raw_export_btn.set_visible(in_studio)?;
+
+        let show_editor = in_studio
+            && self
+                .story_studio
+                .as_ref()
+                .is_some_and(|s| s.view_mode != StudioViewMode::Preview);
+        let show_preview = in_studio
+            && self
+                .story_studio
+                .as_ref()
+                .is_some_and(|s| s.view_mode != StudioViewMode::Edit);
+
+        if let Some(studio) = &self.story_studio {
+            let vm_idx = match studio.view_mode {
+                StudioViewMode::Edit => 0,
+                StudioViewMode::Split => 1,
+                StudioViewMode::Preview => 2,
+            };
+            let _ = self.story_view_combo.set_selection(vm_idx);
+            let th_idx = match studio.story.theme {
+                None => 0,
+                Some(StoryTheme::Dark) => 1,
+                Some(StoryTheme::Light) => 2,
+            };
+            let _ = self.story_theme_combo.set_selection(th_idx);
+            self.story_viewport_btn
+                .set_checked(studio.viewport == PreviewViewport::Mobile)?;
+            self.story_viewport_btn.set_text(studio.viewport.label())?;
+        }
+
+        self.story_add_heading_btn.set_visible(show_editor)?;
+        self.story_add_text_btn.set_visible(show_editor)?;
+        self.story_add_photos_btn.set_visible(show_editor)?;
+        self.story_add_map_btn.set_visible(show_editor)?;
+        self.story_add_video_btn.set_visible(show_editor)?;
+        self.story_block_up_btn.set_visible(show_editor)?;
+        self.story_block_down_btn.set_visible(show_editor)?;
+        self.story_block_delete_btn.set_visible(show_editor)?;
+
+        let selected_block = self.story_studio.as_ref().and_then(|s| s.selected_block());
+        let is_photo_group = matches!(selected_block, Some(StoryBlock::PhotoGroup { .. }));
+        let is_map = matches!(selected_block, Some(StoryBlock::Map { .. }));
+        let is_road_map = matches!(
+            selected_block,
+            Some(StoryBlock::Map {
+                mode: stories::MapMode::RoadRoute { .. },
+                ..
+            })
+        );
+        let is_area_map = matches!(
+            selected_block,
+            Some(StoryBlock::Map {
+                mode: stories::MapMode::AreaPins { .. },
+                ..
+            })
+        );
+        let is_video = matches!(selected_block, Some(StoryBlock::Video { .. }));
+        let is_local_video = matches!(
+            selected_block,
+            Some(StoryBlock::Video {
+                source: stories::VideoSource::Local { .. },
+                ..
+            })
+        );
+        let has_text_editor = matches!(
+            selected_block,
+            Some(
+                StoryBlock::Heading { .. }
+                    | StoryBlock::Text { .. }
+                    | StoryBlock::Map {
+                        mode: stories::MapMode::RoadRoute { .. }
+                            | stories::MapMode::AreaPins { .. },
+                        ..
+                    }
+                    | StoryBlock::Video {
+                        source: stories::VideoSource::External { .. },
+                        ..
+                    }
+            )
+        );
+        let map_idle = self.story_map_job_cancel.is_none();
+        let video_idle = self.story_video_job_cancel.is_none();
+        let can_balance_group = matches!(
+            selected_block,
+            Some(StoryBlock::PhotoGroup {
+                layout: stories::PhotoGroupLayout::Justified,
+                items,
+                ..
+            }) if items.len() > 2
+        );
+        self.story_group_layout_combo
+            .set_visible(show_editor && is_photo_group)?;
+        self.story_group_balance_btn
+            .set_visible(show_editor && is_photo_group)?;
+        self.story_group_balance_btn
+            .set_enabled(can_balance_group)?;
+        self.story_map_profile_combo
+            .set_visible(show_editor && is_road_map)?;
+        self.story_map_profile_combo.set_enabled(map_idle)?;
+        self.story_map_compute_btn
+            .set_visible(show_editor && (is_road_map || is_area_map))?;
+        self.story_map_compute_btn.set_enabled(map_idle)?;
+        self.story_map_gpx_btn.set_visible(show_editor && is_map)?;
+        self.story_map_gpx_btn.set_enabled(map_idle)?;
+        self.story_map_seed_btn
+            .set_visible(show_editor && (is_road_map || is_area_map))?;
+        self.story_map_seed_btn.set_enabled(map_idle)?;
+        self.story_map_area_btn.set_visible(show_editor && is_map)?;
+        self.story_map_area_btn.set_enabled(map_idle)?;
+        self.story_video_local_btn
+            .set_visible(show_editor && is_video)?;
+        self.story_video_local_btn.set_enabled(video_idle)?;
+        self.story_video_external_btn
+            .set_visible(show_editor && is_local_video)?;
+        self.story_video_external_btn.set_enabled(video_idle)?;
+        self.story_video_transcode_check
+            .set_visible(show_editor && is_local_video)?;
+        self.story_video_transcode_check
+            .set_enabled(self.ffmpeg_available && video_idle)?;
+        self.story_video_transcode_check
+            .set_text(if self.ffmpeg_available {
+                "Transcode 1080p"
+            } else {
+                "Transcode 1080p (no ffmpeg)"
+            })?;
+        self.story_block_textbox
+            .set_visible(show_editor && has_text_editor)?;
+        self.story_block_apply_btn
+            .set_visible(show_editor && has_text_editor)?;
+        self.story_webview.set_visible(show_preview)?;
+        self.workspace_canvas
+            .set_visible(!(in_studio && !show_editor))?;
+
+        // Multi-directory Story Picker Drawer replaces album_tree in `splitter.first()`.
+        self.story_picker_heading.set_visible(in_studio)?;
+        self.story_picker_source_combo.set_visible(in_studio)?;
+        self.story_picker_pin_btn.set_visible(in_studio)?;
+        self.story_picker_unpin_btn.set_visible(in_studio)?;
+        self.story_picker_sel_combo.set_visible(in_studio)?;
+        self.story_picker_unused_check.set_visible(in_studio)?;
+        self.story_picker_add_btn.set_visible(in_studio)?;
+        self.story_picker_cover_btn.set_visible(in_studio)?;
+        self.story_picker_canvas.set_visible(in_studio)?;
+        if let Some(studio) = &self.story_studio {
+            self.story_picker_unused_check
+                .set_checked(studio.picker_unused_only)?;
+            let is_pinned = self
+                .story_picker
+                .active_dir
+                .as_ref()
+                .is_some_and(|dir| studio.story.sources.iter().any(|s| &s.directory == dir));
+            self.story_picker_unpin_btn.set_enabled(is_pinned)?;
+            let sel_count = self.story_picker.selected_paths.len();
+            self.story_picker_add_btn.set_enabled(sel_count > 0)?;
+            self.story_picker_add_btn.set_text(if sel_count > 0 {
+                format!("+ Add ({sel_count})")
+            } else {
+                "+ Add".to_owned()
+            })?;
+            self.story_picker_cover_btn.set_enabled(sel_count == 1)?;
+        }
+        let in_import = self.directory_view_mode == DirectoryViewMode::Import;
+        self.album_tree.set_visible(!in_import && !in_studio)?;
+        self.tree_filter_edit
+            .set_visible(!in_import && !in_studio)?;
+        self.tree_scroll_to_btn
+            .set_visible(!in_import && !in_studio)?;
+        self.tree_collapse_all_btn
+            .set_visible(!in_import && !in_studio)?;
+        self.tree_import_btn.set_visible(!in_import && !in_studio)?;
+
+        if in_stories {
+            self.develop_inspector_canvas.set_visible(false)?;
+        } else if !in_import {
+            self.develop_inspector_canvas
+                .set_visible(self.show_develop_inspector)?;
+        }
+        Ok(())
     }
 
     fn paint_workspace_canvas(&mut self, sender: &ComponentSender<Self>) -> Result<()> {
@@ -4393,6 +6448,87 @@ impl AppWindow {
             }
             self.sync_people_face_demand();
             self.sync_people_accessibility();
+            return Ok(());
+        }
+
+        if self.directory_view_mode == DirectoryViewMode::Stories {
+            self.grid_scrollbar.set_visible(false)?;
+            let thumb_variant = self.grid_thumbnail_variant();
+            let developed = self.developed;
+            let recipes_ref = self.recipes.as_ref();
+            let companions_ref = &self.companions;
+            if let Some(studio) = &self.story_studio {
+                if studio.view_mode == StudioViewMode::Preview
+                    || size.width <= 1.0
+                    || size.height <= 1.0
+                {
+                    self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+                    return Ok(());
+                }
+                let banner = self.stories_index.status_banner.as_deref();
+                let (device_lost, visible_paths) = {
+                    let mut ctx = self.workspace_canvas.context()?;
+                    paint_story_editor_canvas(
+                        &mut ctx,
+                        size,
+                        studio,
+                        banner,
+                        &mut self.stories_canvas,
+                        &self.thumbnails,
+                        &mut self.canvas_image_cache,
+                        self.palette,
+                        thumb_variant,
+                        |p| {
+                            let display = thumbnail_display_path_for(
+                                p,
+                                developed,
+                                recipes_ref,
+                                companions_ref,
+                            );
+                            let id = render_identity_for_path(&display, developed, recipes_ref);
+                            (display, id)
+                        },
+                    )?
+                };
+                if device_lost {
+                    self.canvas_image_cache.clear();
+                    sender.post(AppMessage::Redraw);
+                }
+                self.sync_story_studio_thumbnail_demand(&visible_paths);
+            } else {
+                if size.width <= 1.0 || size.height <= 1.0 {
+                    self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+                    return Ok(());
+                }
+                let (device_lost, visible_covers) = {
+                    let mut ctx = self.workspace_canvas.context()?;
+                    paint_stories_index(
+                        &mut ctx,
+                        size,
+                        &self.stories_index,
+                        &mut self.stories_canvas,
+                        &self.thumbnails,
+                        &mut self.canvas_image_cache,
+                        self.palette,
+                        thumb_variant,
+                        |p| {
+                            let display = thumbnail_display_path_for(
+                                p,
+                                developed,
+                                recipes_ref,
+                                companions_ref,
+                            );
+                            let id = render_identity_for_path(&display, developed, recipes_ref);
+                            (display, id)
+                        },
+                    )?
+                };
+                if device_lost {
+                    self.canvas_image_cache.clear();
+                    sender.post(AppMessage::Redraw);
+                }
+                self.sync_story_cover_demand(&visible_covers);
+            }
             return Ok(());
         }
 
@@ -4645,6 +6781,58 @@ impl AppWindow {
         )
         .await?;
 
+        grab_dlg::<SiteSettingsDialog>(
+            SiteSettingsDialogInit {
+                owner: self.window.as_window(),
+                config: self.stories_index.site_config.clone(),
+            },
+            &dir.join("dialog-story-site-settings.png"),
+        )
+        .await?;
+
+        grab_dlg::<StoryMetaDialog>(
+            StoryMetaDialogInit {
+                owner: self.window.as_window(),
+                story: stories::Story::new_draft("Alpine Passes"),
+                taken_slugs: vec!["existing-story".to_owned()],
+            },
+            &dir.join("dialog-story-meta.png"),
+        )
+        .await?;
+
+        grab_dlg::<StoryRawExportDialog>(
+            StoryRawExportDialogInit {
+                owner: self.window.as_window(),
+                story_title: "Alpine Passes".to_owned(),
+                default_dir: None,
+            },
+            &dir.join("dialog-story-raw-export.png"),
+        )
+        .await?;
+
+        grab_dlg::<StoryDraftDialog>(
+            StoryDraftDialogInit {
+                owner: self.window.as_window(),
+                default_title: "Alpine Passes".to_owned(),
+                photo_count: Some(24),
+            },
+            &dir.join("dialog-story-draft.png"),
+        )
+        .await?;
+
+        grab_dlg::<StoryPickDialog>(
+            StoryPickDialogInit {
+                owner: self.window.as_window(),
+                stories: vec![
+                    (1, "Alpine Passes".to_owned()),
+                    (2, "Coastal Drive".to_owned()),
+                ],
+                photo_count: 4,
+            },
+            &dir.join("dialog-story-pick.png"),
+        )
+        .await?;
+
         Ok(())
     }
 }
@@ -4776,7 +6964,11 @@ impl Component for AppWindow {
                 text: "People",
                 checked: false,
             },
-            mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people]),
+            mode_stories: ToggleButton = (&window) => {
+                text: "Stories",
+                checked: false,
+            },
+            mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people, mode_stories]),
             sel_new_btn: Button = (&window) => {
                 text: "+",
                 visible: true,
@@ -4973,6 +7165,174 @@ impl Component for AppWindow {
                 text: "Batch: 0 scans",
                 visible: false,
             },
+            stories_new_btn: Button = (splitter.second()) => {
+                text: "+ New Story",
+                visible: false,
+            },
+            stories_draft_btn: Button = (splitter.second()) => {
+                text: "Auto-Draft…",
+                visible: false,
+            },
+            stories_open_btn: Button = (splitter.second()) => {
+                text: "Open",
+                visible: false,
+            },
+            stories_delete_btn: Button = (splitter.second()) => {
+                text: "Delete",
+                visible: false,
+            },
+            stories_site_settings_btn: Button = (splitter.second()) => {
+                text: "Site Settings…",
+                visible: false,
+            },
+            stories_build_btn: Button = (splitter.second()) => {
+                text: "Build Site",
+                visible: false,
+            },
+            story_progress: Progress = (splitter.second()) => {
+                minimum: 0,
+                maximum: 100,
+                pos: 0,
+                visible: false,
+            },
+            story_picker_heading: Label = (splitter.first()) => {
+                text: "Story Picker",
+                visible: false,
+            },
+            story_picker_source_combo: ComboBox = (splitter.first()) => {
+                visible: false,
+            },
+            story_picker_pin_btn: Button = (splitter.first()) => {
+                text: "+ Pin…",
+                visible: false,
+            },
+            story_picker_unpin_btn: Button = (splitter.first()) => {
+                text: "Unpin",
+                visible: false,
+            },
+            story_picker_sel_combo: ComboBox = (splitter.first()) => {
+                visible: false,
+            },
+            story_picker_unused_check: CheckBox = (splitter.first()) => {
+                text: "Unused only",
+                checked: false,
+                visible: false,
+            },
+            story_picker_add_btn: Button = (splitter.first()) => {
+                text: "+ Add",
+                visible: false,
+            },
+            story_picker_cover_btn: Button = (splitter.first()) => {
+                text: "Set Cover",
+                visible: false,
+            },
+            story_back_btn: Button = (splitter.second()) => {
+                text: "← Stories",
+                visible: false,
+            },
+            story_meta_btn: Button = (splitter.second()) => {
+                text: "Details…",
+                visible: false,
+            },
+            story_view_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
+            story_theme_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
+            story_viewport_btn: ToggleButton = (splitter.second()) => {
+                text: "Desktop",
+                checked: false,
+                visible: false,
+            },
+            story_browser_btn: Button = (splitter.second()) => {
+                text: "Browser",
+                visible: false,
+            },
+            story_raw_export_btn: Button = (splitter.second()) => {
+                text: "Raw Export…",
+                visible: false,
+            },
+            story_add_heading_btn: Button = (splitter.second()) => {
+                text: "+ H2",
+                visible: false,
+            },
+            story_add_text_btn: Button = (splitter.second()) => {
+                text: "+ Text",
+                visible: false,
+            },
+            story_add_photos_btn: Button = (splitter.second()) => {
+                text: "+ Photos",
+                visible: false,
+            },
+            story_add_map_btn: Button = (splitter.second()) => {
+                text: "+ Map",
+                visible: false,
+            },
+            story_add_video_btn: Button = (splitter.second()) => {
+                text: "+ Video",
+                visible: false,
+            },
+            story_block_up_btn: Button = (splitter.second()) => {
+                text: "↑",
+                visible: false,
+            },
+            story_block_down_btn: Button = (splitter.second()) => {
+                text: "↓",
+                visible: false,
+            },
+            story_block_delete_btn: Button = (splitter.second()) => {
+                text: "Delete",
+                visible: false,
+            },
+            story_group_layout_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
+            story_group_balance_btn: Button = (splitter.second()) => {
+                text: "Balance Grid",
+                visible: false,
+            },
+            story_map_profile_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
+            story_map_compute_btn: Button = (splitter.second()) => {
+                text: "Compute Route",
+                visible: false,
+            },
+            story_map_gpx_btn: Button = (splitter.second()) => {
+                text: "GPX…",
+                visible: false,
+            },
+            story_map_seed_btn: Button = (splitter.second()) => {
+                text: "Seed GPS",
+                visible: false,
+            },
+            story_map_area_btn: Button = (splitter.second()) => {
+                text: "Area / Pins",
+                visible: false,
+            },
+            story_video_local_btn: Button = (splitter.second()) => {
+                text: "Local Video…",
+                visible: false,
+            },
+            story_video_external_btn: Button = (splitter.second()) => {
+                text: "Use Embed URL",
+                visible: false,
+            },
+            story_video_transcode_check: CheckBox = (splitter.second()) => {
+                text: "Transcode 1080p",
+                visible: false,
+            },
+            story_block_textbox: TextBox = (splitter.second()) => {
+                visible: false,
+            },
+            story_block_apply_btn: Button = (splitter.second()) => {
+                text: "Apply",
+                visible: false,
+            },
+            story_webview: WebView = (splitter.second()) => {
+                visible: false,
+            },
             workspace_canvas: Canvas = (splitter.second()),
             grid_scrollbar: ScrollBar = (splitter.second()) => {
                 orient: Orient::Vertical,
@@ -5027,6 +7387,9 @@ impl Component for AppWindow {
             ctx_export: MenuItem = (&tree_context_menu) => {
                 text: "Export…",
             },
+            ctx_draft_story: MenuItem = (&tree_context_menu) => {
+                text: "Create Story from Album…",
+            },
 
             grid_context_menu: PopupMenu = (()),
             grid_ctx_open: MenuItem = (&grid_context_menu) => {
@@ -5042,6 +7405,12 @@ impl Component for AppWindow {
             grid_ctx_sep: SeparatorMenuItem = (&grid_context_menu),
             grid_ctx_export: MenuItem = (&grid_context_menu) => {
                 text: "Export…",
+            },
+            grid_ctx_add_to_story: MenuItem = (&grid_context_menu) => {
+                text: "Add to Story…",
+            },
+            grid_ctx_draft_story: MenuItem = (&grid_context_menu) => {
+                text: "Create Story from Selection…",
             },
 
             tooltip_popover: Popover = (window.as_window()),
@@ -5070,6 +7439,9 @@ impl Component for AppWindow {
                 text: "",
             },
             map_pop_canvas: Canvas = (&map_popover),
+            story_picker_canvas: Canvas = (splitter.first()) => {
+                visible: false,
+            },
             map_pop_prev_btn: Button = (&map_popover) => {
                 text: "◀ Prev",
             },
@@ -5095,7 +7467,57 @@ impl Component for AppWindow {
         // connected segmented control for Grid | Map | People).
         let _ = mode_switcher[0].set_style(ButtonStyle::SegmentLeft);
         let _ = mode_switcher[1].set_style(ButtonStyle::SegmentMiddle);
-        let _ = mode_switcher[2].set_style(ButtonStyle::SegmentRight);
+        let _ = mode_switcher[2].set_style(ButtonStyle::SegmentMiddle);
+        let _ = mode_switcher[3].set_style(ButtonStyle::SegmentRight);
+        for mode in StudioViewMode::ALL {
+            let _ = story_view_combo.push(mode.label());
+        }
+        let _ = story_view_combo.set_selection(1);
+        let _ = story_theme_combo.push("Site default");
+        let _ = story_theme_combo.push("Dark");
+        let _ = story_theme_combo.push("Light");
+        let _ = story_theme_combo.set_selection(0);
+        for layout in stories::PhotoGroupLayout::ALL {
+            let _ = story_group_layout_combo.push(layout.label());
+        }
+        let _ = story_group_layout_combo.set_selection(0);
+        for profile in stories::RouteProfile::ALL {
+            let _ = story_map_profile_combo.push(profile.label());
+        }
+        let _ = story_map_profile_combo.set_selection(0);
+        let _ = stories_new_btn.set_style(ButtonStyle::Compact);
+        let _ = stories_draft_btn.set_style(ButtonStyle::Tool);
+        let _ = stories_open_btn.set_style(ButtonStyle::Tool);
+        let _ = stories_delete_btn.set_style(ButtonStyle::Tool);
+        let _ = stories_site_settings_btn.set_style(ButtonStyle::Tool);
+        let _ = stories_build_btn.set_style(ButtonStyle::Compact);
+        let _ = story_back_btn.set_style(ButtonStyle::Tool);
+        let _ = story_meta_btn.set_style(ButtonStyle::Tool);
+        let _ = story_viewport_btn.set_style(ButtonStyle::Compact);
+        let _ = story_browser_btn.set_style(ButtonStyle::Tool);
+        let _ = story_raw_export_btn.set_style(ButtonStyle::Tool);
+        let _ = story_add_heading_btn.set_style(ButtonStyle::Tool);
+        let _ = story_add_text_btn.set_style(ButtonStyle::Tool);
+        let _ = story_add_photos_btn.set_style(ButtonStyle::Tool);
+        let _ = story_add_map_btn.set_style(ButtonStyle::Tool);
+        let _ = story_add_video_btn.set_style(ButtonStyle::Tool);
+        let _ = story_block_up_btn.set_style(ButtonStyle::Tool);
+        let _ = story_block_down_btn.set_style(ButtonStyle::Tool);
+        let _ = story_block_delete_btn.set_style(ButtonStyle::Tool);
+        let _ = story_group_balance_btn.set_style(ButtonStyle::Tool);
+        let _ = story_block_apply_btn.set_style(ButtonStyle::Compact);
+        let _ = story_picker_heading.set_trimming(TextTrimming::EndEllipsis);
+        let _ = story_picker_heading.set_font(ui::canvas_font(12.0, FontWeight::SemiBold));
+        let _ = story_picker_pin_btn.set_style(ButtonStyle::Tool);
+        let _ = story_picker_unpin_btn.set_style(ButtonStyle::Tool);
+        let _ = story_picker_add_btn.set_style(ButtonStyle::Compact);
+        let _ = story_picker_cover_btn.set_style(ButtonStyle::Tool);
+        let _ = story_map_compute_btn.set_style(ButtonStyle::Compact);
+        let _ = story_map_gpx_btn.set_style(ButtonStyle::Tool);
+        let _ = story_map_seed_btn.set_style(ButtonStyle::Tool);
+        let _ = story_map_area_btn.set_style(ButtonStyle::Tool);
+        let _ = story_video_local_btn.set_style(ButtonStyle::Compact);
+        let _ = story_video_external_btn.set_style(ButtonStyle::Tool);
         let _ = tree_filter_edit.set_tooltip("Filter folders by name or path");
         let _ = tree_scroll_to_btn.set_style(ButtonStyle::Tool);
         let _ = tree_scroll_to_btn.set_tooltip("Scroll to selected folder");
@@ -5277,6 +7699,43 @@ impl Component for AppWindow {
             people_a11y_snapshot: None,
             people_batch_seq: 0,
             import_state,
+            stories_index: StoriesIndexState::default(),
+            story_studio: None,
+            stories_canvas: StoriesCanvasState::default(),
+            story_picker: StoryPickerCanvasState::default(),
+            story_picker_dirs: Vec::new(),
+            story_picker_sel_names: vec![None],
+            story_picker_load_seq: 0,
+            story_usage_by_path: HashMap::new(),
+            story_usage_seq: 0,
+            story_usage_cancel: None,
+            story_draft_seq: 0,
+            story_preview_server: None,
+            story_preview_session: 0,
+            story_index_load_seq: 0,
+            story_open_seq: 0,
+            story_save_seq: 0,
+            in_flight_story_save: None,
+            pending_story_save_queue: VecDeque::new(),
+            pending_after_story_saves: Vec::new(),
+            story_cover_op_seq: 0,
+            story_create_in_flight: false,
+            story_create_seq: 0,
+            story_meta_seq: 0,
+            story_pin_seq: 0,
+            story_grid_add_seq: 0,
+            story_site_config_seq: 0,
+            story_build_cancel: None,
+            story_build_seq: 0,
+            story_raw_export_cancel: None,
+            story_raw_export_seq: 0,
+            story_draft_cancel: None,
+            story_map_job_cancel: None,
+            story_map_job_seq: 0,
+            story_video_job_cancel: None,
+            story_video_job_seq: 0,
+            ffmpeg_available: false,
+            last_story_card_click: None,
             #[cfg(feature = "screenshot-tour")]
             tour_runner: super::screenshot_tour::tour_enabled()
                 .then(super::screenshot_tour::TourRunner::new),
@@ -5312,12 +7771,15 @@ impl Component for AppWindow {
             ctx_toggle_hide,
             ctx_sep_2,
             ctx_export,
+            ctx_draft_story,
             tree_context_menu,
             grid_ctx_open,
             grid_ctx_copy_path,
             grid_ctx_toggle_sel,
             grid_ctx_sep,
             grid_ctx_export,
+            grid_ctx_add_to_story,
+            grid_ctx_draft_story,
             grid_context_menu,
             tooltip_label,
             tooltip_popover,
@@ -5378,6 +7840,50 @@ impl Component for AppWindow {
             scan_preview_btn,
             scan_run_btn,
             scan_batch_label,
+            stories_new_btn,
+            stories_draft_btn,
+            stories_open_btn,
+            stories_delete_btn,
+            stories_site_settings_btn,
+            stories_build_btn,
+            story_progress,
+            story_picker_heading,
+            story_picker_source_combo,
+            story_picker_pin_btn,
+            story_picker_unpin_btn,
+            story_picker_sel_combo,
+            story_picker_unused_check,
+            story_picker_add_btn,
+            story_picker_cover_btn,
+            story_picker_canvas,
+            story_back_btn,
+            story_meta_btn,
+            story_view_combo,
+            story_theme_combo,
+            story_viewport_btn,
+            story_browser_btn,
+            story_raw_export_btn,
+            story_add_heading_btn,
+            story_add_text_btn,
+            story_add_photos_btn,
+            story_add_map_btn,
+            story_add_video_btn,
+            story_block_up_btn,
+            story_block_down_btn,
+            story_block_delete_btn,
+            story_group_layout_combo,
+            story_group_balance_btn,
+            story_map_profile_combo,
+            story_map_compute_btn,
+            story_map_gpx_btn,
+            story_map_seed_btn,
+            story_map_area_btn,
+            story_video_local_btn,
+            story_video_external_btn,
+            story_video_transcode_check,
+            story_block_textbox,
+            story_block_apply_btn,
+            story_webview,
             workspace_canvas,
             grid_scrollbar,
             develop_inspector_canvas,
@@ -5418,6 +7924,10 @@ impl Component for AppWindow {
             let selections =
                 catalog::selections::load_album_selections(&selections_root).unwrap_or_default();
             AppMessage::SelectionsLoaded(selections)
+        });
+        app.refresh_story_usage_async();
+        spawn_blocking_msg(app.async_bridge.sender(), || {
+            AppMessage::FfmpegAvailabilityProbed(stories::media::ffmpeg_available())
         });
 
         app.update_header()?;
@@ -5600,6 +8110,131 @@ impl Component for AppWindow {
                     ButtonEvent::Click => AppMessage::ScanRun,
                 },
                 self.scan_batch_label => {},
+                self.stories_new_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesNew,
+                },
+                self.stories_draft_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesAutoDraft,
+                },
+                self.stories_open_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesOpenSelected,
+                },
+                self.stories_delete_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesDeleteSelected,
+                },
+                self.stories_site_settings_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesSiteSettings,
+                },
+                self.stories_build_btn => {
+                    ButtonEvent::Click => AppMessage::StoriesBuildSite,
+                },
+                self.story_progress => {},
+                self.story_picker_heading => {},
+                self.story_picker_source_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryPickerSourceChanged,
+                },
+                self.story_picker_pin_btn => {
+                    ButtonEvent::Click => AppMessage::StoryPickerPinFolder,
+                },
+                self.story_picker_unpin_btn => {
+                    ButtonEvent::Click => AppMessage::StoryPickerUnpinFolder,
+                },
+                self.story_picker_sel_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryPickerSelectionChanged,
+                },
+                self.story_picker_unused_check => {
+                    CheckBoxEvent::Click => AppMessage::StoryPickerUnusedToggled,
+                },
+                self.story_picker_add_btn => {
+                    ButtonEvent::Click => AppMessage::StoryPickerAddSelected,
+                },
+                self.story_picker_cover_btn => {
+                    ButtonEvent::Click => AppMessage::StoryPickerSetCover,
+                },
+                self.story_picker_canvas => {
+                    CanvasEvent::MouseDown(ev) => AppMessage::StoryPickerMouseDown(ev),
+                    CanvasEvent::MouseWheel(ev) => AppMessage::StoryPickerMouseWheel(ev),
+                },
+                self.story_back_btn => {
+                    ButtonEvent::Click => AppMessage::StoryStudioBack,
+                },
+                self.story_meta_btn => {
+                    ButtonEvent::Click => AppMessage::StoryStudioMeta,
+                },
+                self.story_view_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryStudioViewModeChanged,
+                },
+                self.story_theme_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryStudioThemeChanged,
+                },
+                self.story_viewport_btn => {
+                    ToggleButtonEvent::Click => AppMessage::StoryStudioViewportToggled,
+                },
+                self.story_browser_btn => {
+                    ButtonEvent::Click => AppMessage::StoryStudioOpenBrowser,
+                },
+                self.story_raw_export_btn => {
+                    ButtonEvent::Click => AppMessage::StoryStudioRawExport,
+                },
+                self.story_add_heading_btn => {
+                    ButtonEvent::Click => AppMessage::StoryAddHeading,
+                },
+                self.story_add_text_btn => {
+                    ButtonEvent::Click => AppMessage::StoryAddText,
+                },
+                self.story_add_photos_btn => {
+                    ButtonEvent::Click => AppMessage::StoryAddPhotoGroup,
+                },
+                self.story_add_map_btn => {
+                    ButtonEvent::Click => AppMessage::StoryAddMap,
+                },
+                self.story_add_video_btn => {
+                    ButtonEvent::Click => AppMessage::StoryAddVideo,
+                },
+                self.story_block_up_btn => {
+                    ButtonEvent::Click => AppMessage::StoryBlockMoveUp,
+                },
+                self.story_block_down_btn => {
+                    ButtonEvent::Click => AppMessage::StoryBlockMoveDown,
+                },
+                self.story_block_delete_btn => {
+                    ButtonEvent::Click => AppMessage::StoryBlockDelete,
+                },
+                self.story_group_layout_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryGroupLayoutChanged,
+                },
+                self.story_group_balance_btn => {
+                    ButtonEvent::Click => AppMessage::StoryGroupBalance,
+                },
+                self.story_map_profile_combo => {
+                    ComboBoxEvent::Select => AppMessage::StoryMapProfileChanged,
+                },
+                self.story_map_compute_btn => {
+                    ButtonEvent::Click => AppMessage::StoryMapComputeRoute,
+                },
+                self.story_map_gpx_btn => {
+                    ButtonEvent::Click => AppMessage::StoryMapImportGpx,
+                },
+                self.story_map_seed_btn => {
+                    ButtonEvent::Click => AppMessage::StoryMapSeedFromPhotos,
+                },
+                self.story_map_area_btn => {
+                    ButtonEvent::Click => AppMessage::StoryMapToggleAreaMode,
+                },
+                self.story_video_local_btn => {
+                    ButtonEvent::Click => AppMessage::StoryVideoPickLocal,
+                },
+                self.story_video_external_btn => {
+                    ButtonEvent::Click => AppMessage::StoryVideoUseExternal,
+                },
+                self.story_video_transcode_check => {
+                    CheckBoxEvent::Click => AppMessage::StoryVideoTranscodeToggled,
+                },
+                self.story_block_textbox => {},
+                self.story_block_apply_btn => {
+                    ButtonEvent::Click => AppMessage::StoryBlockApplyEdit,
+                },
+                self.story_webview => {},
                 self.workspace_canvas => {
                     CanvasEvent::MouseDown(ev) => AppMessage::CanvasMouseDown(ev),
                     CanvasEvent::MouseMove(ev) => AppMessage::CanvasMouseMove(ev),
@@ -5642,6 +8277,9 @@ impl Component for AppWindow {
                 self.ctx_export => {
                     MenuItemEvent::Click => AppMessage::CtxExport,
                 },
+                self.ctx_draft_story => {
+                    MenuItemEvent::Click => AppMessage::CtxDraftStory,
+                },
                 self.grid_context_menu => {},
                 self.grid_ctx_open => {
                     MenuItemEvent::Click => AppMessage::GridCtxOpen,
@@ -5654,6 +8292,12 @@ impl Component for AppWindow {
                 },
                 self.grid_ctx_export => {
                     MenuItemEvent::Click => AppMessage::GridCtxExport,
+                },
+                self.grid_ctx_add_to_story => {
+                    MenuItemEvent::Click => AppMessage::GridCtxAddToStory,
+                },
+                self.grid_ctx_draft_story => {
+                    MenuItemEvent::Click => AppMessage::GridCtxDraftStory,
                 },
                 self.tooltip_popover => {},
                 self.tooltip_label => {},
@@ -5753,11 +8397,14 @@ impl Component for AppWindow {
             self.ctx_move_to,
             self.ctx_toggle_hide,
             self.ctx_export,
+            self.ctx_draft_story,
             self.grid_context_menu,
             self.grid_ctx_open,
             self.grid_ctx_copy_path,
             self.grid_ctx_toggle_sel,
             self.grid_ctx_export,
+            self.grid_ctx_add_to_story,
+            self.grid_ctx_draft_story,
             self.tooltip_popover,
             self.tooltip_label,
             self.sel_popover,
@@ -5808,7 +8455,55 @@ impl Component for AppWindow {
             self.scan_run_btn,
             self.scan_batch_label
         );
-        Ok(a? || b? || c? || d?)
+        let e: Result<bool> = update_children!(
+            self.stories_new_btn,
+            self.stories_draft_btn,
+            self.stories_open_btn,
+            self.stories_delete_btn,
+            self.stories_site_settings_btn,
+            self.stories_build_btn,
+            self.story_back_btn,
+            self.story_meta_btn,
+            self.story_view_combo,
+            self.story_theme_combo,
+            self.story_viewport_btn,
+            self.story_browser_btn,
+            self.story_raw_export_btn,
+            self.story_add_heading_btn,
+            self.story_add_text_btn,
+            self.story_add_photos_btn,
+            self.story_add_map_btn,
+            self.story_add_video_btn,
+            self.story_block_up_btn,
+            self.story_block_down_btn,
+            self.story_block_delete_btn,
+            self.story_group_layout_combo,
+            self.story_block_textbox,
+            self.story_block_apply_btn,
+            self.story_webview
+        );
+        let f: Result<bool> = update_children!(
+            self.story_picker_heading,
+            self.story_picker_source_combo,
+            self.story_picker_pin_btn,
+            self.story_picker_unpin_btn,
+            self.story_picker_sel_combo,
+            self.story_picker_unused_check,
+            self.story_picker_add_btn,
+            self.story_picker_cover_btn,
+            self.story_picker_canvas,
+            self.story_group_balance_btn,
+            self.story_progress,
+            self.story_map_profile_combo,
+            self.story_map_compute_btn,
+            self.story_map_gpx_btn,
+            self.story_map_seed_btn,
+            self.story_map_area_btn,
+            self.story_video_local_btn,
+            self.story_video_external_btn,
+            self.story_video_transcode_check
+        );
+        Ok(a? || b? || c? || d? || e? || f?)
     }
 
     async fn update(
@@ -5820,12 +8515,16 @@ impl Component for AppWindow {
             AppMessage::Redraw => Ok(true),
             AppMessage::CloseRequested => {
                 if self.can_quit() {
+                    self.flush_and_close_stories_for_quit();
                     sender.output(AppEvent::Closed);
                 }
                 Ok(false)
             }
             AppMessage::QuitRequested => {
                 let allow = self.can_quit();
+                if allow {
+                    self.flush_and_close_stories_for_quit();
+                }
                 App::reply_quit(allow);
                 if allow {
                     sender.output(AppEvent::Closed);
@@ -5852,6 +8551,7 @@ impl Component for AppWindow {
             AppMessage::MenuEvent(ev) => match ev {
                 RekeszMenuEvent::Quit => {
                     if self.can_quit() {
+                        self.flush_and_close_stories_for_quit();
                         sender.output(AppEvent::Closed);
                     }
                     Ok(false)
@@ -5878,8 +8578,12 @@ impl Component for AppWindow {
                 }
                 RekeszMenuEvent::ToggleDevelopInspector => {
                     self.show_develop_inspector = !self.show_develop_inspector;
+                    let allow_inspector = !matches!(
+                        self.directory_view_mode,
+                        DirectoryViewMode::Import | DirectoryViewMode::Stories
+                    );
                     self.develop_inspector_canvas
-                        .set_visible(self.show_develop_inspector)?;
+                        .set_visible(self.show_develop_inspector && allow_inspector)?;
                     self.menu_bar
                         .emit(RekeszMenuMessage::SetDevelopInspectorChecked(
                             self.show_develop_inspector,
@@ -5917,15 +8621,38 @@ impl Component for AppWindow {
             AppMessage::RecursiveLoaded(images) => {
                 self.recursive_images = Some(images);
                 self.grid_scroll_y = 0.0;
+                self.refresh_story_usage_async();
                 self.update_header()?;
                 Ok(true)
             }
             AppMessage::ModeSelected(selection) => {
-                self.directory_view_mode = match selection {
-                    Some(1) => DirectoryViewMode::Map,
-                    Some(2) => DirectoryViewMode::People,
+                let Some(idx) = selection else {
+                    return Ok(false);
+                };
+                let next_mode = match idx {
+                    1 => DirectoryViewMode::Map,
+                    2 => DirectoryViewMode::People,
+                    3 => DirectoryViewMode::Stories,
                     _ => DirectoryViewMode::Grid,
                 };
+                if next_mode == self.directory_view_mode {
+                    return Ok(false);
+                }
+                if self.directory_view_mode == DirectoryViewMode::Stories
+                    && next_mode != DirectoryViewMode::Stories
+                {
+                    if !self.close_story_studio(false)? {
+                        self.sync_stories_chrome()?;
+                        self.update_header()?;
+                        return Ok(true);
+                    }
+                    self.story_open_seq = self.story_open_seq.wrapping_add(1);
+                    self.story_create_seq = self.story_create_seq.wrapping_add(1);
+                    self.story_create_in_flight = false;
+                    self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                    self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+                }
+                self.directory_view_mode = next_mode;
                 if matches!(self.main_view, MainView::Image(_)) {
                     let dir = self.selected_dir_path();
                     self.main_view = MainView::Dir(dir, ImageSelection::default());
@@ -5938,7 +8665,16 @@ impl Component for AppWindow {
                     let _ = self.workspace_canvas.set_cursor(CursorShape::OpenHand);
                 } else {
                     self.map_state.cancel_in_flight();
+                    self.scheduler.clear_scope(controller::MAP_CARD_SCOPE);
                     let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+                }
+                if self.directory_view_mode != DirectoryViewMode::Grid {
+                    self.scheduler.clear_scope(GRID_SCOPE);
+                    self.scheduler.clear_scope(NEAR_GRID_SCOPE);
+                    self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+                    self.scheduler
+                        .clear_scope(controller::FOCUSED_PREFETCH_SCOPE);
+                    self.scheduler.clear_scope(controller::TRIAGE_SCOPE);
                 }
                 if self.directory_view_mode == DirectoryViewMode::People {
                     self.load_people_overview();
@@ -5946,9 +8682,16 @@ impl Component for AppWindow {
                 } else {
                     self.scheduler.clear_scope(PEOPLE_SCOPE);
                 }
+                if self.directory_view_mode == DirectoryViewMode::Stories {
+                    self.load_stories_index();
+                } else {
+                    self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                    self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+                }
                 self.update_header()?;
                 self.sync_people_chrome()?;
                 self.sync_import_chrome()?;
+                self.sync_stories_chrome()?;
                 Ok(true)
             }
             AppMessage::ToggleDeveloped => {
@@ -6135,6 +8878,8 @@ impl Component for AppWindow {
                     self.main_view = MainView::Dir(path, ImageSelection::default());
                     if self.model.loaded(node).is_none() {
                         self.request_directory_load(node);
+                    } else {
+                        self.refresh_story_usage_async();
                     }
                     self.update_header()?;
                 }
@@ -6292,11 +9037,31 @@ impl Component for AppWindow {
                 }
                 Ok(false)
             }
+            AppMessage::CtxDraftStory => {
+                if let Some(node) = self.context_target_node {
+                    let dir_path = self.model.node(node).path.to_path_buf();
+                    let default_title = path_display_name(&dir_path);
+                    let (images, scan_dir) = if let Some(loaded) = self.model.loaded(node) {
+                        (loaded.images.clone(), None)
+                    } else {
+                        (Vec::new(), Some(dir_path.clone()))
+                    };
+                    let sources = vec![stories::StorySource {
+                        directory: dir_path,
+                        default_selection_name: None,
+                    }];
+                    return self
+                        .launch_story_draft_dialog(images, scan_dir, default_title, sources)
+                        .await;
+                }
+                Ok(false)
+            }
 
             // Grid banner & selections bar
             AppMessage::GridBannerAction => {
                 if self.recursive_images.is_some() {
                     self.recursive_images = None;
+                    self.refresh_story_usage_async();
                 } else if self.person_filter.is_some() {
                     self.person_filter = None;
                 } else if let GridSelectionMode::Editor { name } = &self.selection_mode {
@@ -6544,6 +9309,122 @@ impl Component for AppWindow {
                         return Ok(true);
                     }
                     return self.toggle_viewer_zoom();
+                }
+
+                // Stories Index & Story Studio canvas interactions
+                if self.directory_view_mode == DirectoryViewMode::Stories {
+                    if self.story_studio.is_some() {
+                        if let Some(hit) = self.stories_canvas.hit_studio(ev.pos).cloned() {
+                            match hit {
+                                StudioBlockHit::PhotoFullRowBadge {
+                                    block_id,
+                                    item_index,
+                                } => {
+                                    if self.commit_pending_story_textbox_edit()?.is_err() {
+                                        return Ok(true);
+                                    }
+                                    if let Some(studio) = self.story_studio.as_mut()
+                                        && studio.toggle_photo_full_row(&block_id, item_index)
+                                    {
+                                        self.refresh_story_preview_and_save();
+                                        self.sync_story_block_inspector()?;
+                                        self.sync_stories_chrome()?;
+                                        self.update_header()?;
+                                    }
+                                    return Ok(true);
+                                }
+                                StudioBlockHit::PhotoRemoveBadge {
+                                    block_id,
+                                    item_index,
+                                } => {
+                                    if self.commit_pending_story_textbox_edit()?.is_err() {
+                                        return Ok(true);
+                                    }
+                                    if let Some(studio) = self.story_studio.as_mut()
+                                        && studio.remove_photo_from_group(&block_id, item_index)
+                                    {
+                                        self.refresh_story_preview_and_save();
+                                        self.sync_story_block_inspector()?;
+                                        self.sync_stories_chrome()?;
+                                        self.update_header()?;
+                                    }
+                                    return Ok(true);
+                                }
+                                StudioBlockHit::PhotoTile {
+                                    block_id,
+                                    item_index,
+                                } => {
+                                    if self.commit_pending_story_textbox_edit()?.is_err() {
+                                        return Ok(true);
+                                    }
+                                    if let Some(studio) = self.story_studio.as_mut() {
+                                        studio.selected_block_id = Some(block_id.clone());
+                                        studio.selected_photo_index = Some(item_index);
+                                    }
+                                    self.stories_canvas.drag = Some(StoriesDragState {
+                                        kind: StoriesDragKind::Photo {
+                                            block_id,
+                                            item_index,
+                                        },
+                                        start_pos: ev.pos,
+                                        current_pos: ev.pos,
+                                        active: false,
+                                    });
+                                    let _ = self.workspace_canvas.set_mouse_capture(true);
+                                    self.sync_story_block_inspector()?;
+                                    self.sync_stories_chrome()?;
+                                    return Ok(true);
+                                }
+                                StudioBlockHit::Block(block_id) => {
+                                    if self.commit_pending_story_textbox_edit()?.is_err() {
+                                        return Ok(true);
+                                    }
+                                    if let Some(studio) = self.story_studio.as_mut() {
+                                        studio.selected_block_id = Some(block_id.clone());
+                                        studio.selected_photo_index = None;
+                                    }
+                                    self.stories_canvas.drag = Some(StoriesDragState {
+                                        kind: StoriesDragKind::Block { block_id },
+                                        start_pos: ev.pos,
+                                        current_pos: ev.pos,
+                                        active: false,
+                                    });
+                                    let _ = self.workspace_canvas.set_mouse_capture(true);
+                                    self.sync_story_block_inspector()?;
+                                    self.sync_stories_chrome()?;
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    if let Some(hit) = self.stories_canvas.hit_index(ev.pos).cloned() {
+                        match hit {
+                            StoriesIndexHit::NewStoryCta => {
+                                sender.post(AppMessage::StoriesNew);
+                                return Ok(false);
+                            }
+                            StoriesIndexHit::StoryCard(story_id) => {
+                                let now = Instant::now();
+                                let is_double_click =
+                                    self.last_story_card_click.is_some_and(|(prev_id, prev_t)| {
+                                        prev_id == story_id
+                                            && now.duration_since(prev_t)
+                                                <= Duration::from_millis(450)
+                                    });
+                                self.last_story_card_click = Some((story_id, now));
+                                if is_double_click {
+                                    self.last_story_card_click = None;
+                                    self.open_story_in_studio(story_id)?;
+                                } else {
+                                    self.stories_index.selected_story_id = Some(story_id);
+                                    self.sync_stories_chrome()?;
+                                }
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    return Ok(false);
                 }
 
                 // Map mode pan & pin interaction
@@ -6794,6 +9675,18 @@ impl Component for AppWindow {
                     self.map_state.pan_by_pixels(start_cam, dx, dy);
                     return Ok(true);
                 }
+                if self.directory_view_mode == DirectoryViewMode::Stories
+                    && let Some(drag) = self.stories_canvas.drag.as_mut()
+                {
+                    let dx = ev.pos.x - drag.start_pos.x;
+                    let dy = ev.pos.y - drag.start_pos.y;
+                    drag.current_pos = ev.pos;
+                    if !drag.active && dx.hypot(dy) >= 5.0 {
+                        drag.active = true;
+                        let _ = self.workspace_canvas.set_cursor(CursorShape::ClosedHand);
+                    }
+                    return Ok(drag.active);
+                }
                 if !self.is_grid_dir_view() {
                     return Ok(false);
                 }
@@ -6828,7 +9721,72 @@ impl Component for AppWindow {
                 }
                 Ok(false)
             }
-            AppMessage::CanvasMouseUp(_ev) => {
+            AppMessage::CanvasMouseUp(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Stories
+                    && ev.button == MouseButton::Left
+                    && let Some(drag) = self.stories_canvas.drag.take()
+                {
+                    let _ = self.workspace_canvas.set_mouse_capture(false);
+                    let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+                    if !drag.active {
+                        return Ok(false);
+                    }
+                    let moved = match drag.kind {
+                        StoriesDragKind::Block { block_id } => {
+                            if let Some((target_idx, _)) =
+                                self.stories_canvas.compute_block_drop_target(ev.pos.y)
+                            {
+                                self.story_studio.as_mut().is_some_and(|studio| {
+                                    studio.move_block_to_index(&block_id, target_idx)
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        StoriesDragKind::Photo {
+                            block_id: from_block,
+                            item_index: from_idx,
+                        } => {
+                            if let Some((to_block, raw_idx, _)) =
+                                self.stories_canvas.compute_photo_drop_target(ev.pos)
+                            {
+                                let insert_idx = if to_block == from_block && raw_idx > from_idx {
+                                    raw_idx.saturating_sub(1)
+                                } else {
+                                    raw_idx
+                                };
+                                self.story_studio.as_mut().is_some_and(|studio| {
+                                    studio.move_photo_between_groups(
+                                        &from_block,
+                                        from_idx,
+                                        &to_block,
+                                        Some(insert_idx),
+                                    )
+                                })
+                            } else if let Some(target_group) =
+                                self.stories_canvas.hit_photo_group_rect(ev.pos).cloned()
+                                && target_group.block_id != from_block
+                            {
+                                self.story_studio.as_mut().is_some_and(|studio| {
+                                    studio.move_photo_between_groups(
+                                        &from_block,
+                                        from_idx,
+                                        &target_group.block_id,
+                                        None,
+                                    )
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if moved {
+                        self.refresh_story_preview_and_save();
+                        self.sync_story_block_inspector()?;
+                        self.sync_stories_chrome()?;
+                    }
+                    return Ok(true);
+                }
                 if let Some((_, _, dragged)) = self.viewer_pan_drag.take() {
                     let _ = self.workspace_canvas.set_mouse_capture(false);
                     if !dragged {
@@ -6891,6 +9849,24 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasMouseWheel(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Stories {
+                    let delta_px = match ev.mode {
+                        WheelDeltaMode::Pixels => -ev.delta.y * GRID_WHEEL_PIXEL_SCALE,
+                        _ => -ev.delta.y * SCROLL_WHEEL_STEP,
+                    };
+                    let view_h = self
+                        .workspace_canvas
+                        .size()
+                        .map(|s| s.height)
+                        .unwrap_or(400.0);
+                    let max_scroll = (self.stories_canvas.total_height - view_h).max(0.0);
+                    let next = (self.stories_canvas.scroll_y + delta_px).clamp(0.0, max_scroll);
+                    if (next - self.stories_canvas.scroll_y).abs() > 0.5 {
+                        self.stories_canvas.scroll_y = next;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 if self.directory_view_mode == DirectoryViewMode::Import {
                     if self.import_state.is_scanner_active() {
                         self.import_state.platen.on_wheel(
@@ -7039,7 +10015,13 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasKeyDown(ev) => {
-                if ev.code == KeyCode::Char('I') && ev.modifiers.is_empty() {
+                if ev.code == KeyCode::Char('I')
+                    && ev.modifiers.is_empty()
+                    && !matches!(
+                        self.directory_view_mode,
+                        DirectoryViewMode::Import | DirectoryViewMode::Stories
+                    )
+                {
                     self.show_develop_inspector = !self.show_develop_inspector;
                     self.develop_inspector_canvas
                         .set_visible(self.show_develop_inspector)?;
@@ -7075,6 +10057,110 @@ impl Component for AppWindow {
                         }
                         _ => Ok(false),
                     };
+                }
+                // Keyboard shortcuts inside Story Studio
+                if self.directory_view_mode == DirectoryViewMode::Stories
+                    && self.story_studio.is_some()
+                {
+                    if ev.code == KeyCode::Esc {
+                        if self.cancel_story_drag() {
+                            return Ok(true);
+                        }
+                        if self.close_story_studio(false)?
+                            && self.in_flight_story_save.is_none()
+                            && self.pending_story_save_queue.is_empty()
+                        {
+                            self.load_stories_index();
+                        }
+                        self.sync_stories_chrome()?;
+                        self.update_header()?;
+                        return Ok(true);
+                    }
+                    if ev.code == KeyCode::Char('Z') && ev.modifiers.contains_primary() {
+                        self.cancel_story_drag();
+                        let changed = if let Some(studio) = self.story_studio.as_mut() {
+                            if ev.modifiers.contains(Modifiers::SHIFT) {
+                                studio.redo()
+                            } else {
+                                studio.undo()
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.cancel_in_flight_story_map_job();
+                            self.cancel_in_flight_story_video_job();
+                            self.refresh_story_preview_and_save();
+                            self.sync_story_picker_sources_and_load()?;
+                            self.sync_story_block_inspector()?;
+                            self.sync_stories_chrome()?;
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                    }
+                    if ev.code == KeyCode::Char('F') && ev.modifiers.is_empty() {
+                        self.cancel_story_drag();
+                        let changed = if let Some(studio) = self.story_studio.as_mut()
+                            && let Some(block_id) = studio.selected_block_id.clone()
+                            && let Some(idx) = studio.selected_photo_index
+                        {
+                            studio.toggle_photo_full_row(&block_id, idx)
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.refresh_story_preview_and_save();
+                            return Ok(true);
+                        }
+                    }
+                    if ev.code == KeyCode::Char('S') && ev.modifiers.is_empty() {
+                        self.cancel_story_drag();
+                        let changed = if let Some(studio) = self.story_studio.as_mut()
+                            && let Some(block_id) = studio.selected_block_id.clone()
+                            && let Some(idx) = studio.selected_photo_index
+                        {
+                            studio.split_photo_group_at(&block_id, idx)
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.cancel_in_flight_story_map_job();
+                            self.cancel_in_flight_story_video_job();
+                            self.refresh_story_preview_and_save();
+                            self.sync_story_picker_sources_and_load()?;
+                            self.sync_story_block_inspector()?;
+                            self.sync_stories_chrome()?;
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                    }
+                    if matches!(ev.code, KeyCode::Delete | KeyCode::Backspace)
+                        && ev.modifiers.is_empty()
+                    {
+                        self.cancel_story_drag();
+                        let changed = if let Some(studio) = self.story_studio.as_mut()
+                            && let Some(block_id) = studio.selected_block_id.clone()
+                        {
+                            if let Some(idx) = studio.selected_photo_index {
+                                studio.remove_photo_from_group(&block_id, idx)
+                            } else {
+                                studio.delete_block(&block_id)
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.cancel_in_flight_story_map_job();
+                            self.cancel_in_flight_story_video_job();
+                            self.refresh_story_preview_and_save();
+                            self.sync_story_picker_sources_and_load()?;
+                            self.sync_story_block_inspector()?;
+                            self.sync_stories_chrome()?;
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
                 }
                 // Rapid Keyboard Triage in People mode (Y / N / E / Space / Left / Right / Cmd+Z / Esc)
                 if self.directory_view_mode == DirectoryViewMode::People
@@ -7299,6 +10385,227 @@ impl Component for AppWindow {
                 let (sources, label) = self.export_sources_for_current_context();
                 self.launch_export_dialog(sources, label).await
             }
+            AppMessage::GridCtxAddToStory => {
+                let images = self.visible_grid_images();
+                let mut paths: Vec<PathBuf> = match &self.main_view {
+                    MainView::Dir(_, sel) if !sel.indices.is_empty() => sel
+                        .indices
+                        .iter()
+                        .filter_map(|&idx| images.get(idx).cloned())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if paths.is_empty()
+                    && let Some(target) = self.grid_context_target.clone()
+                {
+                    paths.push(target);
+                }
+                if paths.is_empty() {
+                    return Ok(false);
+                }
+                self.story_grid_add_seq = self.story_grid_add_seq.wrapping_add(1);
+                let seq = self.story_grid_add_seq;
+                let root = self.settings.root.clone();
+                let fallback_title = path_display_name(&self.selected_dir_path());
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = AtomicBool::new(false);
+                    let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                    let summaries =
+                        catalog::stories::list_story_summaries(&root).unwrap_or_default();
+                    AppMessage::GridAddToStorySummariesLoaded {
+                        seq,
+                        root,
+                        paths,
+                        fallback_title,
+                        summaries,
+                    }
+                });
+                Ok(false)
+            }
+            AppMessage::GridAddToStorySummariesLoaded {
+                seq,
+                root,
+                paths,
+                fallback_title,
+                summaries,
+            } => {
+                if seq != self.story_grid_add_seq || root != self.settings.root {
+                    return Ok(false);
+                }
+                let target_story_id = if summaries.is_empty() {
+                    Some(None)
+                } else {
+                    let choices: Vec<(i64, String)> =
+                        summaries.iter().map(|s| (s.id, s.title.clone())).collect();
+                    let init = StoryPickDialogInit {
+                        owner: self.window.as_window(),
+                        stories: choices,
+                        photo_count: paths.len(),
+                    };
+                    match StoryPickDialog::run_until_event(init).await? {
+                        StoryPickDialogResult::Selected(id) => Some(Some(id)),
+                        StoryPickDialogResult::Cancelled => None,
+                    }
+                };
+                if root != self.settings.root {
+                    return Ok(false);
+                }
+                if let Some(story_id_opt) = target_story_id {
+                    if self.has_pending_story_saves_for_root(&root) {
+                        self.pending_after_story_saves
+                            .push(AppMessage::GridAddToStoryDeferred {
+                                root,
+                                story_id_opt,
+                                fallback_title,
+                                paths,
+                            });
+                        return Ok(false);
+                    }
+                    let broker = self.broker.clone();
+                    let work_id = self
+                        .work
+                        .start(format!("Adding {} photo(s) to story…", paths.len()));
+                    self.update_header()?;
+                    spawn_blocking_msg(self.async_bridge.sender(), move || {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let _task = broker.track_task(
+                            TrackedTaskKind::StoryBuild,
+                            "Adding photos to story",
+                            TaskPriority::Visible,
+                            TrackedTaskStatus::Running,
+                            Some(Arc::clone(&cancel)),
+                        );
+                        let result = (|| -> Result<(i64, usize, String)> {
+                            let _io = broker
+                                .acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                                .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+                            catalog::stories::append_paths_to_story(
+                                &root,
+                                story_id_opt,
+                                &fallback_title,
+                                &paths,
+                            )
+                        })()
+                        .map_err(|e| format!("{e:#}"));
+                        AppMessage::GridAddToStoryFinished {
+                            work_id,
+                            root,
+                            result,
+                        }
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::GridAddToStoryDeferred {
+                root,
+                story_id_opt,
+                fallback_title,
+                paths,
+            } => {
+                if root != self.settings.root {
+                    return Ok(false);
+                }
+                let broker = self.broker.clone();
+                let work_id = self
+                    .work
+                    .start(format!("Adding {} photo(s) to story…", paths.len()));
+                self.update_header()?;
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _task = broker.track_task(
+                        TrackedTaskKind::StoryBuild,
+                        "Adding photos to story",
+                        TaskPriority::Visible,
+                        TrackedTaskStatus::Running,
+                        Some(Arc::clone(&cancel)),
+                    );
+                    let result = (|| -> Result<(i64, usize, String)> {
+                        let _io = broker
+                            .acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                            .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+                        catalog::stories::append_paths_to_story(
+                            &root,
+                            story_id_opt,
+                            &fallback_title,
+                            &paths,
+                        )
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::GridAddToStoryFinished {
+                        work_id,
+                        root,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::GridAddToStoryFinished {
+                work_id,
+                root,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if root != self.settings.root {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                match result {
+                    Ok((story_id, count, title)) => {
+                        let msg = format!("Added {count} photo(s) to \"{title}\"");
+                        self.stories_index.status_banner = Some(msg);
+                        self.refresh_story_usage_async();
+                        if self.directory_view_mode == DirectoryViewMode::Stories {
+                            if self.story_studio.is_none() {
+                                self.load_stories_index();
+                            } else if self
+                                .story_studio
+                                .as_ref()
+                                .is_some_and(|s| s.story.id == Some(story_id) && !s.dirty)
+                            {
+                                let _ = self.open_story_in_studio(story_id);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Add to Story failed: {err}");
+                        self.stories_index.status_banner = Some(msg);
+                    }
+                }
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::GridCtxDraftStory => {
+                let images = self.visible_grid_images();
+                let selected: Vec<PathBuf> = match &self.main_view {
+                    MainView::Dir(_, sel) if !sel.indices.is_empty() => sel
+                        .indices
+                        .iter()
+                        .filter_map(|&idx| images.get(idx).cloned())
+                        .collect(),
+                    _ => images,
+                };
+                let dir_path = self.selected_dir_path();
+                let default_title = match &self.selection_mode {
+                    GridSelectionMode::Viewer { name } | GridSelectionMode::Editor { name } => {
+                        format!("{} — {name}", path_display_name(&dir_path))
+                    }
+                    GridSelectionMode::Default => path_display_name(&dir_path),
+                };
+                let default_sel = match &self.selection_mode {
+                    GridSelectionMode::Viewer { name } | GridSelectionMode::Editor { name } => {
+                        Some(name.clone())
+                    }
+                    GridSelectionMode::Default => None,
+                };
+                let sources = vec![stories::StorySource {
+                    directory: dir_path,
+                    default_selection_name: default_sel,
+                }];
+                self.launch_story_draft_dialog(selected, None, default_title, sources)
+                    .await
+            }
             AppMessage::ShowHoverTooltip {
                 generation,
                 index,
@@ -7407,6 +10714,7 @@ impl Component for AppWindow {
                                     follow_up_loads.push(target_node);
                                 } else if self.model.loaded(target_node).is_some() {
                                     self.request_metadata_load(target_node);
+                                    self.refresh_story_usage_async();
                                 }
                             }
                         }
@@ -7424,6 +10732,7 @@ impl Component for AppWindow {
                     }
                     if node == self.selected {
                         self.request_metadata_load(node);
+                        self.refresh_story_usage_async();
                     }
                     self.update_header()?;
                 } else {
@@ -7468,11 +10777,31 @@ impl Component for AppWindow {
             }
             AppMessage::RecipesLoaded(recipes) => {
                 self.recipes = Some(recipes);
+                if let (Some(studio), Some(server)) =
+                    (&self.story_studio, &self.story_preview_server)
+                {
+                    let cached_dims =
+                        self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+                    server.seed_assets(
+                        &self.stories_canvas.asset_paths,
+                        &cached_dims,
+                        self.recipes.as_ref(),
+                    );
+                    server.update_story_async(
+                        self.stories_index.site_config.clone(),
+                        studio.story.clone(),
+                    );
+                }
                 Ok(true)
             }
             AppMessage::SelectionsLoaded(selections) => {
                 self.selections_by_dir = selections;
                 self.sync_grid_chrome()?;
+                if self.story_studio.is_some() {
+                    self.sync_story_picker_selections()?;
+                    self.recompute_story_picker_candidates();
+                    self.sync_stories_chrome()?;
+                }
                 Ok(true)
             }
             AppMessage::HiddenSubtreesLoaded(hidden) => {
@@ -8530,28 +11859,120 @@ impl Component for AppWindow {
                         }
                     }
                     TourStepKind::MapView => {
+                        if self.story_studio.is_some() {
+                            let _ = self.close_story_studio(true);
+                        }
+                        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         if self.directory_view_mode == DirectoryViewMode::Import {
                             self.exit_import_mode()?;
                         }
                         self.directory_view_mode = DirectoryViewMode::Map;
+                        self.sync_mode_switcher()?;
                         self.sync_map_photos();
                         self.schedule_map_render();
                         self.sync_people_chrome()?;
+                        self.sync_stories_chrome()?;
                         self.sync_import_chrome()?;
                         self.update_header()?;
                         true
                     }
                     TourStepKind::PeopleOverview => {
+                        if self.story_studio.is_some() {
+                            let _ = self.close_story_studio(true);
+                        }
+                        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         self.map_state.cancel_in_flight();
                         self.directory_view_mode = DirectoryViewMode::People;
                         self.load_people_overview();
                         self.sync_people_accessibility();
+                        self.sync_mode_switcher()?;
                         self.sync_people_chrome()?;
+                        self.sync_stories_chrome()?;
                         self.sync_import_chrome()?;
                         self.update_header()?;
                         true
                     }
+                    TourStepKind::StoriesIndex => {
+                        if self.story_studio.is_some() {
+                            let _ = self.close_story_studio(true);
+                        }
+                        self.scheduler.clear_scope(PEOPLE_SCOPE);
+                        self.scheduler.clear_scope(GRID_SCOPE);
+                        self.scheduler.clear_scope(NEAR_GRID_SCOPE);
+                        self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+                        self.scheduler.clear_scope(controller::MAP_CARD_SCOPE);
+                        self.map_state.cancel_in_flight();
+                        self.directory_view_mode = DirectoryViewMode::Stories;
+                        self.load_stories_index_sync();
+                        self.sync_mode_switcher()?;
+                        self.sync_people_chrome()?;
+                        self.sync_stories_chrome()?;
+                        self.sync_import_chrome()?;
+                        self.update_header()?;
+                        true
+                    }
+                    TourStepKind::StoryStudio => {
+                        self.scheduler.clear_scope(PEOPLE_SCOPE);
+                        self.scheduler.clear_scope(GRID_SCOPE);
+                        self.scheduler.clear_scope(NEAR_GRID_SCOPE);
+                        self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+                        self.scheduler.clear_scope(controller::MAP_CARD_SCOPE);
+                        self.map_state.cancel_in_flight();
+                        self.directory_view_mode = DirectoryViewMode::Stories;
+                        self.load_stories_index_sync();
+                        if let Some(first_id) = self.stories_index.summaries.first().map(|s| s.id) {
+                            self.open_story_in_studio_sync(first_id)?;
+                            if let Some(studio) = self.story_studio.as_mut() {
+                                studio.transient = true;
+                            }
+                            self.sync_mode_switcher()?;
+                            self.update_header()?;
+                            self.story_studio.is_some()
+                        } else if !super::screenshot_tour::real_suite_tour_active() {
+                            let mut demo = stories::Story::new_draft("Alpine Passes");
+                            demo.subtitle = "Three days across high mountain roads".to_owned();
+                            demo.blocks = vec![
+                                StoryBlock::new_heading("Day 1 — Innsbruck to Cortina"),
+                                StoryBlock::new_text(
+                                    "Early start over Brenner and Passo Giau in crisp morning light.",
+                                ),
+                                StoryBlock::new_road_map(
+                                    vec![
+                                        stories::MapStop {
+                                            label: "Innsbruck".to_owned(),
+                                            lat: Some(47.2692),
+                                            lon: Some(11.4041),
+                                        },
+                                        stories::MapStop {
+                                            label: "Cortina d'Ampezzo".to_owned(),
+                                            lat: Some(46.5405),
+                                            lon: Some(12.1357),
+                                        },
+                                    ],
+                                    stories::RouteProfile::Driving,
+                                ),
+                            ];
+                            // Transient in-memory tour preview (never written to catalog).
+                            self.open_loaded_story_in_studio(demo)?;
+                            if let Some(studio) = self.story_studio.as_mut() {
+                                studio.dirty = false;
+                                studio.transient = true;
+                            }
+                            self.sync_mode_switcher()?;
+                            self.update_header()?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     TourStepKind::JobQueuePanel => {
+                        if self.story_studio.is_some() {
+                            let _ = self.close_story_studio(true);
+                        }
+                        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         self.directory_view_mode = DirectoryViewMode::Grid;
                         let root_node = self.model.root();
                         self.selected = root_node;
@@ -8563,12 +11984,19 @@ impl Component for AppWindow {
                         self.activity_pause_btn.set_visible(true)?;
                         self.activity_cancel_btn.set_visible(true)?;
                         self.activity_canvas.set_visible(true)?;
+                        self.sync_mode_switcher()?;
                         self.sync_people_chrome()?;
+                        self.sync_stories_chrome()?;
                         self.sync_import_chrome()?;
                         self.update_header()?;
                         true
                     }
                     TourStepKind::GridFinal => {
+                        if self.story_studio.is_some() {
+                            let _ = self.close_story_studio(true);
+                        }
+                        self.scheduler.clear_scope(STORY_PICKER_SCOPE);
+                        self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         self.show_job_queue = false;
                         self.job_queue_btn.set_checked(false)?;
                         self.activity_title_label.set_visible(false)?;
@@ -8578,7 +12006,11 @@ impl Component for AppWindow {
                         self.directory_view_mode = DirectoryViewMode::Grid;
                         let dir = self.selected_dir_path();
                         self.main_view = MainView::Dir(dir, ImageSelection::default());
+                        self.sync_stories_chrome()?;
+                        self.sync_people_chrome()?;
+                        self.sync_import_chrome()?;
                         self.sync_grid_chrome()?;
+                        self.update_header()?;
                         true
                     }
                     TourStepKind::CaptureDialogs => unreachable!(),
@@ -8726,6 +12158,2443 @@ impl Component for AppWindow {
                 }
                 Ok(true)
             }
+            AppMessage::StoriesNew => {
+                if self.story_create_in_flight {
+                    return Ok(false);
+                }
+                self.story_create_in_flight = true;
+                self.story_create_seq = self.story_create_seq.wrapping_add(1);
+                self.story_open_seq = self.story_open_seq.wrapping_add(1);
+                let seq = self.story_create_seq;
+                let root = self.settings.root.clone();
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = AtomicBool::new(false);
+                    let result = (|| -> Result<Box<Story>> {
+                        let _io =
+                            broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                        let taken = catalog::stories::taken_slugs(&root, None).unwrap_or_default();
+                        let mut draft = Story::new_draft("Untitled Story");
+                        draft.slug = stories::unique_slug("Untitled Story", &taken);
+                        draft.blocks.push(StoryBlock::new_heading("Day 1"));
+                        draft.blocks.push(StoryBlock::new_text(""));
+                        let saved = catalog::stories::save_story(&root, &draft)?;
+                        Ok(Box::new(saved))
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryCreated { seq, root, result }
+                });
+                Ok(false)
+            }
+            AppMessage::StoriesOpenSelected => {
+                if let Some(id) = self.stories_index.selected_story_id {
+                    self.open_story_in_studio(id)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoriesDeleteSelected => {
+                if let Some(id) = self.stories_index.selected_story_id {
+                    let title = self
+                        .stories_index
+                        .summaries
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| "this story".to_owned());
+                    let init = AlbumMoveConfirmInit {
+                        owner: self.window.as_window(),
+                        title: "Delete Story".to_owned(),
+                        body: format!(
+                            "Permanently delete \"{title}\" and its story attachments? Library photos will not be deleted."
+                        ),
+                        confirm_label: "Delete".to_owned(),
+                        show_cancel: true,
+                    };
+                    if AlbumMoveConfirmDialog::run_until_event(init).await?
+                        != ConfirmResult::Confirmed
+                    {
+                        return Ok(false);
+                    }
+                    let root = self.settings.root.clone();
+                    // Drop any queued saves for the deleted story so they cannot
+                    // recreate or race after deletion.
+                    self.pending_story_save_queue
+                        .retain(|s| !(s.root == root && s.story.id == Some(id)));
+                    if self.has_pending_story_save_for_id(&root, id) {
+                        self.pending_after_story_saves
+                            .push(AppMessage::StoryDeleteDeferred { root, id, title });
+                        return Ok(false);
+                    }
+                    let broker = self.broker.clone();
+                    spawn_blocking_msg(self.async_bridge.sender(), move || {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let _task = broker.track_task(
+                            TrackedTaskKind::StoryBuild,
+                            format!("Deleting story \"{title}\""),
+                            TaskPriority::Visible,
+                            TrackedTaskStatus::Running,
+                            Some(Arc::clone(&cancel)),
+                        );
+                        let result = (|| -> Result<()> {
+                            let _io = broker
+                                .acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                                .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+                            if cancel.load(Ordering::Acquire) {
+                                anyhow::bail!("cancelled");
+                            }
+                            catalog::stories::delete_story(&root, id)?;
+                            Ok(())
+                        })()
+                        .map_err(|e| format!("{e:#}"));
+                        AppMessage::StoryDeleted {
+                            root,
+                            deleted_id: id,
+                            result,
+                        }
+                    });
+                    return Ok(false);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryDeleteDeferred { root, id, title } => {
+                if root != self.settings.root {
+                    return Ok(false);
+                }
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _task = broker.track_task(
+                        TrackedTaskKind::StoryBuild,
+                        format!("Deleting story \"{title}\""),
+                        TaskPriority::Visible,
+                        TrackedTaskStatus::Running,
+                        Some(Arc::clone(&cancel)),
+                    );
+                    let result = (|| -> Result<()> {
+                        let _io = broker
+                            .acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                            .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+                        if cancel.load(Ordering::Acquire) {
+                            anyhow::bail!("cancelled");
+                        }
+                        catalog::stories::delete_story(&root, id)?;
+                        Ok(())
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryDeleted {
+                        root,
+                        deleted_id: id,
+                        result,
+                    }
+                });
+                Ok(false)
+            }
+            AppMessage::StoriesOpenDeferred {
+                seq,
+                root,
+                story_id,
+            } => {
+                if seq != self.story_open_seq
+                    || root != self.settings.root
+                    || self.directory_view_mode != DirectoryViewMode::Stories
+                {
+                    return Ok(false);
+                }
+                self.spawn_open_story_in_studio(seq, root, story_id);
+                Ok(false)
+            }
+            AppMessage::StoriesSiteSettings => {
+                let init = SiteSettingsDialogInit {
+                    owner: self.window.as_window(),
+                    config: self.stories_index.site_config.clone(),
+                };
+                if let SiteSettingsDialogResult::Save(cfg) =
+                    SiteSettingsDialog::run_until_event(init).await?
+                {
+                    let cfg = *cfg;
+                    self.story_site_config_seq = self.story_site_config_seq.wrapping_add(1);
+                    let seq = self.story_site_config_seq;
+                    let root = self.settings.root.clone();
+                    let broker = self.broker.clone();
+                    spawn_blocking_msg(self.async_bridge.sender(), move || {
+                        let cancel = AtomicBool::new(false);
+                        let result = (|| -> Result<Box<stories::SiteConfig>> {
+                            let _io = broker.acquire(
+                                ResourceKind::DiskIo,
+                                TaskPriority::Visible,
+                                &cancel,
+                            );
+                            catalog::stories::save_site_config(&root, &cfg)?;
+                            Ok(Box::new(cfg))
+                        })()
+                        .map_err(|e| format!("{e:#}"));
+                        AppMessage::StorySiteConfigSaved { seq, root, result }
+                    });
+                    return Ok(false);
+                }
+                Ok(false)
+            }
+            AppMessage::StoriesBuildSite => {
+                if self.stories_index.build_in_progress {
+                    if let Some(cancel) = &self.story_build_cancel {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    return Ok(false);
+                }
+                if self.story_draft_cancel.is_some() {
+                    self.stories_index.status_banner = Some(
+                        "Wait for story auto-draft to finish before exporting/building.".to_owned(),
+                    );
+                    return Ok(true);
+                }
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Err(err) = self.persist_active_story() {
+                    self.stories_index.status_banner =
+                        Some(format!("Cannot export invalid story: {err}"));
+                    return Ok(true);
+                }
+
+                let active_story = self.story_studio.as_ref().map(|s| s.story.clone());
+                let out_dir = if let Some(story) = &active_story {
+                    let Some(picked) = FileBox::new()
+                        .title(format!("Export \"{}\" HTML to Folder", story.title))
+                        .open_folder(&self.window)?
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    PathBuf::from(picked)
+                } else {
+                    match self.stories_index.site_config.output_dir.clone() {
+                        Some(dir) => dir,
+                        None => {
+                            let Some(picked) = FileBox::new()
+                                .title("Choose Static Site Output Folder")
+                                .open_folder(&self.window)?
+                                .await?
+                            else {
+                                return Ok(false);
+                            };
+                            let dir = PathBuf::from(picked);
+                            self.stories_index.site_config.output_dir = Some(dir.clone());
+                            self.story_site_config_seq = self.story_site_config_seq.wrapping_add(1);
+                            let cfg_seq = self.story_site_config_seq;
+                            let save_root = self.settings.root.clone();
+                            let save_cfg = self.stories_index.site_config.clone();
+                            let broker = self.broker.clone();
+                            spawn_blocking_msg(self.async_bridge.sender(), move || {
+                                let cancel = AtomicBool::new(false);
+                                let result = (|| -> Result<Box<stories::SiteConfig>> {
+                                    let _io = broker.acquire(
+                                        ResourceKind::DiskIo,
+                                        TaskPriority::Visible,
+                                        &cancel,
+                                    );
+                                    catalog::stories::save_site_config(&save_root, &save_cfg)?;
+                                    Ok(Box::new(save_cfg))
+                                })()
+                                .map_err(|e| format!("{e:#}"));
+                                AppMessage::StorySiteConfigSaved {
+                                    seq: cfg_seq,
+                                    root: save_root,
+                                    result,
+                                }
+                            });
+                            dir
+                        }
+                    }
+                };
+                // For whole-site builds (reading all stories from SQLite), wait
+                // for any in-flight/queued story saves to commit first so we
+                // never export a pre-edit snapshot.
+                if active_story.is_none()
+                    && self.has_pending_story_saves_for_root(&self.settings.root)
+                {
+                    if !self
+                        .pending_after_story_saves
+                        .iter()
+                        .any(|m| matches!(m, AppMessage::StoriesBuildSite))
+                    {
+                        self.pending_after_story_saves
+                            .push(AppMessage::StoriesBuildSite);
+                    }
+                    self.stories_index.status_banner =
+                        Some("Saving story changes before building site…".to_owned());
+                    return Ok(true);
+                }
+                self.story_build_seq = self.story_build_seq.wrapping_add(1);
+                let seq = self.story_build_seq;
+                let lib_root = self.settings.root.clone();
+                let progress_root = lib_root.clone();
+                let site = self.stories_index.site_config.clone();
+                let pipeline = self.render_pipeline.pipeline.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.story_build_cancel = Some(Arc::clone(&cancel));
+                self.stories_index.build_in_progress = true;
+                let start_msg = if let Some(story) = &active_story {
+                    format!("Exporting \"{}\" HTML…", story.title)
+                } else {
+                    "Building static site…".to_owned()
+                };
+                self.stories_index.status_banner = Some(start_msg.clone());
+                self.active_export_status = Some(start_msg.clone());
+                let _ = self.story_progress.set_indeterminate(true);
+                let _ = self.story_progress.set_visible(true);
+                let work_id = self.work.start(start_msg);
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                let tx = self.async_bridge.sender();
+                let progress_tx = tx.clone();
+                spawn_blocking_msg(tx, move || {
+                    let result = (|| -> Result<SiteBuildReport> {
+                        if let Some(story) = active_story {
+                            export_single_story_html(
+                                &lib_root,
+                                &out_dir,
+                                &site,
+                                &story,
+                                &pipeline,
+                                &cancel,
+                                |p| {
+                                    let _ = progress_tx.unbounded_send(
+                                        AppMessage::StoriesBuildProgress {
+                                            seq,
+                                            root: progress_root.clone(),
+                                            label: format!(
+                                                "{} ({}/{})",
+                                                p.current_label, p.completed, p.total
+                                            ),
+                                            completed: p.completed,
+                                            total: p.total,
+                                        },
+                                    );
+                                },
+                            )
+                        } else {
+                            let loaded = {
+                                let _preload_task = pipeline.broker().track_task(
+                                    TrackedTaskKind::StoryBuild,
+                                    "Loading stories for static site build",
+                                    TaskPriority::UserBatch,
+                                    TrackedTaskStatus::Running,
+                                    Some(Arc::clone(&cancel)),
+                                );
+                                let _io = pipeline
+                                    .broker()
+                                    .acquire(ResourceKind::DiskIo, TaskPriority::UserBatch, &cancel)
+                                    .ok_or_else(|| anyhow::anyhow!("story build cancelled"))?;
+                                let summaries = catalog::stories::list_story_summaries(&lib_root)?;
+                                let mut loaded = Vec::with_capacity(summaries.len());
+                                for s in summaries {
+                                    if cancel.load(Ordering::Acquire) {
+                                        anyhow::bail!("story build cancelled");
+                                    }
+                                    if let Some(full) =
+                                        catalog::stories::load_story(&lib_root, s.id)?
+                                    {
+                                        loaded.push(full);
+                                    }
+                                }
+                                loaded
+                            };
+                            // Include drafts automatically when no story has been marked Published yet,
+                            // so local preview/export works seamlessly on draft stories too.
+                            let has_published = loaded
+                                .iter()
+                                .any(|s| s.status == stories::StoryStatus::Published);
+                            build_static_site(
+                                &lib_root,
+                                &out_dir,
+                                &site,
+                                &loaded,
+                                !has_published,
+                                &pipeline,
+                                &cancel,
+                                |p| {
+                                    let _ = progress_tx.unbounded_send(
+                                        AppMessage::StoriesBuildProgress {
+                                            seq,
+                                            root: progress_root.clone(),
+                                            label: format!(
+                                                "{} ({}/{})",
+                                                p.current_label, p.completed, p.total
+                                            ),
+                                            completed: p.completed,
+                                            total: p.total,
+                                        },
+                                    );
+                                },
+                            )
+                        }
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoriesBuildFinished {
+                        work_id,
+                        seq,
+                        root: lib_root,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::StoriesBuildProgress {
+                seq,
+                root,
+                label,
+                completed,
+                total,
+            } => {
+                if seq == self.story_build_seq
+                    && root == self.settings.root
+                    && self.stories_index.build_in_progress
+                {
+                    if let Some(pct) = completed.saturating_mul(100).checked_div(total) {
+                        let _ = self.story_progress.set_indeterminate(false);
+                        let _ = self.story_progress.set_pos(pct.min(100));
+                    } else {
+                        let _ = self.story_progress.set_indeterminate(true);
+                    }
+                    self.stories_index.status_banner = Some(label.clone());
+                    self.active_export_status = Some(label);
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoriesBuildFinished {
+                work_id,
+                seq,
+                root,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_build_seq || root != self.settings.root {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.stories_index.build_in_progress = false;
+                self.story_build_cancel = None;
+                self.active_export_status = None;
+                self.sync_story_progress_visibility();
+                match result {
+                    Ok(report) => {
+                        self.stories_index.status_banner = Some(if report.stories_built == 0 {
+                            format!(
+                                "No stories to build yet (wrote empty site to {})",
+                                report.output_dir.display()
+                            )
+                        } else if report.stories_built == 1 {
+                            format!(
+                                "Exported story HTML ({} photos rendered, {} cached) to {}",
+                                report.photos_rendered,
+                                report.photos_cached,
+                                report.output_dir.display()
+                            )
+                        } else {
+                            format!(
+                                "Built {} stories ({} rendered, {} cached) to {}",
+                                report.stories_built,
+                                report.photos_rendered,
+                                report.photos_cached,
+                                report.output_dir.display()
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner = Some(format!("Export failed: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryStudioBack => {
+                if self.close_story_studio(false)?
+                    && self.in_flight_story_save.is_none()
+                    && self.pending_story_save_queue.is_empty()
+                {
+                    self.load_stories_index();
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryStudioMeta => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                let Some(current_id) = self.story_studio.as_ref().map(|s| s.story.id) else {
+                    return Ok(false);
+                };
+                self.story_meta_seq = self.story_meta_seq.wrapping_add(1);
+                let seq = self.story_meta_seq;
+                let session_id = self.story_preview_session;
+                let root = self.settings.root.clone();
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = AtomicBool::new(false);
+                    let _io = broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                    let taken_slugs: Vec<String> = catalog::stories::taken_slugs(&root, current_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    AppMessage::StoryMetaSlugsLoaded {
+                        seq,
+                        session_id,
+                        root,
+                        taken_slugs,
+                    }
+                });
+                Ok(false)
+            }
+            AppMessage::StoryStudioViewModeChanged => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                self.cancel_story_drag();
+                let idx = self.story_view_combo.selection()?.unwrap_or(1);
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.view_mode = StudioViewMode::ALL
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(StudioViewMode::Split);
+                }
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryStudioThemeChanged => {
+                let idx = self.story_theme_combo.selection()?.unwrap_or(0);
+                let theme = match idx {
+                    1 => Some(StoryTheme::Dark),
+                    2 => Some(StoryTheme::Light),
+                    _ => None,
+                };
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.set_theme(theme);
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryStudioViewportToggled => {
+                let mobile = self.story_viewport_btn.is_checked()?;
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.viewport = if mobile {
+                        PreviewViewport::Mobile
+                    } else {
+                        PreviewViewport::Desktop
+                    };
+                }
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryStudioOpenBrowser => {
+                if let Some(server) = &self.story_preview_server
+                    && let Err(err) = open_localhost_url_in_browser(&server.story_url())
+                {
+                    self.stories_index.status_banner =
+                        Some(format!("Could not open browser: {err}"));
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryStudioRawExport => {
+                if self.story_raw_export_cancel.is_some() {
+                    self.stories_index.status_banner =
+                        Some("Raw export already in progress".to_owned());
+                    return Ok(true);
+                }
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Err(err) = self.persist_active_story() {
+                    self.stories_index.status_banner =
+                        Some(format!("Cannot export invalid story: {err}"));
+                    return Ok(true);
+                }
+                let Some(story) = self.story_studio.as_ref().map(|s| s.story.clone()) else {
+                    return Ok(false);
+                };
+                let init = StoryRawExportDialogInit {
+                    owner: self.window.as_window(),
+                    story_title: story.title.clone(),
+                    default_dir: self.stories_index.site_config.output_dir.clone(),
+                };
+                if let StoryRawExportDialogResult::Export {
+                    destination,
+                    image_mode,
+                } = StoryRawExportDialog::run_until_event(init).await?
+                {
+                    self.story_raw_export_seq = self.story_raw_export_seq.wrapping_add(1);
+                    let seq = self.story_raw_export_seq;
+                    let lib_root = self.settings.root.clone();
+                    let pipeline = self.render_pipeline.pipeline.clone();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.story_raw_export_cancel = Some(Arc::clone(&cancel));
+                    let work_id = self.work.start(format!("Raw export: {}", story.title));
+                    self.stories_index.status_banner =
+                        Some("Exporting raw story bundle…".to_owned());
+                    self.update_header()?;
+                    let tx = self.async_bridge.sender();
+                    spawn_blocking_msg(tx, move || {
+                        let result = export_story_raw_bundle(
+                            &lib_root,
+                            &story,
+                            &destination,
+                            image_mode,
+                            &pipeline,
+                            &cancel,
+                            |_| {},
+                        )
+                        .map_err(|e| format!("{e:#}"));
+                        AppMessage::StoryStudioRawExportFinished {
+                            work_id,
+                            seq,
+                            root: lib_root,
+                            result,
+                        }
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryStudioRawExportFinished {
+                work_id,
+                seq,
+                root,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_raw_export_seq || root != self.settings.root {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_raw_export_cancel = None;
+                match result {
+                    Ok(report) => {
+                        self.stories_index.status_banner = Some(format!(
+                            "Raw exported {} images to {}",
+                            report.images_exported,
+                            report.bundle_dir.display()
+                        ));
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Raw export failed: {err}"));
+                    }
+                }
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryAddHeading => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.add_default_heading();
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryAddText => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.add_default_text();
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryAddPhotoGroup => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.add_default_photo_group();
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryAddMap => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.add_default_map();
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryAddVideo => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.add_default_video();
+                }
+                self.refresh_story_preview_and_save();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryBlockMoveUp => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                self.cancel_story_drag();
+                let moved = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.move_block(&id, -1)
+                } else {
+                    false
+                };
+                if moved {
+                    self.refresh_story_preview_and_save();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryBlockMoveDown => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                self.cancel_story_drag();
+                let moved = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.move_block(&id, 1)
+                } else {
+                    false
+                };
+                if moved {
+                    self.refresh_story_preview_and_save();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryBlockDelete => {
+                self.cancel_story_drag();
+                let deleted = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.delete_block(&id)
+                } else {
+                    false
+                };
+                if deleted {
+                    self.cancel_in_flight_story_map_job();
+                    self.cancel_in_flight_story_video_job();
+                    self.refresh_story_preview_and_save();
+                    self.sync_story_block_inspector()?;
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryGroupLayoutChanged => {
+                let idx = self.story_group_layout_combo.selection()?.unwrap_or(0);
+                let layout = index_to_layout(idx);
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.set_photo_group_layout(&id, layout)
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_story_preview_and_save();
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryGroupBalance => {
+                let mut dims = self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+                if let Some(server) = &self.story_preview_server
+                    && let Ok(snap) = server.state.snapshot.lock()
+                {
+                    for (&id, &d) in &snap.asset_dimensions {
+                        dims.entry(id).or_insert(d);
+                    }
+                }
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.balance_photo_group(&id, &dims)
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_story_preview_and_save();
+                    if self.stories_index.status_banner.is_none() {
+                        self.stories_index.status_banner =
+                            Some("Balanced photo grid order to eliminate uneven rows".to_owned());
+                    }
+                    return Ok(true);
+                }
+                self.stories_index.status_banner =
+                    Some("Photo grid is already optimally balanced".to_owned());
+                Ok(true)
+            }
+            AppMessage::StoryBlockApplyEdit => {
+                let changed = self.commit_pending_story_textbox_edit()?.unwrap_or(true);
+                Ok(changed || self.stories_index.status_banner.is_some())
+            }
+            AppMessage::StoryPreviewActionReceived { session_id, action } => {
+                if session_id != self.story_preview_session {
+                    return Ok(false);
+                }
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                self.cancel_story_drag();
+                let changed = self
+                    .story_studio
+                    .as_mut()
+                    .is_some_and(|studio| studio.apply_preview_action(action));
+                if changed {
+                    self.refresh_story_preview_and_save();
+                    self.sync_story_block_inspector()?;
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoriesAutoDraft => {
+                let images = self.visible_grid_images();
+                let dir_path = self.selected_dir_path();
+                let default_title = path_display_name(&dir_path);
+                let default_sel = match &self.selection_mode {
+                    GridSelectionMode::Viewer { name } | GridSelectionMode::Editor { name } => {
+                        Some(name.clone())
+                    }
+                    GridSelectionMode::Default => None,
+                };
+                let sources = vec![stories::StorySource {
+                    directory: dir_path,
+                    default_selection_name: default_sel,
+                }];
+                self.launch_story_draft_dialog(images, None, default_title, sources)
+                    .await
+            }
+            AppMessage::StoriesDraftProgress {
+                seq,
+                root,
+                label,
+                completed,
+                total,
+            } => {
+                if seq == self.story_draft_seq
+                    && root == self.settings.root
+                    && self.story_draft_cancel.is_some()
+                {
+                    if let Some(pct) = completed.saturating_mul(100).checked_div(total) {
+                        let _ = self.story_progress.set_indeterminate(false);
+                        let _ = self.story_progress.set_pos(pct.min(100));
+                    } else {
+                        let _ = self.story_progress.set_indeterminate(true);
+                    }
+                    let display = if total > 0 {
+                        format!("{label} ({completed}/{total})")
+                    } else {
+                        label
+                    };
+                    self.stories_index.status_banner = Some(display.clone());
+                    self.active_export_status = Some(display);
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoriesDraftFinished {
+                work_id,
+                seq,
+                root,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_draft_seq || root != self.settings.root {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_draft_cancel = None;
+                self.active_export_status = None;
+                self.sync_story_progress_visibility();
+                match result {
+                    Ok(boxed) => {
+                        let DraftStoryFinishedPayload {
+                            story: saved,
+                            asset_paths,
+                            summaries,
+                            site_cfg,
+                        } = *boxed;
+                        self.refresh_story_usage_async();
+                        if self.story_studio.is_some() && !self.close_story_studio(false)? {
+                            self.sync_stories_chrome()?;
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                        if self.directory_view_mode == DirectoryViewMode::Import {
+                            self.exit_import_mode()?;
+                        }
+                        if matches!(self.main_view, MainView::Image(_)) {
+                            self.close_image_viewer()?;
+                        }
+                        self.map_state.cancel_in_flight();
+                        self.active_grid_tooltip = None;
+                        let _ = self.tooltip_popover.hide();
+                        let _ = self.map_popover.hide();
+                        let _ = self.sel_popover.hide();
+                        let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+                        self.scheduler.clear_scope(GRID_SCOPE);
+                        self.scheduler.clear_scope(NEAR_GRID_SCOPE);
+                        self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+                        self.scheduler
+                            .clear_scope(controller::FOCUSED_PREFETCH_SCOPE);
+                        self.scheduler.clear_scope(controller::MAP_CARD_SCOPE);
+                        self.scheduler.clear_scope(PEOPLE_SCOPE);
+                        self.scheduler.clear_scope(controller::TRIAGE_SCOPE);
+                        self.directory_view_mode = DirectoryViewMode::Stories;
+                        if let Some(cfg) = site_cfg {
+                            self.stories_index.site_config = cfg;
+                        }
+                        self.stories_index.summaries = summaries;
+                        if let Some(id) = saved.id {
+                            self.stories_index.selected_story_id = Some(id);
+                        }
+                        self.open_loaded_story_in_studio_with_assets(saved, Some(asset_paths))?;
+                        self.sync_mode_switcher()?;
+                        self.sync_people_chrome()?;
+                        self.sync_import_chrome()?;
+                        self.sync_stories_chrome()?;
+                        self.update_header()?;
+                    }
+                    Err(err) => {
+                        let msg = format!("Auto-draft failed: {err}");
+                        self.stories_index.status_banner = Some(msg);
+                        self.sync_stories_chrome()?;
+                        self.update_header()?;
+                    }
+                }
+                Ok(true)
+            }
+            AppMessage::StoryUsageLoaded { seq, root, usage } => {
+                if seq != self.story_usage_seq || root != self.settings.root {
+                    return Ok(false);
+                }
+                self.story_usage_by_path = usage;
+                Ok(false)
+            }
+            AppMessage::StoryPickerSourceChanged => {
+                if let Some(idx) = self.story_picker_source_combo.selection()?
+                    && let Some(dir) = self.story_picker_dirs.get(idx).cloned()
+                {
+                    if let Some(studio) = self.story_studio.as_mut() {
+                        studio.picker_active_dir = Some(dir.clone());
+                        studio.picker_active_selection = studio
+                            .story
+                            .sources
+                            .iter()
+                            .find(|s| s.directory == dir)
+                            .and_then(|s| s.default_selection_name.clone());
+                    }
+                    self.story_picker.active_dir = Some(dir.clone());
+                    self.sync_story_picker_selections()?;
+                    self.load_story_picker_dir_async(dir);
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryPickerPinFolder => {
+                if self.story_studio.is_none() {
+                    return Ok(false);
+                }
+                let Some(picked) = FileBox::new()
+                    .title("Pin Library Folder to Story")
+                    .open_folder(&self.window)?
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                self.story_pin_seq = self.story_pin_seq.wrapping_add(1);
+                let seq = self.story_pin_seq;
+                let session_id = self.story_preview_session;
+                let root = self.settings.root.clone();
+                let abs = PathBuf::from(picked);
+                let broker = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = AtomicBool::new(false);
+                    let result = (|| -> Result<PathBuf> {
+                        let _io =
+                            broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel);
+                        let canon_root = std::fs::canonicalize(&root).map_err(|_| {
+                            anyhow::anyhow!("Pinned folder could not be resolved on disk")
+                        })?;
+                        let canon_abs = std::fs::canonicalize(&abs).map_err(|_| {
+                            anyhow::anyhow!("Pinned folder could not be resolved on disk")
+                        })?;
+                        if !canon_abs.is_dir() {
+                            anyhow::bail!("Pinned path must be an existing folder");
+                        }
+                        let rel = canon_abs.strip_prefix(&canon_root).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Pinned folder must be inside the current photo library"
+                            )
+                        })?;
+                        let candidate = if rel.as_os_str().is_empty() {
+                            root.clone()
+                        } else {
+                            root.join(rel)
+                        };
+                        catalog::stories::validate_story_source_dir(&root, &candidate)
+                            .map_err(|err| anyhow::anyhow!("Cannot pin folder: {err}"))
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryPickerPinResolved {
+                        seq,
+                        session_id,
+                        root,
+                        result,
+                    }
+                });
+                Ok(false)
+            }
+            AppMessage::StoryPickerUnpinFolder => {
+                if let Some(dir) = self.story_picker.active_dir.clone() {
+                    let unpinned = self
+                        .story_studio
+                        .as_mut()
+                        .is_some_and(|studio| studio.unpin_source_folder(&dir));
+                    if unpinned {
+                        self.refresh_story_preview_and_save();
+                        self.sync_story_picker_sources_and_load()?;
+                        self.sync_stories_chrome()?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::StoryPickerSelectionChanged => {
+                let sel_idx = self.story_picker_sel_combo.selection()?.unwrap_or(0);
+                let chosen = self
+                    .story_picker_sel_names
+                    .get(sel_idx)
+                    .cloned()
+                    .unwrap_or(None);
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.picker_active_selection = chosen;
+                }
+                self.recompute_story_picker_candidates();
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryPickerUnusedToggled => {
+                let checked = self.story_picker_unused_check.is_checked()?;
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.picker_unused_only = checked;
+                }
+                self.recompute_story_picker_candidates();
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryPickerAddSelected => {
+                let chosen = self.story_picker.ordered_selected();
+                self.add_paths_to_active_story(&chosen, true)
+            }
+            AppMessage::StoryPickerSetCover => {
+                let chosen = self.story_picker.ordered_selected();
+                if let Some(first) = chosen.first() {
+                    return self.set_cover_from_path(first);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryPickerDirLoaded {
+                seq,
+                root,
+                dir,
+                images,
+                companions,
+            } => {
+                if self.story_studio.is_none()
+                    || seq != self.story_picker_load_seq
+                    || root != self.settings.root
+                    || self.story_picker.active_dir.as_ref() != Some(&dir)
+                {
+                    return Ok(false);
+                }
+                self.companions.extend(companions);
+                self.story_picker.dir_images = images;
+                self.recompute_story_picker_candidates();
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoriesIndexLoaded {
+                seq,
+                root,
+                site_config,
+                summaries,
+                cover_paths,
+            } => {
+                if seq != self.story_index_load_seq || root != self.settings.root {
+                    return Ok(false);
+                }
+                if let Some(cfg) = site_config {
+                    self.stories_index.site_config = cfg;
+                }
+                if let Some(summaries) = summaries {
+                    if self.story_studio.is_none() {
+                        self.stories_canvas.asset_paths = cover_paths;
+                    }
+                    if self
+                        .stories_index
+                        .selected_story_id
+                        .is_none_or(|id| !summaries.iter().any(|s| s.id == id))
+                    {
+                        self.stories_index.selected_story_id = summaries.first().map(|s| s.id);
+                    }
+                    self.stories_index.summaries = summaries;
+                }
+                if self.directory_view_mode == DirectoryViewMode::Stories {
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryOpenLoaded { seq, root, result } => {
+                if seq != self.story_open_seq
+                    || root != self.settings.root
+                    || self.directory_view_mode != DirectoryViewMode::Stories
+                {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(Some((story, paths))) => {
+                        self.open_loaded_story_in_studio_with_assets(*story, Some(paths))?;
+                        Ok(true)
+                    }
+                    Ok(None) => {
+                        self.stories_index.status_banner =
+                            Some("Story could not be found in catalog".to_owned());
+                        Ok(true)
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Could not open story: {err}"));
+                        Ok(true)
+                    }
+                }
+            }
+            AppMessage::StoryPersistFinished {
+                seq,
+                session_id,
+                saved_revision,
+                root,
+                reload_index,
+                result,
+            } => {
+                let is_latest_seq = seq == self.story_save_seq;
+                if is_latest_seq {
+                    self.in_flight_story_save = None;
+                }
+                if self.in_flight_story_save.is_none()
+                    && let Some(next_save) = self.pending_story_save_queue.pop_front()
+                {
+                    self.spawn_story_save(next_save);
+                }
+                let queue_drained =
+                    self.in_flight_story_save.is_none() && self.pending_story_save_queue.is_empty();
+                if queue_drained && !self.pending_after_story_saves.is_empty() {
+                    let deferred = std::mem::take(&mut self.pending_after_story_saves);
+                    for msg in deferred {
+                        sender.post(msg);
+                    }
+                }
+                if root != self.settings.root {
+                    return Ok(false);
+                }
+                match result {
+                    Ok((saved, asset_paths)) => {
+                        let mut needs_redraw = false;
+                        if session_id == self.story_preview_session
+                            && let Some(studio) = self.story_studio.as_mut()
+                        {
+                            studio.story.id = saved.id;
+                            studio.story.updated_at = saved.updated_at;
+                            if studio.revision == saved_revision && studio.dirty {
+                                studio.dirty = false;
+                                needs_redraw = true;
+                            }
+                            let prev_len = self.stories_canvas.asset_paths.len();
+                            self.stories_canvas.asset_paths.extend(asset_paths);
+                            if self.stories_canvas.asset_paths.len() != prev_len {
+                                needs_redraw = true;
+                            }
+                            let cached_dims =
+                                self.cached_dimensions_for_assets(&self.stories_canvas.asset_paths);
+                            if let Some(server) = &self.story_preview_server {
+                                server.seed_assets(
+                                    &self.stories_canvas.asset_paths,
+                                    &cached_dims,
+                                    self.recipes.as_ref(),
+                                );
+                            }
+                            self.recompute_story_picker_candidates();
+                        }
+                        self.refresh_story_usage_async();
+                        if reload_index
+                            && queue_drained
+                            && self.directory_view_mode == DirectoryViewMode::Stories
+                            && self.story_studio.is_none()
+                        {
+                            self.load_stories_index();
+                        }
+                        Ok(needs_redraw)
+                    }
+                    Err(err) => {
+                        let show_error = is_latest_seq
+                            && (session_id == self.story_preview_session
+                                || (reload_index && self.story_studio.is_none()));
+                        if reload_index
+                            && queue_drained
+                            && self.directory_view_mode == DirectoryViewMode::Stories
+                            && self.story_studio.is_none()
+                        {
+                            self.load_stories_index();
+                        }
+                        if show_error {
+                            self.stories_index.status_banner =
+                                Some(format!("Story save failed: {err}"));
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+            AppMessage::StoryCreated { seq, root, result } => {
+                if seq == self.story_create_seq {
+                    self.story_create_in_flight = false;
+                }
+                if seq != self.story_create_seq
+                    || root != self.settings.root
+                    || self.directory_view_mode != DirectoryViewMode::Stories
+                {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(saved) => {
+                        if let Some(id) = saved.id {
+                            self.stories_index.selected_story_id = Some(id);
+                        }
+                        self.open_loaded_story_in_studio_with_assets(*saved, Some(HashMap::new()))?;
+                        Ok(true)
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Could not create story: {err}"));
+                        Ok(true)
+                    }
+                }
+            }
+            AppMessage::StoryDeleted {
+                root,
+                deleted_id,
+                result,
+            } => {
+                if root != self.settings.root {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(()) => {
+                        if self.stories_index.selected_story_id == Some(deleted_id) {
+                            self.stories_index.selected_story_id = None;
+                        }
+                        if self
+                            .story_studio
+                            .as_ref()
+                            .is_some_and(|s| s.story.id == Some(deleted_id))
+                        {
+                            if let Some(studio) = self.story_studio.as_mut() {
+                                studio.dirty = false;
+                            }
+                            let _ = self.close_story_studio(true);
+                            self.stories_index.status_banner =
+                                Some("The open story was deleted.".to_owned());
+                        } else {
+                            self.stories_index.status_banner = None;
+                        }
+                        self.refresh_story_usage_async();
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner = Some(format!("Delete failed: {err}"));
+                    }
+                }
+                self.load_stories_index();
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StorySiteConfigSaved { seq, root, result } => {
+                if seq != self.story_site_config_seq || root != self.settings.root {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(cfg) => {
+                        let cfg = *cfg;
+                        self.stories_index.site_config = cfg.clone();
+                        if !self.stories_index.build_in_progress {
+                            self.stories_index.status_banner = None;
+                        }
+                        if let (Some(studio), Some(server)) =
+                            (&self.story_studio, &self.story_preview_server)
+                        {
+                            server.update_story_async(cfg, studio.story.clone());
+                        }
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Could not save site settings: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                Ok(true)
+            }
+            AppMessage::StoryMetaSlugsLoaded {
+                seq,
+                session_id,
+                root,
+                taken_slugs,
+            } => {
+                if seq != self.story_meta_seq
+                    || session_id != self.story_preview_session
+                    || root != self.settings.root
+                {
+                    return Ok(false);
+                }
+                let Some(story) = self.story_studio.as_ref().map(|s| s.story.clone()) else {
+                    return Ok(false);
+                };
+                let init = StoryMetaDialogInit {
+                    owner: self.window.as_window(),
+                    story,
+                    taken_slugs,
+                };
+                if let StoryMetaDialogResult::Save {
+                    title,
+                    slug,
+                    subtitle,
+                    published_at,
+                    status,
+                    theme,
+                    location_label,
+                } = StoryMetaDialog::run_until_event(init).await?
+                {
+                    if session_id != self.story_preview_session || root != self.settings.root {
+                        return Ok(false);
+                    }
+                    if let Some(studio) = self.story_studio.as_mut() {
+                        studio.update_metadata(controller::stories::StoryMetadataUpdate {
+                            title,
+                            slug,
+                            subtitle,
+                            published_at,
+                            status,
+                            theme,
+                            location_label,
+                        });
+                    }
+                    self.refresh_story_preview_and_save();
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryAddPathsResolved {
+                session_id,
+                root,
+                paths,
+                clear_picker_selection,
+                result,
+            } => {
+                if session_id != self.story_preview_session
+                    || root != self.settings.root
+                    || self.story_studio.is_none()
+                {
+                    return Ok(false);
+                }
+                let id_map = match result {
+                    Ok(m) => m,
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Could not register photos: {err}"));
+                        return Ok(true);
+                    }
+                };
+                let ordered_ids: Vec<i64> = paths
+                    .iter()
+                    .filter_map(|p| id_map.get(p).copied())
+                    .collect();
+                if ordered_ids.is_empty() {
+                    self.stories_index.status_banner =
+                        Some("None of the selected files could be added to the story".to_owned());
+                    return Ok(true);
+                }
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                self.cancel_story_drag();
+                for (p, &id) in &id_map {
+                    self.stories_canvas.asset_paths.insert(id, p.clone());
+                }
+                if let Some(studio) = self.story_studio.as_mut() {
+                    let target = studio.selected_block_id.clone();
+                    studio.add_assets_to_photo_group(target.as_deref(), &ordered_ids);
+                }
+                if clear_picker_selection {
+                    self.story_picker.selected_paths.clear();
+                }
+                self.refresh_story_preview_and_save();
+                self.recompute_story_picker_candidates();
+                self.sync_story_block_inspector()?;
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StorySetCoverResolved {
+                seq,
+                session_id,
+                root,
+                path,
+                result,
+            } => {
+                if seq != self.story_cover_op_seq
+                    || session_id != self.story_preview_session
+                    || root != self.settings.root
+                    || self.story_studio.is_none()
+                {
+                    return Ok(false);
+                }
+                let id_map = match result {
+                    Ok(map) => map,
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Could not set cover photo: {err}"));
+                        return Ok(true);
+                    }
+                };
+                let Some(&asset_id) = id_map.get(&path) else {
+                    return Ok(false);
+                };
+                self.stories_canvas.asset_paths.insert(asset_id, path);
+                if let Some(studio) = self.story_studio.as_mut() {
+                    studio.set_cover_asset(Some(asset_id));
+                }
+                self.refresh_story_preview_and_save();
+                self.recompute_story_picker_candidates();
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryPickerPinResolved {
+                seq,
+                session_id,
+                root,
+                result,
+            } => {
+                if seq != self.story_pin_seq
+                    || session_id != self.story_preview_session
+                    || root != self.settings.root
+                    || self.story_studio.is_none()
+                {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(normalized) => {
+                        if let Some(studio) = self.story_studio.as_mut() {
+                            studio.pin_source_folder(normalized, None);
+                        }
+                        self.refresh_story_preview_and_save();
+                        self.sync_story_picker_sources_and_load()?;
+                        self.sync_stories_chrome()?;
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner = Some(err);
+                    }
+                }
+                Ok(true)
+            }
+            AppMessage::StoryPickerRedraw => {
+                self.paint_story_picker_drawer(sender)?;
+                Ok(false)
+            }
+            AppMessage::StoryPickerMouseDown(ev) => {
+                if ev.button != MouseButton::Left || self.story_studio.is_none() {
+                    return Ok(false);
+                }
+                if let Some(path) = self.story_picker.hit(ev.pos).cloned() {
+                    let now = Instant::now();
+                    let is_double =
+                        self.story_picker
+                            .last_click
+                            .as_ref()
+                            .is_some_and(|(prev_p, prev_t)| {
+                                prev_p == &path
+                                    && now.duration_since(*prev_t) <= Duration::from_millis(450)
+                            });
+                    self.story_picker.last_click = Some((path.clone(), now));
+                    if is_double {
+                        self.story_picker.last_click = None;
+                        self.add_paths_to_active_story(std::slice::from_ref(&path), false)?;
+                        return Ok(true);
+                    }
+                    if ev.modifiers.contains_primary() {
+                        if !self.story_picker.selected_paths.remove(&path) {
+                            self.story_picker.selected_paths.insert(path);
+                        }
+                    } else {
+                        self.story_picker.selected_paths.clear();
+                        self.story_picker.selected_paths.insert(path);
+                    }
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryPickerMouseWheel(ev) => {
+                if self.story_studio.is_none() {
+                    return Ok(false);
+                }
+                let delta_px = match ev.mode {
+                    WheelDeltaMode::Pixels => -ev.delta.y * GRID_WHEEL_PIXEL_SCALE,
+                    _ => -ev.delta.y * SCROLL_WHEEL_STEP,
+                };
+                let view_h = self
+                    .story_picker_canvas
+                    .size()
+                    .map(|s| s.height)
+                    .unwrap_or(300.0);
+                let max_scroll = (self.story_picker.total_height - view_h).max(0.0);
+                let next = (self.story_picker.scroll_y + delta_px).clamp(0.0, max_scroll);
+                if (next - self.story_picker.scroll_y).abs() > 0.5 {
+                    self.story_picker.scroll_y = next;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::FfmpegAvailabilityProbed(available) => {
+                self.ffmpeg_available = available;
+                if self.directory_view_mode == DirectoryViewMode::Stories {
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryMapProfileChanged => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    self.sync_story_block_inspector()?;
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                let idx = self.story_map_profile_combo.selection()?.unwrap_or(0);
+                let profile = stories::RouteProfile::ALL
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_default();
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.set_map_profile(&id, profile)
+                } else {
+                    false
+                };
+                if changed {
+                    let cancelled = self.cancel_in_flight_story_map_job();
+                    self.refresh_story_preview_and_save();
+                    if cancelled {
+                        self.sync_stories_chrome()?;
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryMapToggleAreaMode => {
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.toggle_map_area_mode(&id)
+                } else {
+                    false
+                };
+                if changed {
+                    self.cancel_in_flight_story_map_job();
+                    self.refresh_story_preview_and_save();
+                    self.sync_story_block_inspector()?;
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryMapComputeRoute => {
+                if self.story_map_job_cancel.is_some() {
+                    return Ok(false);
+                }
+                if self.commit_pending_story_textbox_edit()?.is_err() {
+                    return Ok(true);
+                }
+                let session_id = self.story_preview_session;
+                let Some((story_uuid, block_id, mode)) =
+                    self.story_studio.as_ref().and_then(|studio| {
+                        let block = studio.selected_block()?;
+                        if let StoryBlock::Map { id, mode, .. } = block {
+                            Some((studio.story.uuid.clone(), id.clone(), mode.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                else {
+                    return Ok(false);
+                };
+
+                let (needs_online, expected_labels, expect_area) = match &mode {
+                    stories::MapMode::RoadRoute { stops, .. } => {
+                        if stops.len() < 2 {
+                            self.stories_index.status_banner = Some(
+                                "Enter at least 2 destinations (one per line) to compute a road route."
+                                    .to_owned(),
+                            );
+                            return Ok(true);
+                        }
+                        let labels: Vec<String> = stops.iter().map(|s| s.label.clone()).collect();
+                        (true, labels, false)
+                    }
+                    stories::MapMode::AreaPins { pins, .. } => {
+                        if pins.is_empty() {
+                            self.stories_index.status_banner = Some(
+                                "Enter at least 1 place or \"lat, lon\" coordinate (one per line)."
+                                    .to_owned(),
+                            );
+                            return Ok(true);
+                        }
+                        let online = pins.iter().any(|p| {
+                            (p.lat.is_none() || p.lon.is_none())
+                                && stories::routing::parse_direct_lat_lon(&p.label).is_none()
+                        });
+                        let labels: Vec<String> = pins.iter().map(|p| p.label.clone()).collect();
+                        (online, labels, true)
+                    }
+                    stories::MapMode::GpxTrack { .. } => return Ok(false),
+                };
+
+                if needs_online
+                    && self.settings.online_map_permission == OnlineMapPermission::Unknown
+                {
+                    let init = OnlineMapConsentInit {
+                        owner: self.window.as_window(),
+                    };
+                    match OnlineMapConsentDialog::run_until_event(init).await? {
+                        OnlineMapConsentResult::Enabled => {
+                            self.settings.online_map_permission = OnlineMapPermission::Enabled;
+                            let _ = config::save(&self.settings_path, &self.settings);
+                        }
+                        OnlineMapConsentResult::Disabled => {
+                            self.settings.online_map_permission = OnlineMapPermission::Disabled;
+                            let _ = config::save(&self.settings_path, &self.settings);
+                        }
+                        OnlineMapConsentResult::Dismissed => {}
+                    }
+                    let target_still_valid = self.story_studio.as_ref().is_some_and(|s| {
+                        s.story.blocks.iter().any(|b| match b {
+                            StoryBlock::Map { id, mode: m, .. } if id == &block_id => match m {
+                                stories::MapMode::RoadRoute { stops, .. } => {
+                                    !expect_area
+                                        && stops.iter().map(|x| &x.label).eq(expected_labels.iter())
+                                }
+                                stories::MapMode::AreaPins { pins, .. } => {
+                                    expect_area
+                                        && pins.iter().map(|x| &x.label).eq(expected_labels.iter())
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        })
+                    });
+                    if self.story_preview_session != session_id
+                        || !target_still_valid
+                        || self.story_map_job_cancel.is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
+
+                let online_access =
+                    OnlineMapAccess::from_permission(self.settings.online_map_permission);
+                if needs_online && online_access.is_none() {
+                    self.stories_index.status_banner = Some(
+                        "Online maps are disabled — enable Online Maps to compute road routes, or import a local GPX file."
+                            .to_owned(),
+                    );
+                    return Ok(true);
+                }
+
+                self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+                let seq = self.story_map_job_seq;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.story_map_job_cancel = Some(Arc::clone(&cancel));
+                let work_id = self.work.start("Computing story map…");
+                self.stories_index.status_banner = Some("Computing story map…".to_owned());
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+
+                let root = self.settings.root.clone();
+                let map_cache_root = self.settings.cache_root.join("map");
+                let map_cache_bytes = self.settings.map_cache_bytes;
+                let routing_settings = self.stories_index.site_config.routing_settings.clone();
+                let broker = self.broker.clone();
+                let tx = self.async_bridge.sender();
+
+                spawn_blocking_msg(tx, move || {
+                    let result = match mode {
+                        stories::MapMode::RoadRoute { stops, profile } => {
+                            let Some(access) = online_access else {
+                                return AppMessage::StoryMapRouteFinished {
+                                    work_id,
+                                    seq,
+                                    session_id,
+                                    block_id,
+                                    expected_labels,
+                                    expect_area,
+                                    result: Err("online maps disabled".to_owned()),
+                                };
+                            };
+                            stories::routing::compute_and_cache_road_route(
+                                &root,
+                                &story_uuid,
+                                &block_id,
+                                stops,
+                                profile,
+                                &routing_settings,
+                                &map_cache_root,
+                                map_cache_bytes,
+                                access,
+                                &broker,
+                                &cancel,
+                            )
+                            .map(|out| {
+                                Box::new(StoryMapRoutePayload {
+                                    stops: out.stops,
+                                    area_view: None,
+                                    route: out.cached_route,
+                                    bounds: out.bounds,
+                                })
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                        }
+                        stories::MapMode::AreaPins { pins, .. } => {
+                            stories::routing::cache_area_pins_and_snapshot(
+                                &root,
+                                &story_uuid,
+                                &block_id,
+                                pins,
+                                &routing_settings,
+                                &map_cache_root,
+                                map_cache_bytes,
+                                online_access,
+                                &broker,
+                                &cancel,
+                            )
+                            .map(|out| {
+                                Box::new(StoryMapRoutePayload {
+                                    stops: out.pins,
+                                    area_view: Some((out.center_lat, out.center_lon, out.zoom)),
+                                    route: out.cached_route,
+                                    bounds: out.bounds,
+                                })
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                        }
+                        stories::MapMode::GpxTrack { .. } => {
+                            Err("GPX map cannot compute road route".to_owned())
+                        }
+                    };
+                    AppMessage::StoryMapRouteFinished {
+                        work_id,
+                        seq,
+                        session_id,
+                        block_id,
+                        expected_labels,
+                        expect_area,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::StoryMapImportGpx => {
+                if self.story_map_job_cancel.is_some() {
+                    return Ok(false);
+                }
+                let session_id = self.story_preview_session;
+                let Some((story_uuid, block_id)) = self.story_studio.as_ref().and_then(|studio| {
+                    let block = studio.selected_block()?;
+                    if let StoryBlock::Map { id, .. } = block {
+                        Some((studio.story.uuid.clone(), id.clone()))
+                    } else {
+                        None
+                    }
+                }) else {
+                    return Ok(false);
+                };
+
+                let Some(picked) = FileBox::new()
+                    .title("Import GPX Track")
+                    .add_filter(("GPX files", "*.gpx"))
+                    .add_filter(("All files", "*.*"))
+                    .open(&self.window)?
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let target_still_valid = self.story_studio.as_ref().is_some_and(|s| {
+                    s.story
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b, StoryBlock::Map { id, .. } if id == &block_id))
+                });
+                if self.story_preview_session != session_id
+                    || !target_still_valid
+                    || self.story_map_job_cancel.is_some()
+                {
+                    return Ok(false);
+                }
+                let gpx_path = PathBuf::from(picked);
+
+                self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+                let seq = self.story_map_job_seq;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.story_map_job_cancel = Some(Arc::clone(&cancel));
+                let work_id = self.work.start("Importing GPX track…");
+                self.stories_index.status_banner = Some("Importing GPX track…".to_owned());
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+
+                let root = self.settings.root.clone();
+                let map_cache_root = self.settings.cache_root.join("map");
+                let map_cache_bytes = self.settings.map_cache_bytes;
+                let online_access =
+                    OnlineMapAccess::from_permission(self.settings.online_map_permission);
+                let broker = self.broker.clone();
+                let tx = self.async_bridge.sender();
+
+                spawn_blocking_msg(tx, move || {
+                    let result = stories::routing::import_gpx_and_cache(
+                        &root,
+                        &story_uuid,
+                        &block_id,
+                        &gpx_path,
+                        &map_cache_root,
+                        map_cache_bytes,
+                        online_access,
+                        &broker,
+                        &cancel,
+                    )
+                    .map(|out| {
+                        Box::new(StoryMapGpxPayload {
+                            relative_path: out.gpx_relative_path,
+                            label: out.label,
+                            route: out.cached_route,
+                            bounds: out.bounds,
+                        })
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryMapGpxFinished {
+                        work_id,
+                        seq,
+                        session_id,
+                        block_id,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::StoryMapSeedFromPhotos => {
+                if self.story_map_job_cancel.is_some() {
+                    return Ok(false);
+                }
+                let session_id = self.story_preview_session;
+                let Some((block_id, paths)) = self.story_studio.as_ref().and_then(|studio| {
+                    let block = studio.selected_block()?;
+                    if let StoryBlock::Map { id, .. } = block {
+                        let asset_ids = studio.section_photo_asset_ids(id);
+                        let paths: Vec<PathBuf> = asset_ids
+                            .into_iter()
+                            .filter_map(|aid| self.stories_canvas.asset_paths.get(&aid).cloned())
+                            .collect();
+                        Some((id.clone(), paths))
+                    } else {
+                        None
+                    }
+                }) else {
+                    return Ok(false);
+                };
+                if paths.is_empty() {
+                    self.stories_index.status_banner =
+                        Some("No photos in this story section to seed GPS stops from.".to_owned());
+                    return Ok(true);
+                }
+
+                self.story_map_job_seq = self.story_map_job_seq.wrapping_add(1);
+                let seq = self.story_map_job_seq;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.story_map_job_cancel = Some(Arc::clone(&cancel));
+                let work_id = self.work.start("Reading photo GPS…");
+                self.stories_index.status_banner =
+                    Some("Reading GPS coordinates from section photos…".to_owned());
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+
+                let broker = self.broker.clone();
+                let tx = self.async_bridge.sender();
+                spawn_blocking_msg(tx, move || {
+                    let _task = broker.track_task(
+                        TrackedTaskKind::StoryBuild,
+                        "Seeding map stops from photo GPS",
+                        TaskPriority::Visible,
+                        TrackedTaskStatus::Running,
+                        Some(Arc::clone(&cancel)),
+                    );
+                    let result = stories::draft::extract_gps_stops_from_paths_cancellable(
+                        &paths, 2.0, 10, &broker, &cancel,
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryMapSeedFinished {
+                        work_id,
+                        seq,
+                        session_id,
+                        block_id,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::StoryMapRouteFinished {
+                work_id,
+                seq,
+                session_id,
+                block_id,
+                expected_labels,
+                expect_area,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_map_job_seq {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_map_job_cancel = None;
+                let target_matches = session_id == self.story_preview_session
+                    && self.story_studio.as_ref().is_some_and(|s| {
+                        s.story.blocks.iter().any(|b| match b {
+                            StoryBlock::Map { id, mode, .. } if id == &block_id => match mode {
+                                stories::MapMode::RoadRoute { stops, .. } => {
+                                    !expect_area
+                                        && stops.iter().map(|x| &x.label).eq(expected_labels.iter())
+                                }
+                                stories::MapMode::AreaPins { pins, .. } => {
+                                    expect_area
+                                        && pins.iter().map(|x| &x.label).eq(expected_labels.iter())
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        })
+                    });
+                if !target_matches {
+                    if self.stories_index.status_banner.as_deref() == Some("Computing story map…")
+                    {
+                        self.stories_index.status_banner = None;
+                    }
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                match result {
+                    Ok(payload) => {
+                        let StoryMapRoutePayload {
+                            stops,
+                            area_view,
+                            route,
+                            bounds,
+                        } = *payload;
+                        let km = route.distance_meters / 1000.0;
+                        if let Some(studio) = self.story_studio.as_mut()
+                            && studio
+                                .set_map_route_result(&block_id, stops, route, bounds, area_view)
+                        {
+                            self.refresh_story_preview_and_save();
+                            if self.stories_index.status_banner.is_none() {
+                                self.stories_index.status_banner = Some(if area_view.is_some() {
+                                    "Area map snapshot updated".to_owned()
+                                } else {
+                                    format!("Route computed and cached ({km:.1} km)")
+                                });
+                            }
+                            if self
+                                .story_studio
+                                .as_ref()
+                                .and_then(|s| s.selected_block_id.as_deref())
+                                == Some(block_id.as_str())
+                            {
+                                self.sync_story_block_inspector()?;
+                            }
+                        } else if self.stories_index.status_banner.as_deref()
+                            == Some("Computing story map…")
+                        {
+                            self.stories_index.status_banner = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner = Some(format!("Map failed: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryMapGpxFinished {
+                work_id,
+                seq,
+                session_id,
+                block_id,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_map_job_seq {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_map_job_cancel = None;
+                let target_matches = session_id == self.story_preview_session
+                    && self.story_studio.as_ref().is_some_and(|s| {
+                        s.story
+                            .blocks
+                            .iter()
+                            .any(|b| matches!(b, StoryBlock::Map { id, .. } if id == &block_id))
+                    });
+                if !target_matches {
+                    if self.stories_index.status_banner.as_deref() == Some("Importing GPX track…")
+                    {
+                        self.stories_index.status_banner = None;
+                    }
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                match result {
+                    Ok(payload) => {
+                        let StoryMapGpxPayload {
+                            relative_path: rel,
+                            label,
+                            route,
+                            bounds,
+                        } = *payload;
+                        let km = route.distance_meters / 1000.0;
+                        if let Some(studio) = self.story_studio.as_mut()
+                            && studio.set_map_gpx(&block_id, rel, label, route, bounds)
+                        {
+                            self.refresh_story_preview_and_save();
+                            if self.stories_index.status_banner.is_none() {
+                                self.stories_index.status_banner =
+                                    Some(format!("Imported GPX track ({km:.1} km)"));
+                            }
+                            if self
+                                .story_studio
+                                .as_ref()
+                                .and_then(|s| s.selected_block_id.as_deref())
+                                == Some(block_id.as_str())
+                            {
+                                self.sync_story_block_inspector()?;
+                            }
+                        } else if self.stories_index.status_banner.as_deref()
+                            == Some("Importing GPX track…")
+                        {
+                            self.stories_index.status_banner = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("GPX import failed: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryMapSeedFinished {
+                work_id,
+                seq,
+                session_id,
+                block_id,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_map_job_seq {
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_map_job_cancel = None;
+                let target_matches = session_id == self.story_preview_session
+                    && self.story_studio.as_ref().is_some_and(|s| {
+                        s.story.blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                StoryBlock::Map {
+                                    id,
+                                    mode: stories::MapMode::RoadRoute { .. }
+                                        | stories::MapMode::AreaPins { .. },
+                                    ..
+                                } if id == &block_id
+                            )
+                        })
+                    });
+                if !target_matches {
+                    if self.stories_index.status_banner.as_deref()
+                        == Some("Reading GPS coordinates from section photos…")
+                    {
+                        self.stories_index.status_banner = None;
+                    }
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                match result {
+                    Ok(stops) if stops.is_empty() => {
+                        self.stories_index.status_banner =
+                            Some("No GPS coordinates found in section photos.".to_owned());
+                    }
+                    Ok(stops) => {
+                        let count = stops.len();
+                        let changed = if let Some(studio) = self.story_studio.as_mut() {
+                            let profile = studio
+                                .story
+                                .blocks
+                                .iter()
+                                .find(|b| b.id() == block_id)
+                                .and_then(|b| match b {
+                                    StoryBlock::Map {
+                                        mode: stories::MapMode::RoadRoute { profile, .. },
+                                        ..
+                                    } => Some(*profile),
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            studio.update_map_stops(&block_id, stops, profile)
+                        } else {
+                            false
+                        };
+                        if changed {
+                            self.refresh_story_preview_and_save();
+                            if self.stories_index.status_banner.is_none() {
+                                self.stories_index.status_banner = Some(format!(
+                                    "Seeded {count} GPS stops from section photos — click Compute Route or Render Map."
+                                ));
+                            }
+                            if self
+                                .story_studio
+                                .as_ref()
+                                .and_then(|s| s.selected_block_id.as_deref())
+                                == Some(block_id.as_str())
+                            {
+                                self.sync_story_block_inspector()?;
+                            }
+                        } else if self.stories_index.status_banner.as_deref()
+                            == Some("Reading GPS coordinates from section photos…")
+                        {
+                            self.stories_index.status_banner =
+                                Some("GPS stops already match section photos.".to_owned());
+                        }
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner = Some(format!("GPS seed stopped: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryVideoPickLocal => {
+                if self.story_video_job_cancel.is_some() {
+                    return Ok(false);
+                }
+                let session_id = self.story_preview_session;
+                let Some((story_uuid, block_id)) = self.story_studio.as_ref().and_then(|studio| {
+                    let block = studio.selected_block()?;
+                    if let StoryBlock::Video { id, .. } = block {
+                        Some((studio.story.uuid.clone(), id.clone()))
+                    } else {
+                        None
+                    }
+                }) else {
+                    return Ok(false);
+                };
+
+                let Some(picked) = FileBox::new()
+                    .title("Attach Local Video")
+                    .add_filter(("Video files", "*.mp4;*.mov;*.m4v;*.webm;*.ogv"))
+                    .add_filter(("All files", "*.*"))
+                    .open(&self.window)?
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                let target_still_valid = self.story_studio.as_ref().is_some_and(|s| {
+                    s.story
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b, StoryBlock::Video { id, .. } if id == &block_id))
+                });
+                if self.story_preview_session != session_id
+                    || !target_still_valid
+                    || self.story_video_job_cancel.is_some()
+                {
+                    return Ok(false);
+                }
+                let source_path = PathBuf::from(picked);
+
+                self.story_video_job_seq = self.story_video_job_seq.wrapping_add(1);
+                let seq = self.story_video_job_seq;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.story_video_job_cancel = Some(Arc::clone(&cancel));
+                let work_id = self.work.start("Attaching video…");
+                self.stories_index.status_banner = Some("Copying video into story…".to_owned());
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+
+                let root = self.settings.root.clone();
+                let broker = self.broker.clone();
+                let tx = self.async_bridge.sender();
+
+                spawn_blocking_msg(tx, move || {
+                    let result = (|| -> anyhow::Result<(String, Option<f32>)> {
+                        let _task = broker.track_task(
+                            TrackedTaskKind::StoryBuild,
+                            "Attaching local video to story",
+                            TaskPriority::Visible,
+                            TrackedTaskStatus::Running,
+                            Some(Arc::clone(&cancel)),
+                        );
+                        let ext = source_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase)
+                            .unwrap_or_default();
+                        if !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "ogv") {
+                            anyhow::bail!(
+                                "unsupported video extension \".{ext}\" (expected mp4, mov, m4v, webm, or ogv)"
+                            );
+                        }
+                        let raw_stem = source_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("video");
+                        let safe_stem: String = raw_stem
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c.to_ascii_lowercase()
+                                } else {
+                                    '-'
+                                }
+                            })
+                            .take(40)
+                            .collect();
+                        let safe_stem = safe_stem.trim_matches('-');
+                        let safe_stem = if safe_stem.is_empty() {
+                            "video"
+                        } else {
+                            safe_stem
+                        };
+                        let unique_id = stories::new_stable_id();
+                        let short_id: String = unique_id.chars().take(8).collect();
+                        let rel_path = format!("videos/{safe_stem}-{short_id}.{ext}");
+                        let attach_dir = stories::story_attachments_dir(&root, &story_uuid)?;
+                        let dest = attach_dir.join(&rel_path);
+                        {
+                            let Some(_io) =
+                                broker.acquire(ResourceKind::DiskIo, TaskPriority::Visible, &cancel)
+                            else {
+                                anyhow::bail!("video attach cancelled");
+                            };
+                            stories::media::copy_atomic(&source_path, &dest, &cancel)?;
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            let _ = std::fs::remove_file(&dest);
+                            anyhow::bail!("video attach cancelled");
+                        }
+                        let aspect_ratio =
+                            stories::media::probe_video_dimensions_cancellable(&dest, &cancel)
+                                .map(|(w, h)| w as f32 / h as f32)
+                                .filter(|r| r.is_finite() && (0.05..=20.0).contains(r));
+                        if cancel.load(Ordering::Acquire) {
+                            let _ = std::fs::remove_file(&dest);
+                            anyhow::bail!("video attach cancelled");
+                        }
+                        Ok((rel_path, aspect_ratio))
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    AppMessage::StoryVideoAttachFinished {
+                        work_id,
+                        seq,
+                        session_id,
+                        root,
+                        story_uuid,
+                        block_id,
+                        result,
+                    }
+                });
+                Ok(true)
+            }
+            AppMessage::StoryVideoUseExternal => {
+                if self.story_video_job_cancel.is_some() {
+                    return Ok(false);
+                }
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.set_external_video(
+                        &id,
+                        String::new(),
+                        stories::ExternalVideoProvider::YouTube,
+                        String::new(),
+                        Some(16.0 / 9.0),
+                    )
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_story_preview_and_save();
+                    self.sync_story_block_inspector()?;
+                    self.sync_stories_chrome()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::StoryVideoAttachFinished {
+                work_id,
+                seq,
+                session_id,
+                root,
+                story_uuid,
+                block_id,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if seq != self.story_video_job_seq {
+                    if let Ok((rel_path, _)) = result {
+                        self.cleanup_orphaned_story_files(root, story_uuid, vec![rel_path]);
+                    }
+                    self.update_header()?;
+                    return Ok(false);
+                }
+                self.story_video_job_cancel = None;
+                let target_matches = session_id == self.story_preview_session
+                    && self.story_studio.as_ref().is_some_and(|s| {
+                        s.story
+                            .blocks
+                            .iter()
+                            .any(|b| matches!(b, StoryBlock::Video { id, .. } if id == &block_id))
+                    });
+                if !target_matches {
+                    if let Ok((rel_path, _)) = result {
+                        self.cleanup_orphaned_story_files(root, story_uuid, vec![rel_path]);
+                    }
+                    if self.stories_index.status_banner.as_deref()
+                        == Some("Copying video into story…")
+                    {
+                        self.stories_index.status_banner = None;
+                    }
+                    self.sync_stories_chrome()?;
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                match result {
+                    Ok((rel_path, aspect_ratio)) => {
+                        if let Some(studio) = self.story_studio.as_mut()
+                            && studio.set_local_video(
+                                &block_id,
+                                rel_path.clone(),
+                                false,
+                                aspect_ratio,
+                            )
+                        {
+                            self.refresh_story_preview_and_save();
+                            if self.stories_index.status_banner.is_none() {
+                                self.stories_index.status_banner =
+                                    Some(format!("Attached local video ({rel_path})"));
+                            }
+                            if self
+                                .story_studio
+                                .as_ref()
+                                .and_then(|s| s.selected_block_id.as_deref())
+                                == Some(block_id.as_str())
+                            {
+                                self.sync_story_block_inspector()?;
+                            }
+                        } else if self.stories_index.status_banner.as_deref()
+                            == Some("Copying video into story…")
+                        {
+                            self.stories_index.status_banner = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.stories_index.status_banner =
+                            Some(format!("Video attach failed: {err}"));
+                    }
+                }
+                self.sync_stories_chrome()?;
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::StoryVideoTranscodeToggled => {
+                let checked =
+                    self.story_video_transcode_check.is_checked()? && self.ffmpeg_available;
+                let changed = if let Some(studio) = self.story_studio.as_mut()
+                    && let Some(id) = studio.selected_block_id.clone()
+                {
+                    studio.set_local_video_transcode(&id, checked)
+                } else {
+                    false
+                };
+                if changed {
+                    self.refresh_story_preview_and_save();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -8803,13 +14672,15 @@ impl Component for AppWindow {
                     .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
                     .finish();
             }
-            right_actions
-                .push(&mut self.developed_btn)
-                .width(82.0)
-                .height(24.0)
-                .valign(VAlign::Center)
-                .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
-                .finish();
+            if self.developed_btn.is_visible()? {
+                right_actions
+                    .push(&mut self.developed_btn)
+                    .width(82.0)
+                    .height(24.0)
+                    .valign(VAlign::Center)
+                    .margin(ui::margin_ltrb(0.0, 0.0, 10.0, 0.0))
+                    .finish();
+            }
 
             layout! {
                 Grid::from_str("1*,auto", "32").unwrap(),
@@ -8850,8 +14721,10 @@ impl Component for AppWindow {
         }
 
         // Layout inside splitter panes
+        let in_stories_now = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_studio_now = in_stories_now && self.story_studio.is_some();
         let left_size = self.splitter.first_size()?;
-        if !in_import {
+        if !in_import && !in_studio_now {
             // Position the left-pane tree toolbar directly inside
             // [8, left_size.width - 6] so native Edit preferred-width hints and
             // narrow windows can never push controls into the right-pane header.
@@ -8895,6 +14768,28 @@ impl Component for AppWindow {
                 self.import_browse_btn => { column: 0, row: 3, height: 28.0, halign: HAlign::Stretch, margin: ui::margin_ltrb(8.0, 0.0, 8.0, 8.0) },
             };
             sources_rail.set_rect(Rect::new(Point::zero(), left_size))?;
+        } else if in_studio_now {
+            let mut picker_hdr = layout! {
+                Grid::from_str("1*,auto,auto", "26").unwrap(),
+                self.story_picker_heading => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(2.0, 0.0, 4.0, 0.0) },
+                self.story_picker_pin_btn => { column: 1, row: 0, width: 58.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 4.0, 0.0) },
+                self.story_picker_unpin_btn => { column: 2, row: 0, width: 52.0, height: 24.0, valign: VAlign::Center },
+            };
+            let mut picker_actions = layout! {
+                Grid::from_str("1*,1*", "26").unwrap(),
+                self.story_picker_add_btn => { column: 0, row: 0, height: 24.0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 4.0, 0.0) },
+                self.story_picker_cover_btn => { column: 1, row: 0, height: 24.0, halign: HAlign::Stretch, valign: VAlign::Center },
+            };
+            let mut picker_rail = layout! {
+                Grid::from_str("1*", "34,28,28,24,32,1*").unwrap(),
+                picker_hdr => { column: 0, row: 0, margin: ui::margin_ltrb(8.0, 6.0, 8.0, 2.0) },
+                self.story_picker_source_combo => { column: 0, row: 1, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(8.0, 2.0, 8.0, 2.0) },
+                self.story_picker_sel_combo => { column: 0, row: 2, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(8.0, 2.0, 8.0, 2.0) },
+                self.story_picker_unused_check => { column: 0, row: 3, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(8.0, 0.0, 8.0, 2.0) },
+                picker_actions => { column: 0, row: 4, margin: ui::margin_ltrb(8.0, 2.0, 8.0, 4.0) },
+                self.story_picker_canvas => { column: 0, row: 5, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(4.0, 0.0, 4.0, 4.0) },
+            };
+            picker_rail.set_rect(Rect::new(Point::zero(), left_size))?;
         } else {
             self.album_tree.set_loc(Point::zero())?;
             self.album_tree.set_size(left_size)?;
@@ -8916,13 +14811,18 @@ impl Component for AppWindow {
             Size::new(header_w, header_h),
         ))?;
 
+        let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_story_studio = in_stories && self.story_studio.is_some();
+
         // C4 invariant: Develop Inspector lives strictly inside `splitter.second()`
-        // below the full-width HeaderBar.
-        let inspector_w = if !in_import && self.show_develop_inspector && right_size.width > 420.0 {
-            DEVELOP_INSPECTOR_WIDTH
-        } else {
-            0.0
-        };
+        // below the full-width HeaderBar, and never appears in Import or Stories mode.
+        let inspector_w =
+            if !in_import && !in_stories && self.show_develop_inspector && right_size.width > 420.0
+            {
+                DEVELOP_INSPECTOR_WIDTH
+            } else {
+                0.0
+            };
         let import_inspector_w = if in_import && right_size.width > 520.0 {
             IMPORT_INSPECTOR_WIDTH
         } else {
@@ -8939,11 +14839,28 @@ impl Component for AppWindow {
         let banner_h: f64 = if has_banner { 34.0 } else { 0.0 };
         let content_top = banner_h;
         let in_scanner = in_import && self.import_state.is_scanner_active();
+        let studio_preview_only = self
+            .story_studio
+            .as_ref()
+            .is_some_and(|s| s.view_mode == StudioViewMode::Preview);
+        let has_story_context_row = in_story_studio
+            && !studio_preview_only
+            && (self.story_group_layout_combo.is_visible()?
+                || self.story_map_area_btn.is_visible()?
+                || self.story_video_local_btn.is_visible()?);
         let sel_bar_h = if in_scanner {
             38.0
         } else if in_import {
             70.0
-        } else if show_sel_bar || show_people {
+        } else if in_story_studio {
+            if studio_preview_only {
+                36.0
+            } else if has_story_context_row {
+                104.0
+            } else {
+                72.0
+            }
+        } else if in_stories || show_sel_bar || show_people {
             38.0
         } else {
             0.0
@@ -9144,7 +15061,10 @@ impl Component for AppWindow {
         }
 
         let canvas_y = content_top + sel_bar_h;
-        let progress_h = if in_import && self.import_state.importing {
+        let import_progress_active = in_import && self.import_state.importing;
+        let story_progress_active = !import_progress_active
+            && (self.stories_index.build_in_progress || self.story_draft_cancel.is_some());
+        let progress_h = if import_progress_active || story_progress_active {
             24.0
         } else {
             0.0
@@ -9225,14 +15145,297 @@ impl Component for AppWindow {
         };
         let canvas_w = (content_w - scrollbar_w).max(0.0);
 
-        self.workspace_canvas.set_loc(Point::new(0.0, canvas_y))?;
-        self.workspace_canvas
-            .set_size(Size::new(canvas_w, canvas_h))?;
+        if in_stories && !in_story_studio {
+            let idx_scale = ((main_w - 24.0) / 604.0).clamp(0.74, 1.0);
+            let mut idx_bar = StackPanel::new(Orient::Horizontal);
+            idx_bar
+                .push(&mut self.stories_new_btn)
+                .width((104.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(10.0, 4.0, 6.0, 4.0))
+                .finish();
+            idx_bar
+                .push(&mut self.stories_draft_btn)
+                .width((96.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            idx_bar
+                .push(&mut self.stories_open_btn)
+                .width((68.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            idx_bar
+                .push(&mut self.stories_delete_btn)
+                .width((68.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 10.0, 4.0))
+                .finish();
+            idx_bar
+                .push(&mut self.stories_site_settings_btn)
+                .width((108.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            idx_bar
+                .push(&mut self.stories_build_btn)
+                .width((104.0 * idx_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 10.0, 4.0))
+                .finish();
+            idx_bar.set_rect(Rect::new(
+                Point::new(0.0, content_top),
+                Size::new(main_w, sel_bar_h),
+            ))?;
+            self.workspace_canvas.set_loc(Point::new(0.0, canvas_y))?;
+            self.workspace_canvas
+                .set_size(Size::new(canvas_w, canvas_h))?;
+        } else if in_story_studio {
+            // Row 1 (36px): Studio navigation, view mode, theme, preview & build controls
+            let r1_scale = ((main_w - 62.0).max(160.0) / 720.0).min(1.0);
+            let mut row1 = StackPanel::new(Orient::Horizontal);
+            row1.push(&mut self.story_back_btn)
+                .width((86.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(10.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_meta_btn)
+                .width((76.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_view_combo)
+                .width((82.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_theme_combo)
+                .width((96.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_viewport_btn)
+                .width((106.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_browser_btn)
+                .width((76.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.story_raw_export_btn)
+                .width((94.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 6.0, 4.0))
+                .finish();
+            row1.push(&mut self.stories_build_btn)
+                .width((104.0 * r1_scale).floor())
+                .height(26.0)
+                .valign(VAlign::Center)
+                .margin(ui::margin_ltrb(0.0, 4.0, 10.0, 4.0))
+                .finish();
+            row1.set_rect(Rect::new(
+                Point::new(0.0, content_top),
+                Size::new(main_w, 36.0),
+            ))?;
+
+            // Row 2 (36px): Block insertion & manipulation bar
+            let r2_scale = ((main_w - 56.0) / 456.0).clamp(0.75, 1.0);
+            let mut row2 = StackPanel::new(Orient::Horizontal);
+            for (btn, w) in [
+                (&mut self.story_add_heading_btn, 56.0),
+                (&mut self.story_add_text_btn, 62.0),
+                (&mut self.story_add_photos_btn, 76.0),
+                (&mut self.story_add_map_btn, 60.0),
+                (&mut self.story_add_video_btn, 68.0),
+                (&mut self.story_block_up_btn, 32.0),
+                (&mut self.story_block_down_btn, 32.0),
+                (&mut self.story_block_delete_btn, 64.0),
+            ] {
+                row2.push(btn)
+                    .width((w * r2_scale).floor())
+                    .height(24.0)
+                    .valign(VAlign::Center)
+                    .margin(ui::margin_ltrb(6.0, 4.0, 0.0, 4.0))
+                    .finish();
+            }
+            row2.set_rect(Rect::new(
+                Point::new(0.0, content_top + 36.0),
+                Size::new(main_w, 36.0),
+            ))?;
+
+            // Row 3 (32px, contextual): Selected block inspector actions (never overflows Row 2)
+            if has_story_context_row {
+                let r3_scale = ((main_w - 48.0) / 470.0).clamp(0.74, 1.0);
+                let mut row3 = StackPanel::new(Orient::Horizontal);
+                if self.story_group_layout_combo.is_visible()? {
+                    row3.push(&mut self.story_group_layout_combo)
+                        .width((124.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(8.0, 3.0, 6.0, 3.0))
+                        .finish();
+                }
+                if self.story_group_balance_btn.is_visible()? {
+                    row3.push(&mut self.story_group_balance_btn)
+                        .width((96.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(0.0, 3.0, 6.0, 3.0))
+                        .finish();
+                }
+                if self.story_map_profile_combo.is_visible()? {
+                    row3.push(&mut self.story_map_profile_combo)
+                        .width((138.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(8.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_map_compute_btn.is_visible()? {
+                    row3.push(&mut self.story_map_compute_btn)
+                        .width((104.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(6.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_map_gpx_btn.is_visible()? {
+                    row3.push(&mut self.story_map_gpx_btn)
+                        .width((54.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(6.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_map_seed_btn.is_visible()? {
+                    row3.push(&mut self.story_map_seed_btn)
+                        .width((72.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(6.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_map_area_btn.is_visible()? {
+                    row3.push(&mut self.story_map_area_btn)
+                        .width((86.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(6.0, 3.0, 6.0, 3.0))
+                        .finish();
+                }
+                if self.story_video_local_btn.is_visible()? {
+                    row3.push(&mut self.story_video_local_btn)
+                        .width((96.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(8.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_video_external_btn.is_visible()? {
+                    row3.push(&mut self.story_video_external_btn)
+                        .width((108.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(6.0, 3.0, 0.0, 3.0))
+                        .finish();
+                }
+                if self.story_video_transcode_check.is_visible()? {
+                    row3.push(&mut self.story_video_transcode_check)
+                        .width((176.0 * r3_scale).floor())
+                        .height(24.0)
+                        .valign(VAlign::Center)
+                        .margin(ui::margin_ltrb(8.0, 3.0, 6.0, 3.0))
+                        .finish();
+                }
+                row3.set_rect(Rect::new(
+                    Point::new(0.0, content_top + 72.0),
+                    Size::new(main_w, 32.0),
+                ))?;
+            }
+
+            let (view_mode, viewport) = self
+                .story_studio
+                .as_ref()
+                .map(|s| (s.view_mode, s.viewport))
+                .unwrap_or((StudioViewMode::Split, PreviewViewport::Desktop));
+            let (editor_w, preview_x, preview_w) = match view_mode {
+                StudioViewMode::Edit => (canvas_w, canvas_w, 0.0),
+                StudioViewMode::Preview => (0.0, 0.0, canvas_w),
+                StudioViewMode::Split => {
+                    let half = (canvas_w * 0.5).floor();
+                    (half, half, (canvas_w - half).max(0.0))
+                }
+            };
+
+            let textbox_h = if self.story_block_textbox.is_visible()? && editor_w > 0.0 {
+                120.0_f64.min(canvas_h)
+            } else {
+                0.0
+            };
+            let ed_canvas_h = (canvas_h - textbox_h).max(0.0);
+            self.workspace_canvas.set_loc(Point::new(0.0, canvas_y))?;
+            self.workspace_canvas
+                .set_size(Size::new(editor_w, ed_canvas_h))?;
+            if textbox_h > 0.0 {
+                let tb_y = canvas_y + ed_canvas_h + 4.0;
+                let apply_w = (editor_w * 0.35)
+                    .clamp(56.0, 104.0)
+                    .min((editor_w - 16.0).max(0.0));
+                let tb_w = (editor_w - apply_w - 22.0).max(0.0);
+                let apply_x = (8.0 + tb_w + 6.0).min((editor_w - apply_w - 8.0).max(8.0));
+                self.story_block_textbox.set_loc(Point::new(8.0, tb_y))?;
+                self.story_block_textbox
+                    .set_size(Size::new(tb_w, (textbox_h - 8.0).max(0.0)))?;
+                self.story_block_apply_btn
+                    .set_loc(Point::new(apply_x, tb_y))?;
+                self.story_block_apply_btn
+                    .set_size(Size::new(apply_w, 28.0))?;
+            }
+
+            if preview_w > 0.0 {
+                let (wv_x, wv_w) = if viewport == PreviewViewport::Mobile && preview_w > 410.0 {
+                    let w = 390.0;
+                    (preview_x + ((preview_w - w) * 0.5).floor(), w)
+                } else {
+                    (preview_x, preview_w)
+                };
+                self.story_webview.set_loc(Point::new(wv_x, canvas_y))?;
+                self.story_webview.set_size(Size::new(wv_w, canvas_h))?;
+            }
+        } else {
+            self.workspace_canvas.set_loc(Point::new(0.0, canvas_y))?;
+            self.workspace_canvas
+                .set_size(Size::new(canvas_w, canvas_h))?;
+        }
         if progress_h > 0.0 {
-            self.import_progress
-                .set_loc(Point::new(8.0, canvas_y + canvas_h + 2.0))?;
-            self.import_progress
-                .set_size(Size::new((main_w - 16.0).max(40.0), 18.0))?;
+            if import_progress_active {
+                self.import_progress
+                    .set_loc(Point::new(8.0, canvas_y + canvas_h + 2.0))?;
+                self.import_progress
+                    .set_size(Size::new((main_w - 16.0).max(40.0), 18.0))?;
+            }
+            if story_progress_active {
+                self.story_progress
+                    .set_loc(Point::new(8.0, canvas_y + canvas_h + 2.0))?;
+                self.story_progress
+                    .set_size(Size::new((main_w - 16.0).max(40.0), 18.0))?;
+            }
         }
         if scrollbar_w > 0.0 {
             self.grid_scrollbar
@@ -9265,6 +15468,7 @@ impl Component for AppWindow {
         }
 
         self.paint_workspace_canvas(sender)?;
+        self.paint_story_picker_drawer(sender)?;
         self.paint_map_card_canvas(sender)?;
 
         // Paint the floating Activity popup AFTER the workspace canvas so on
@@ -10789,6 +16993,655 @@ mod stub_tests {
             pump_briefly::<AppWindow>(&mut stream).await;
             assert_eq!(test_driver::widget_rect(banner_btn), Some(btn_rect_before));
             assert_eq!(test_driver::widget_rect(banner_lbl), Some(lbl_rect_before));
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_stories_index_studio_blocks_and_webview_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        write_tiny_png(&root.path().join("alpine.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-stories-stage3-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            // 1. Switch to Stories mode via the top-bar segmented mode switcher.
+            let stories_btn = test_driver::find_widget(WidgetKind::ToggleButton, "Stories")
+                .expect("Stories mode toggle");
+            assert!(test_driver::click_button(stories_btn));
+            let in_index =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ New Story")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Site Settings…")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Build Site")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(
+                in_index,
+                "Stories Index toolbar controls must become visible"
+            );
+
+            // 2. Click "+ New Story" to create a story and enter Story Studio.
+            let new_story_btn =
+                test_driver::find_widget(WidgetKind::Button, "+ New Story").unwrap();
+            assert!(test_driver::click_button(new_story_btn));
+            let in_studio =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "← Stories")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "+ H2")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "+ Photos")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Raw Export…")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(
+                in_studio,
+                "Story Studio toolbar controls must become visible"
+            );
+
+            // Default view mode is Split: both editor controls and WebView are visible.
+            let webviews = test_driver::find_widgets_by_kind(WidgetKind::WebView);
+            assert_eq!(webviews.len(), 1, "Story Studio should host one WebView");
+            assert_eq!(test_driver::widget_visible(webviews[0]), Some(true));
+
+            // 2b. Toggle viewport button (Desktop -> Mobile (390px)) to verify
+            //     AppWindow::update_children() wires ToggleButton events!
+            let viewport_btn = test_driver::find_widget(WidgetKind::ToggleButton, "Desktop")
+                .expect("Desktop viewport toggle");
+            assert!(test_driver::click_button(viewport_btn));
+            let toggled_mobile =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_text(viewport_btn).as_deref() == Some("Mobile (390px)")
+                })
+                .await;
+            assert!(
+                toggled_mobile,
+                "Viewport toggle must switch from Desktop to Mobile (390px)"
+            );
+
+            // 3. Add a Section Heading, a Text block, and a Photo Group block.
+            for label in ["+ H2", "+ Text", "+ Photos"] {
+                let btn = test_driver::find_widget(WidgetKind::Button, label).unwrap();
+                assert!(test_driver::click_button(btn));
+                pump_briefly::<AppWindow>(&mut stream).await;
+            }
+
+            // 3b. Switch view mode ComboBox (Edit / Split / Preview) to Edit -> WebView hides,
+            //     then Preview -> editor hides & WebView shows, then back to Split.
+            let combos = test_driver::find_widgets_by_kind(WidgetKind::ComboBox);
+            let view_combo = combos
+                .iter()
+                .copied()
+                .find(|&id| {
+                    test_driver::widget_visible(id) == Some(true)
+                        && test_driver::widget_text(id).as_deref() == Some("Split")
+                })
+                .expect("visible Split view mode ComboBox");
+            assert!(test_driver::select_combo_item(view_combo, 0)); // Edit
+            let edit_hides_wv =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_visible(webviews[0]) == Some(false)
+                })
+                .await;
+            assert!(edit_hides_wv, "Edit view mode must hide story_webview");
+            assert!(test_driver::select_combo_item(view_combo, 2)); // Preview
+            let preview_hides_ed =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_visible(webviews[0]) == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "+ H2")
+                            .and_then(test_driver::widget_visible)
+                            == Some(false)
+                })
+                .await;
+            assert!(
+                preview_hides_ed,
+                "Preview view mode must show story_webview and hide block toolbar"
+            );
+            assert!(test_driver::select_combo_item(view_combo, 1)); // Split
+            let back_to_split =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_visible(webviews[0]) == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "+ H2")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(back_to_split, "Split view mode must restore both panes");
+
+            // Verify persisted story in catalog has at least those 3 added blocks.
+            let summaries = rekesz::catalog::stories::list_story_summaries(root.path()).unwrap();
+            assert_eq!(summaries.len(), 1, "one story must be persisted");
+            let loaded = rekesz::catalog::stories::load_story(root.path(), summaries[0].id)
+                .unwrap()
+                .expect("story loadable");
+            assert!(
+                loaded.blocks.len() >= 3,
+                "expected >= 3 blocks after clicking + H2, + Text, + Photos; got {}",
+                loaded.blocks.len()
+            );
+
+            // 4. Entering Import mode from Story Studio must cleanly close Studio & hide WebView (P0-4).
+            let import_item = test_driver::find_menu_item_by_text("Import Photos…")
+                .expect("Import Photos menu item");
+            assert!(test_driver::trigger_menu_item(import_item));
+            let import_hides_studio =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "← Back to library")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::widget_visible(webviews[0]) == Some(false)
+                        && test_driver::find_widget(WidgetKind::Button, "← Stories")
+                            .and_then(test_driver::widget_visible)
+                            == Some(false)
+                })
+                .await;
+            assert!(
+                import_hides_studio,
+                "Import mode from Story Studio must close Studio and hide WebView"
+            );
+
+            // Exit Import -> return to Stories Index -> verify Studio & WebView stay hidden.
+            let back_lib =
+                test_driver::find_widget(WidgetKind::Button, "← Back to library").unwrap();
+            assert!(test_driver::click_button(back_lib));
+            let back_to_grid =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::widget_visible(webviews[0]) == Some(false)
+                        && test_driver::widget_visible(back_lib) == Some(false)
+                })
+                .await;
+            assert!(
+                back_to_grid,
+                "Exiting Import must keep WebView and Studio chrome hidden"
+            );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_stage4_story_picker_selection_filter_and_auto_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let p1 = root.path().join("01_alps.png");
+        let p2 = root.path().join("02_dolomites.png");
+        write_tiny_png(&p1);
+        write_tiny_png(&p2);
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-stories-stage4-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+
+            // Wait for root directory scan to populate images.
+            let loaded_root =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widgets_by_kind(WidgetKind::Label)
+                        .into_iter()
+                        .any(|id| {
+                            test_driver::widget_text(id).is_some_and(|t| t.contains("2 photos"))
+                        })
+                })
+                .await;
+            assert!(loaded_root, "Root directory should load 2 photos");
+
+            // 1. Switch to Stories mode and verify "Auto-Draft…" button is visible.
+            let stories_btn =
+                test_driver::find_widget(WidgetKind::ToggleButton, "Stories").unwrap();
+            assert!(test_driver::click_button(stories_btn));
+            let in_index =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Auto-Draft…")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(in_index, "Auto-Draft… button must appear in Stories Index");
+
+            // 2. Click "+ New Story" -> Story Studio opens with Picker Drawer replacing album_tree.
+            let new_btn = test_driver::find_widget(WidgetKind::Button, "+ New Story").unwrap();
+            assert!(test_driver::click_button(new_btn));
+            let picker_shown =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ Pin…")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::CheckBox, "Unused only")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                        && test_driver::find_widgets_by_kind(WidgetKind::TreeView)
+                            .first()
+                            .and_then(|&id| test_driver::widget_visible(id))
+                            == Some(false)
+                })
+                .await;
+            assert!(
+                picker_shown,
+                "Story Picker Drawer must be visible in Studio and hide album_tree"
+            );
+
+            // 3. Click first thumbnail in Story Picker canvas and click "+ Add (1)".
+            //    Find the visible picker canvas (leftmost Canvas with origin.x < 100 and visible).
+            let picker_canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)
+                .into_iter()
+                .find(|&id| {
+                    test_driver::widget_visible(id) == Some(true)
+                        && test_driver::widget_rect(id)
+                            .is_some_and(|r| r.size.width > 50.0 && r.size.width < 420.0)
+                })
+                .expect("visible story_picker_canvas");
+            // Wait briefly for async picker dir scan to finish & paint.
+            pump_briefly::<AppWindow>(&mut stream).await;
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            assert!(test_driver::canvas_mouse_down(
+                picker_canvas,
+                MouseEvent::new(
+                    Point::new(30.0, 30.0),
+                    MouseButton::Left,
+                    Modifiers::empty(),
+                    1,
+                )
+            ));
+            let add_enabled =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ Add (1)")
+                        .and_then(test_driver::widget_enabled)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                add_enabled,
+                "Clicking a picker thumbnail must enable '+ Add (1)'"
+            );
+
+            let add_btn = test_driver::find_widget(WidgetKind::Button, "+ Add (1)").unwrap();
+            assert!(test_driver::click_button(add_btn));
+            let photo_added =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    rekesz::catalog::stories::list_story_summaries(root.path())
+                        .ok()
+                        .and_then(|s| s.first().map(|x| x.photo_count))
+                        == Some(1)
+                })
+                .await;
+            assert!(photo_added, "'+ Add (1)' must persist photo into the story");
+
+            // 4. Toggle "Unused only" checkbox and verify it checks cleanly.
+            let unused_chk = test_driver::find_widget(WidgetKind::CheckBox, "Unused only").unwrap();
+            assert!(test_driver::click_button(unused_chk));
+            let checked =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_checked(unused_chk) == Some(true)
+                })
+                .await;
+            assert!(checked, "Unused only checkbox must toggle cleanly");
+
+            // 4b. Pin a library subfolder via "+ Pin…", verify persistence & Unpin works.
+            let sub = root.path().join("Day2");
+            std::fs::create_dir_all(&sub).unwrap();
+            test_driver::mock_file_open_folder_result(Some(sub.as_os_str().to_os_string()));
+            let pin_btn = test_driver::find_widget(WidgetKind::Button, "+ Pin…").unwrap();
+            assert!(test_driver::click_button(pin_btn));
+            let unpin_enabled =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Unpin")
+                        .and_then(test_driver::widget_enabled)
+                        == Some(true)
+                        && rekesz::catalog::stories::list_story_summaries(root.path())
+                            .ok()
+                            .and_then(|s| s.first().map(|x| x.id))
+                            .and_then(|id| {
+                                rekesz::catalog::stories::load_story(root.path(), id)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .is_some_and(|s| s.sources.len() == 1)
+                })
+                .await;
+            assert!(
+                unpin_enabled,
+                "Pinning a valid library subfolder must persist and enable Unpin"
+            );
+            let summaries_pinned =
+                rekesz::catalog::stories::list_story_summaries(root.path()).unwrap();
+            let loaded_pinned =
+                rekesz::catalog::stories::load_story(root.path(), summaries_pinned[0].id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(loaded_pinned.sources.len(), 1);
+            assert_eq!(loaded_pinned.sources[0].directory, sub);
+
+            let unpin_btn = test_driver::find_widget(WidgetKind::Button, "Unpin").unwrap();
+            assert!(test_driver::click_button(unpin_btn));
+            let unpinned =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    rekesz::catalog::stories::load_story(root.path(), summaries_pinned[0].id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.sources.is_empty())
+                })
+                .await;
+            assert!(unpinned, "Unpin must remove the pinned folder from SQLite");
+
+            // 5. Return to Stories Index and verify album_tree is restored.
+            let back_btn = test_driver::find_widget(WidgetKind::Button, "← Stories").unwrap();
+            assert!(test_driver::click_button(back_btn));
+            let tree_restored =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widgets_by_kind(WidgetKind::TreeView)
+                        .first()
+                        .and_then(|&id| test_driver::widget_visible(id))
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "+ Pin…")
+                            .and_then(test_driver::widget_visible)
+                            == Some(false)
+                })
+                .await;
+            assert!(
+                tree_restored,
+                "Leaving Studio must hide Picker Drawer and restore album_tree"
+            );
+
+            // 6. Click "Auto-Draft…", accept StoryDraftDialog ("Create Draft"), and verify
+            //    a 2-photo drafted story with absolute StorySource persists and opens Studio!
+            let draft_btn = test_driver::find_widget(WidgetKind::Button, "Auto-Draft…").unwrap();
+            assert!(test_driver::click_button(draft_btn));
+            let create_draft_shown =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Create Draft")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(create_draft_shown, "StoryDraftDialog must appear");
+            let create_btn = test_driver::find_widget(WidgetKind::Button, "Create Draft").unwrap();
+            assert!(test_driver::click_button(create_btn));
+            let drafted_opened =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    rekesz::catalog::stories::list_story_summaries(root.path())
+                        .ok()
+                        .is_some_and(|s| s.len() == 2 && s.iter().any(|x| x.photo_count == 2))
+                        && test_driver::find_widget(WidgetKind::Button, "← Stories")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(
+                drafted_opened,
+                "Auto-Draft must persist a 2-photo story and open it in Studio"
+            );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_stage5_story_map_gpx_area_and_local_video() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let ext_dir = tempfile::tempdir().unwrap();
+
+        let sample_gpx = ext_dir.path().join("stelvio.gpx");
+        std::fs::write(
+            &sample_gpx,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1">
+  <trk><name>Stelvio</name><trkseg>
+    <trkpt lat="46.5286" lon="10.4531"></trkpt>
+    <trkpt lat="46.5450" lon="10.4700"></trkpt>
+    <trkpt lat="46.5800" lon="10.5200"></trkpt>
+  </trkseg></trk>
+</gpx>"#,
+        )
+        .unwrap();
+        let sample_mp4 = ext_dir.path().join("Alps Clip.mp4");
+        std::fs::write(&sample_mp4, b"ftypisom-dummy-mp4-bytes").unwrap();
+
+        let cfg = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-stories-stage5-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(cfg).await?;
+            let mut stream = pin!(root_comp.run());
+
+            let ready =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::ToggleButton, "Stories").is_some()
+                })
+                .await;
+            assert!(ready, "AppWindow must initialize");
+
+            // 1. Enter Stories -> New Story Studio
+            let stories_btn =
+                test_driver::find_widget(WidgetKind::ToggleButton, "Stories").unwrap();
+            assert!(test_driver::click_button(stories_btn));
+            let in_index =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ New Story")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(in_index);
+
+            let new_btn = test_driver::find_widget(WidgetKind::Button, "+ New Story").unwrap();
+            assert!(test_driver::click_button(new_btn));
+            let in_studio =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ Map")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(in_studio, "Studio must open");
+
+            // 2. Add Map block -> Stage 5 map controls appear
+            let add_map = test_driver::find_widget(WidgetKind::Button, "+ Map").unwrap();
+            assert!(test_driver::click_button(add_map));
+            let map_controls_visible =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Compute Route")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "GPX…")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Area / Pins")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(map_controls_visible, "Stage 5 Map controls must appear");
+
+            // 3. Enter 2 destinations and click Compute Route while OnlineMapPermission::Unknown -> consent dialog appears
+            let textbox = test_driver::find_widgets_by_kind(WidgetKind::TextBox)
+                .into_iter()
+                .find(|&id| test_driver::widget_visible(id) == Some(true))
+                .expect("story_block_textbox must be visible for Map block");
+            assert!(test_driver::set_edit_text(
+                textbox,
+                "Innsbruck\nCortina d'Ampezzo"
+            ));
+            let compute_btn =
+                test_driver::find_widget(WidgetKind::Button, "Compute Route").unwrap();
+            assert!(test_driver::click_button(compute_btn));
+            let consent_shown =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Stay Offline")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                consent_shown,
+                "Compute Route must gate on OnlineMapConsentDialog when permission is Unknown"
+            );
+            let stay_offline =
+                test_driver::find_widget(WidgetKind::Button, "Stay Offline").unwrap();
+            assert!(test_driver::click_button(stay_offline));
+            let _ = pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(1), || {
+                test_driver::find_widget(WidgetKind::Button, "Stay Offline").is_none()
+            })
+            .await;
+
+            // 4. Toggle Area / Pins mode -> button flips to "Road Route" & "Render Map"
+            let area_btn = test_driver::find_widget(WidgetKind::Button, "Area / Pins").unwrap();
+            assert!(test_driver::click_button(area_btn));
+            let toggled_to_area =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Road Route")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Render Map")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await;
+            assert!(toggled_to_area, "Area / Pins toggle must switch map mode");
+
+            // 5. Import GPX offline -> GeoJSON + 1200x900 static map JPEG created & persisted
+            test_driver::mock_file_open_result(Some(sample_gpx.as_os_str().to_os_string()));
+            let gpx_btn = test_driver::find_widget(WidgetKind::Button, "GPX…").unwrap();
+            assert!(test_driver::click_button(gpx_btn));
+            let gpx_persisted =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    (|| -> Option<bool> {
+                        let summaries =
+                            rekesz::catalog::stories::list_story_summaries(root.path()).ok()?;
+                        let first = summaries.first()?;
+                        let story = rekesz::catalog::stories::load_story(root.path(), first.id)
+                            .ok()
+                            .flatten()?;
+                        let attach =
+                            rekesz::stories::story_attachments_dir(root.path(), &story.uuid).ok()?;
+                        Some(story.blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                rekesz::stories::StoryBlock::Map {
+                                    id,
+                                    mode: rekesz::stories::MapMode::GpxTrack { .. },
+                                    cached_route: Some(cr),
+                                    ..
+                                } if cr.distance_meters > 1000.0
+                                    && attach.join(&cr.geojson_relative_path).is_file()
+                                    && attach.join(format!("maps/{id}.jpg")).is_file()
+                            )
+                        }))
+                    })()
+                    .unwrap_or(false)
+                })
+                .await;
+            assert!(
+                gpx_persisted,
+                "Offline GPX import must persist GpxTrack, GeoJSON, and 1200x900 JPEG snapshot"
+            );
+
+            // 6. Add Video block & attach local MP4 -> streamed copy + Transcode checkbox visible
+            let add_vid = test_driver::find_widget(WidgetKind::Button, "+ Video").unwrap();
+            assert!(test_driver::click_button(add_vid));
+            let vid_btn_visible =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Local Video…")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(vid_btn_visible, "Local Video… button must appear");
+
+            test_driver::mock_file_open_result(Some(sample_mp4.as_os_str().to_os_string()));
+            let local_vid_btn =
+                test_driver::find_widget(WidgetKind::Button, "Local Video…").unwrap();
+            assert!(test_driver::click_button(local_vid_btn));
+            let video_persisted =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    (|| -> Option<bool> {
+                        let summaries =
+                            rekesz::catalog::stories::list_story_summaries(root.path()).ok()?;
+                        let first = summaries.first()?;
+                        let story = rekesz::catalog::stories::load_story(root.path(), first.id)
+                            .ok()
+                            .flatten()?;
+                        let attach =
+                            rekesz::stories::story_attachments_dir(root.path(), &story.uuid).ok()?;
+                        let has_local = story.blocks.iter().any(|b| {
+                            matches!(
+                                b,
+                                rekesz::stories::StoryBlock::Video {
+                                    source: rekesz::stories::VideoSource::Local {
+                                        media: rekesz::stories::StoryMediaRef::StoryFile { relative_path },
+                                        ..
+                                    },
+                                    ..
+                                } if attach.join(relative_path).is_file()
+                            )
+                        });
+                        let check_visible = test_driver::find_widgets_by_kind(WidgetKind::CheckBox)
+                            .into_iter()
+                            .any(|id| {
+                                test_driver::widget_visible(id) == Some(true)
+                                    && test_driver::widget_text(id)
+                                        .is_some_and(|t| t.starts_with("Transcode 1080p"))
+                            });
+                        Some(has_local && check_visible)
+                    })()
+                    .unwrap_or(false)
+                })
+                .await;
+            assert!(
+                video_persisted,
+                "Local Video attach must copy file into story attachments and show Transcode checkbox"
+            );
+
+            // 7. Switching local video back to External URL via "Use Embed URL" restores URL textbox.
+            let use_ext =
+                test_driver::find_widget(WidgetKind::Button, "Use Embed URL").unwrap();
+            assert!(test_driver::click_button(use_ext));
+            let back_to_external =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Button, "Apply Video")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                back_to_external,
+                "Use Embed URL must restore external video URL editor"
+            );
 
             Ok::<(), anyhow::Error>(())
         })

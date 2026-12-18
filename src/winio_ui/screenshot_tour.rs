@@ -84,6 +84,8 @@ pub enum TourStepKind {
     ScannerPanel,
     MapView,
     PeopleOverview,
+    StoriesIndex,
+    StoryStudio,
     JobQueuePanel,
     GridFinal,
     CaptureDialogs,
@@ -190,6 +192,16 @@ fn self_capture_steps() -> Vec<TourStep> {
             settle_ms: 600,
         },
         TourStep {
+            id: "stories-index",
+            kind: TourStepKind::StoriesIndex,
+            settle_ms: 500,
+        },
+        TourStep {
+            id: "story-studio",
+            kind: TourStepKind::StoryStudio,
+            settle_ms: 700,
+        },
+        TourStep {
             id: "job-queue-panel",
             kind: TourStepKind::JobQueuePanel,
             settle_ms: 400,
@@ -265,6 +277,16 @@ fn real_steps() -> Vec<TourStep> {
             settle_ms: 1500,
         },
         TourStep {
+            id: "stories-index",
+            kind: TourStepKind::StoriesIndex,
+            settle_ms: 1000,
+        },
+        TourStep {
+            id: "story-studio",
+            kind: TourStepKind::StoryStudio,
+            settle_ms: 1200,
+        },
+        TourStep {
             id: "job-queue-panel",
             kind: TourStepKind::JobQueuePanel,
             settle_ms: 800,
@@ -312,6 +334,16 @@ fn scratch_steps() -> Vec<TourStep> {
         TourStep {
             id: "people-triage-queue",
             kind: TourStepKind::PeopleOverview,
+            settle_ms: 1000,
+        },
+        TourStep {
+            id: "stories-index",
+            kind: TourStepKind::StoriesIndex,
+            settle_ms: 900,
+        },
+        TourStep {
+            id: "story-studio",
+            kind: TourStepKind::StoryStudio,
             settle_ms: 1000,
         },
         TourStep {

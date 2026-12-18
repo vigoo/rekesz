@@ -19,6 +19,7 @@ pub mod people_view;
 pub mod scanner_platen;
 #[cfg(feature = "screenshot-tour")]
 pub mod screenshot_tour;
+pub mod stories_view;
 pub mod thumbnail_grid;
 
 use anyhow::Result;

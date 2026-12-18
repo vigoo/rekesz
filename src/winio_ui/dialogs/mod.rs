@@ -11,3 +11,4 @@ pub mod lightroom;
 pub mod people_ops;
 pub mod selection_crud;
 pub mod settings;
+pub mod story_dialogs;

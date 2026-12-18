@@ -15,6 +15,7 @@ pub mod map;
 pub mod people;
 pub mod selections;
 pub mod settings;
+pub mod stories;
 
 use crate::scheduler::DemandScopeId;
 
@@ -29,6 +30,8 @@ pub const PEOPLE_SCOPE: DemandScopeId = DemandScopeId(8);
 pub const IMPORT_SCOPE: DemandScopeId = DemandScopeId(9);
 pub const TRIAGE_SCOPE: DemandScopeId = DemandScopeId(10);
 pub const IMPORT_IDLE_SCOPE: DemandScopeId = DemandScopeId(11);
+pub const STORY_PICKER_SCOPE: DemandScopeId = DemandScopeId(12);
+pub const STORY_STRIP_SCOPE: DemandScopeId = DemandScopeId(13);
 
 pub const ACTIVITY_DOCK_HEIGHT: f32 = 27.0;
 pub const ACTIVITY_DRAWER_BOTTOM_OFFSET: f32 = 30.0;
@@ -44,6 +47,7 @@ pub use map::*;
 pub use people::*;
 pub use selections::*;
 pub use settings::*;
+pub use stories::*;
 
 #[cfg(test)]
 mod tests;

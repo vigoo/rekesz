@@ -27,6 +27,7 @@ clap = { version = "4", features = ["derive"] }
 compio = { version = "0.20.0-beta.1", default-features = false, features = ["runtime", "time", "polling"] }
 directories = "6"
 blake3 = "1"
+getrandom = "0.3"
 kamadak-exif = "0.6.1"
 hnsw_rs = "0.3.4"
 hex = "0.4"
@@ -55,7 +56,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
-winio = { git = "https://github.com/vigoo/winio.git", rev = "2064dce039e512efcc8aa161e1ce74b3c3fd3c5b", default-features = false, features = ["accessibility", "compio-compat"] }
+winio = { git = "https://github.com/vigoo/winio.git", rev = "2064dce039e512efcc8aa161e1ce74b3c3fd3c5b", default-features = false, features = ["accessibility", "compio-compat", "webview"] }
 # Driverless eSCL scanner discovery (mDNS) and device-XML parsing.
 # Exactly pinned: the discovery daemon API and the event-reader API are
 # hand-matched to these releases (see src/sources/scanner/).

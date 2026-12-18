@@ -249,7 +249,9 @@ pub fn repair_lightroom_defaults(
     let orphaned_assets_removed = transaction.execute(
         "DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM develop_recipes) \
          AND id NOT IN (SELECT asset_id FROM faces) \
-         AND id NOT IN (SELECT asset_id FROM face_analysis_state)",
+         AND id NOT IN (SELECT asset_id FROM face_analysis_state) \
+         AND id NOT IN (SELECT asset_id FROM story_asset_refs) \
+         AND id NOT IN (SELECT cover_asset_id FROM stories WHERE cover_asset_id IS NOT NULL)",
         [],
     )? as u64;
     report.orphaned_assets_removed = orphaned_assets_removed;

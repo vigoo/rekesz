@@ -49,6 +49,7 @@ pub struct AlbumMoveRewrite {
     pub hidden_subtrees: usize,
     pub selections: usize,
     pub selection_members: usize,
+    pub story_sources: usize,
 }
 
 /// A journal row: the album's path before and after the move, relative to
@@ -91,6 +92,7 @@ pub struct OccupiedDestination {
     pub hidden_subtrees: usize,
     pub selections: usize,
     pub selection_members: usize,
+    pub story_sources: usize,
 }
 
 impl OccupiedDestination {
@@ -255,6 +257,7 @@ pub fn commit_album_move(
     }
     let hidden_subtrees = relocate_hidden_subtrees(&transaction, from, to)?;
     let (selections, selection_members) = relocate_selections(&transaction, from, to)?;
+    let story_sources = relocate_story_sources(&transaction, from, to)?;
     // Moves interrupted below this folder follow it, so a later recovery
     // still finds both of their ends.
     relocate_journal(&transaction, from, to)?;
@@ -273,6 +276,7 @@ pub fn commit_album_move(
         hidden_subtrees,
         selections,
         selection_members,
+        story_sources,
     })
 }
 
@@ -684,11 +688,26 @@ fn destination_occupied(connection: &Connection, relative: &Path) -> Result<Occu
         "SELECT asset_relative_path FROM album_selection_members",
         relative,
     )?;
+    let has_story_sources: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='story_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    let story_sources = if has_story_sources {
+        count_below(
+            connection,
+            "SELECT directory_relative_path FROM story_sources",
+            relative,
+        )?
+    } else {
+        0
+    };
     Ok(OccupiedDestination {
         assets: assets as usize,
         hidden_subtrees,
         selections,
         selection_members,
+        story_sources,
     })
 }
 
@@ -848,6 +867,71 @@ fn relocate_selections(
         }
     }
     Ok((moved_directories, moved_members))
+}
+
+fn relocate_story_sources(
+    transaction: &rusqlite::Transaction<'_>,
+    from: &Path,
+    to: &Path,
+) -> Result<usize> {
+    let rows: Vec<(i64, i64, PathBuf, Option<String>)> = {
+        let mut query = transaction.prepare(
+            "SELECT rowid, story_id, directory_relative_path, default_selection_name
+             FROM story_sources",
+        )?;
+        let mapped = query.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Encoded>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        mapped
+            .map(|row| {
+                let (rowid, story_id, encoded, selection) = row?;
+                Ok((rowid, story_id, decode_relative_path(&encoded)?, selection))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut exists_stmt = transaction.prepare(
+        "SELECT rowid FROM story_sources WHERE story_id = ?1 AND directory_relative_path = ?2",
+    )?;
+    let mut merge_stmt = transaction.prepare(
+        "UPDATE story_sources
+         SET default_selection_name = COALESCE(default_selection_name, ?1)
+         WHERE rowid = ?2",
+    )?;
+    let mut delete_stmt = transaction.prepare("DELETE FROM story_sources WHERE rowid = ?1")?;
+    let mut update = transaction
+        .prepare("UPDATE story_sources SET directory_relative_path = ?1 WHERE rowid = ?2")?;
+    let mut moved = 0;
+    for (rowid, story_id, relative, selection) in rows {
+        if let Some(rest) = below(&relative, from) {
+            let relocated = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+            let encoded = encode_relative_path(&relocated)?;
+            if let Some(existing_rowid) = exists_stmt
+                .query_row(params![story_id, encoded.as_slice()], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+            {
+                if existing_rowid != rowid {
+                    merge_stmt.execute(params![selection, existing_rowid])?;
+                    delete_stmt.execute([rowid])?;
+                    moved += 1;
+                }
+            } else {
+                update.execute(params![encoded.as_slice(), rowid])?;
+                moved += 1;
+            }
+        }
+    }
+    Ok(moved)
 }
 
 /// Journal rows with an end below the moved folder follow it, so a later

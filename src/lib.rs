@@ -18,6 +18,7 @@ pub mod preview;
 pub mod rendering;
 pub mod scheduler;
 pub mod sources;
+pub mod stories;
 pub mod trace;
 pub mod ui;
 

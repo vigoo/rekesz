@@ -174,6 +174,9 @@ impl MoveProblem {
                     quoted(parent)
                 )
             }
+            Self::DestinationOccupied(0) => format!(
+                "The catalog still has records at “{album_path}”, but there is no folder there. If they belong to a disk that isn't connected, connect it; otherwise they are left over from a folder removed outside Rekesz, and nothing can be moved there yet."
+            ),
             Self::DestinationOccupied(photos) => format!(
                 "The catalog still lists {} {} at “{album_path}”, but there is no folder there. If they belong to a disk that isn't connected, connect it; otherwise they are left over from a folder removed outside Rekesz, and nothing can be moved there yet.",
                 photos,
@@ -651,13 +654,14 @@ fn perform_to(
         }
     };
     trace::slow_event(&format!(
-        "album move: {} -> {} ({} assets, {} hidden roots, {} selections, {} members; {} other interrupted moves finished), took {}",
+        "album move: {} -> {} ({} assets, {} hidden roots, {} selections, {} members, {} story sources; {} other interrupted moves finished), took {}",
         from.display(),
         to.display(),
         rewrite.assets,
         rewrite.hidden_subtrees,
         rewrite.selections,
         rewrite.selection_members,
+        rewrite.story_sources,
         also_moved.len(),
         trace::secs(started.elapsed())
     ));

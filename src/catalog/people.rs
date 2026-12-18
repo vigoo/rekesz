@@ -3876,7 +3876,9 @@ pub fn count_missing_assets(root: &Path) -> Result<u64> {
     let connection = super::open_catalog_reader(&path)?;
     super::validate_schema(&connection)?;
     let count: i64 = connection.query_row(
-        "SELECT count(*) FROM assets WHERE missing_since IS NOT NULL",
+        "SELECT count(*) FROM assets WHERE missing_since IS NOT NULL
+           AND id NOT IN (SELECT asset_id FROM story_asset_refs)
+           AND id NOT IN (SELECT cover_asset_id FROM stories WHERE cover_asset_id IS NOT NULL)",
         [],
         |row| row.get(0),
     )?;
@@ -3895,12 +3897,19 @@ pub fn purge_missing_assets(root: &Path) -> Result<u64> {
              FROM effective_confirmations assignment
              JOIN faces face ON face.id=assignment.face_id
              JOIN assets asset ON asset.id=face.asset_id
-             WHERE asset.missing_since IS NOT NULL",
+             WHERE asset.missing_since IS NOT NULL
+               AND asset.id NOT IN (SELECT asset_id FROM story_asset_refs)
+               AND asset.id NOT IN (SELECT cover_asset_id FROM stories WHERE cover_asset_id IS NOT NULL)",
         )?;
         stmt.query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let deleted = transaction.execute("DELETE FROM assets WHERE missing_since IS NOT NULL", [])?;
+    let deleted = transaction.execute(
+        "DELETE FROM assets WHERE missing_since IS NOT NULL
+           AND id NOT IN (SELECT asset_id FROM story_asset_refs)
+           AND id NOT IN (SELECT cover_asset_id FROM stories WHERE cover_asset_id IS NOT NULL)",
+        [],
+    )?;
     if !affected_people.is_empty() {
         let people_set: BTreeSet<i64> = affected_people.iter().copied().collect();
         touch_people(&transaction, &people_set)?;

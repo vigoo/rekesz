@@ -24,6 +24,7 @@ pub enum TrackedTaskKind {
     AlbumMove,
     LightroomImport,
     MapClustering,
+    StoryBuild,
 }
 
 impl TrackedTaskKind {
@@ -36,6 +37,7 @@ impl TrackedTaskKind {
             Self::AlbumMove => "Album move",
             Self::LightroomImport => "Lightroom",
             Self::MapClustering => "Map",
+            Self::StoryBuild => "Story build",
         }
     }
 }

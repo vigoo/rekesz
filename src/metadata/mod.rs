@@ -531,10 +531,174 @@ fn embedded_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>)
 /// `exif:DateTimeOriginal`, else the embedded EXIF/RAW capture time. Used by
 /// the import engine for files that are not in the library yet.
 pub fn file_capture_time(path: &Path) -> Option<SystemTime> {
-    adjacent_xmp(path)
+    file_time_and_gps(path).0
+}
+
+/// Best-effort single-pass capture time and GPS coordinate for an arbitrary
+/// file (adjacent XMP sidecar first, falling back to header-first embedded EXIF).
+pub fn file_time_and_gps(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {
+    let (xmp_time, xmp_gps) = adjacent_xmp(path)
         .as_deref()
-        .and_then(|xmp| xmp_metadata(xmp).0)
-        .or_else(|| embedded_metadata(path).0)
+        .map(xmp_metadata)
+        .unwrap_or((None, None));
+    if xmp_time.is_some() && xmp_gps.is_some() {
+        return (xmp_time, xmp_gps);
+    }
+    let (emb_time, emb_gps) = embedded_metadata(path);
+    (xmp_time.or(emb_time), xmp_gps.or(emb_gps))
+}
+
+#[derive(Default)]
+struct FileHeaderMeta {
+    exif_time: Option<SystemTime>,
+    exif_gps: Option<GeoCoordinate>,
+    mtime: Option<SystemTime>,
+    dims: Option<(u32, u32)>,
+}
+
+/// Single-open header-first reader returning `(effective_capture_time, gps, dimensions)`
+/// without opening the image file twice (`AGENTS.md` §4).
+pub fn file_header_meta_single_open(
+    path: &Path,
+) -> (
+    Option<SystemTime>,
+    Option<GeoCoordinate>,
+    Option<(u32, u32)>,
+) {
+    let (xmp_time, xmp_gps) = adjacent_xmp(path)
+        .as_deref()
+        .map(xmp_metadata)
+        .unwrap_or((None, None));
+    let header = read_file_header_meta(path, true);
+    let need_container_fallback = header.exif_time.is_none()
+        && header.exif_gps.is_none()
+        && !(xmp_time.is_some() && xmp_gps.is_some());
+    let (fallback_time, fallback_gps) = if need_container_fallback {
+        if crate::formats::is_heif(path) {
+            heif_metadata(path)
+        } else if crate::formats::is_raw(path) {
+            raw_metadata(path)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    (
+        xmp_time
+            .or(header.exif_time)
+            .or(fallback_time)
+            .or(header.mtime),
+        xmp_gps.or(header.exif_gps).or(fallback_gps),
+        header.dims,
+    )
+}
+
+/// Header-first image dimension reader that avoids invoking full RAW/HEIF
+/// decoders (`AGENTS.md` §4).
+pub fn read_header_dimensions_fast(path: &Path) -> Option<(u32, u32)> {
+    read_file_header_meta(path, false).dims
+}
+
+fn read_file_header_meta(path: &Path, read_time_and_gps: bool) -> FileHeaderMeta {
+    use std::io::{Seek, SeekFrom};
+
+    let Ok(file) = fs::File::open(path) else {
+        return FileHeaderMeta::default();
+    };
+    let mtime = if read_time_and_gps {
+        file.metadata().ok().and_then(|m| m.modified().ok())
+    } else {
+        None
+    };
+    let mut reader = BufReader::new(file);
+
+    let mut exif_time = None;
+    let mut exif_gps = None;
+    let mut exif_orientation: u32 = 1;
+    let mut exif_dims: Option<(u32, u32)> = None;
+
+    let is_raw = crate::formats::is_raw(path);
+    if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+        if read_time_and_gps {
+            exif_time = capture_time_from_exif(&exif);
+            exif_gps = coordinate_from_exif(&exif);
+        }
+        if let Some(orient) = exif
+            .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
+        {
+            exif_orientation = orient;
+        }
+        let px_w = exif
+            .get_field(exif::Tag::PixelXDimension, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0));
+        let px_h = exif
+            .get_field(exif::Tag::PixelYDimension, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0));
+        let img_dims = exif
+            .get_field(exif::Tag::ImageWidth, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
+            .zip(
+                exif.get_field(exif::Tag::ImageLength, exif::In::PRIMARY)
+                    .and_then(|f| f.value.get_uint(0)),
+            )
+            .filter(|&(w, h)| {
+                if !is_raw {
+                    return true;
+                }
+                // On TIFF/EP RAWs, IFD0 often holds a 160×120 reduced-res thumbnail
+                // (`NewSubfileType & 1 != 0`). Reject thumbnails so we never distort
+                // aspect ratios or cover selection.
+                let is_reduced = exif
+                    .get_field(exif::Tag(exif::Context::Tiff, 0x00FE), exif::In::PRIMARY)
+                    .and_then(|f| f.value.get_uint(0))
+                    .is_some_and(|v| (v & 1) != 0);
+                !is_reduced && w.max(h) >= 512
+            });
+        if let Some((w, h)) = px_w.zip(px_h).or(img_dims)
+            && w > 0
+            && h > 0
+        {
+            exif_dims = Some((w, h));
+        }
+    }
+
+    let container_dims = if is_raw {
+        // Never invoke `image::ImageReader` fallback on RAW containers (CR3,
+        // ARW, NEF, RAF, DNG, etc.): header guessing on multi-MB RAW streams
+        // is slow and often reads tiny embedded TIFF thumbnail IFDs instead of
+        // sensor dimensions.
+        None
+    } else if reader.seek(SeekFrom::Start(0)).is_ok() {
+        image::ImageReader::new(reader)
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .filter(|&(w, h)| w > 0 && h > 0)
+    } else {
+        None
+    };
+
+    let raw_dims = if is_raw {
+        exif_dims
+    } else {
+        container_dims.or(exif_dims)
+    };
+    let dims = raw_dims.map(|(w, h)| {
+        if matches!(exif_orientation, 5..=8) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    });
+
+    FileHeaderMeta {
+        exif_time,
+        exif_gps,
+        mtime,
+        dims,
+    }
 }
 
 fn heif_metadata(path: &Path) -> (Option<SystemTime>, Option<GeoCoordinate>) {

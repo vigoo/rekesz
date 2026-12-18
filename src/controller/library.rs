@@ -77,6 +77,7 @@ pub enum DirectoryViewMode {
     Grid,
     Map,
     People,
+    Stories,
     Import,
 }
 
