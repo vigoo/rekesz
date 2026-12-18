@@ -115,10 +115,10 @@ use super::{
     menu_bar::{RekeszMenuBar, RekeszMenuEvent, RekeszMenuMessage},
     people_view::{PeopleHitTarget, PeopleSubView, PeopleViewState, paint_people_view},
     stories_view::{
-        StoriesCanvasState, StoriesDragKind, StoriesDragState, StoriesIndexHit,
-        StoryPickerCanvasState, StudioBlockHit, index_to_layout, layout_to_index,
+        STORY_LAYOUT_POPOVER_SIZE, StoriesCanvasState, StoriesDragKind, StoriesDragState,
+        StoriesIndexHit, StoryLayoutPopoverState, StoryPickerCanvasState, StudioBlockHit,
         open_localhost_url_in_browser, paint_stories_index, paint_story_editor_canvas,
-        paint_story_picker_canvas,
+        paint_story_layout_popover, paint_story_picker_canvas,
     },
     thumbnail_grid::{
         GridMetrics, GridPaintContext, paint_thumbnail_grid, render_identity_for_path,
@@ -453,6 +453,7 @@ pub struct AppWindow {
     stories_index: StoriesIndexState,
     story_studio: Option<StoryStudioState>,
     stories_canvas: StoriesCanvasState,
+    story_layout_popover_state: StoryLayoutPopoverState,
     story_picker: StoryPickerCanvasState,
     story_picker_dirs: Vec<PathBuf>,
     story_picker_sel_names: Vec<Option<String>>,
@@ -567,6 +568,10 @@ pub struct AppWindow {
     map_pop_zoom_btn: Child<Button>,
     map_popover: Child<Popover>,
 
+    // Story PhotoGroup visual layout selector Popover (child before popover!)
+    story_layout_pop_canvas: Child<Canvas>,
+    story_layout_popover: Child<Popover>,
+
     // Workspace splitter + panes (children inside splitter before `splitter`!)
     album_tree: Child<TreeView>,
     import_back_btn: Child<Button>,
@@ -645,7 +650,7 @@ pub struct AppWindow {
     story_block_up_btn: Child<Button>,
     story_block_down_btn: Child<Button>,
     story_block_delete_btn: Child<Button>,
-    story_group_layout_combo: Child<ComboBox>,
+    story_group_layout_btn: Child<Button>,
     story_group_balance_btn: Child<Button>,
     story_map_profile_combo: Child<ComboBox>,
     story_map_compute_btn: Child<Button>,
@@ -941,7 +946,10 @@ pub enum AppMessage {
     StoryBlockMoveUp,
     StoryBlockMoveDown,
     StoryBlockDelete,
-    StoryGroupLayoutChanged,
+    StoryGroupLayoutToggle,
+    StoryLayoutPopHover(Option<Point>),
+    StoryLayoutPopClick(Point),
+    StoryLayoutPopKeyDown(KeyEvent),
     StoryGroupBalance,
     StoryBlockApplyEdit,
     StoryPreviewActionReceived {
@@ -5496,6 +5504,7 @@ impl AppWindow {
         if let Some(server) = self.story_preview_server.take() {
             server.shutdown();
         }
+        self.hide_story_layout_popover(false);
         let _ = self.story_webview.navigate("about:blank");
         self.story_preview_session = self.story_preview_session.wrapping_add(1);
         self.story_studio = None;
@@ -6010,6 +6019,13 @@ impl AppWindow {
             return Ok(());
         };
         let selected = studio.selected_block().cloned();
+        let selected_id = selected.as_ref().map(|b| b.id().to_owned());
+        if self.story_layout_popover_state.target_block_id.is_some()
+            && (!matches!(selected, Some(StoryBlock::PhotoGroup { .. }))
+                || self.story_layout_popover_state.target_block_id != selected_id)
+        {
+            self.hide_story_layout_popover(true);
+        }
         match selected {
             Some(StoryBlock::Heading { text, .. }) => {
                 self.story_block_textbox.set_text(text)?;
@@ -6020,8 +6036,8 @@ impl AppWindow {
                 self.story_block_apply_btn.set_text("Apply Text")?;
             }
             Some(StoryBlock::PhotoGroup { layout, .. }) => {
-                self.story_group_layout_combo
-                    .set_selection(layout_to_index(layout))?;
+                self.story_group_layout_btn
+                    .set_text(format!("Layout: {} ▾", layout.short_label()))?;
             }
             Some(StoryBlock::Map { mode, .. }) => match mode {
                 stories::MapMode::RoadRoute { stops, profile } => {
@@ -6071,6 +6087,136 @@ impl AppWindow {
                 self.story_block_textbox.set_text("")?;
             }
         }
+        Ok(())
+    }
+
+    fn selected_photo_group_layout(&self) -> Option<(String, stories::PhotoGroupLayout)> {
+        let studio = self.story_studio.as_ref()?;
+        match studio.selected_block() {
+            Some(StoryBlock::PhotoGroup { id, layout, .. }) => Some((id.clone(), *layout)),
+            _ => None,
+        }
+    }
+
+    fn open_story_layout_popover(&mut self) -> Result<()> {
+        let Some((block_id, _layout)) = self.selected_photo_group_layout() else {
+            return Ok(());
+        };
+        let pop_size = STORY_LAYOUT_POPOVER_SIZE;
+        self.story_layout_popover_state.target_block_id = Some(block_id);
+        self.story_layout_popover_state.hovered_layout = None;
+        self.story_layout_popover_state.previewed_layout = None;
+        let mut pop_layout = layout! {
+            Grid::from_str("1*", "1*").unwrap(),
+            self.story_layout_pop_canvas => {
+                column: 0,
+                row: 0,
+                halign: HAlign::Stretch,
+                valign: VAlign::Stretch,
+            },
+        };
+        pop_layout.set_size(pop_size)?;
+        let btn_size = self.story_group_layout_btn.size()?;
+        self.story_layout_popover.show_anchored(
+            &self.story_group_layout_btn,
+            Rect::new(Point::zero(), btn_size),
+            PopoverEdge::Bottom,
+            pop_size,
+        )?;
+        // Paint once immediately so hit-test rects exist before the first hover/click.
+        self.paint_story_layout_popover_canvas()?;
+        Ok(())
+    }
+
+    fn hide_story_layout_popover(&mut self, revert_preview: bool) {
+        let had_preview = self
+            .story_layout_popover_state
+            .previewed_layout
+            .take()
+            .is_some();
+        self.story_layout_popover_state.hovered_layout = None;
+        self.story_layout_popover_state.target_block_id = None;
+        self.story_layout_popover_state.hits.clear();
+        let _ = self.story_layout_popover.hide();
+        if revert_preview
+            && had_preview
+            && let (Some(studio), Some(server)) = (&self.story_studio, &self.story_preview_server)
+        {
+            server.update_story_async(self.stories_index.site_config.clone(), studio.story.clone());
+        }
+    }
+
+    fn apply_story_layout_hover_preview(&mut self, hovered: Option<stories::PhotoGroupLayout>) {
+        let Some(studio) = &self.story_studio else {
+            self.story_layout_popover_state.previewed_layout = None;
+            return;
+        };
+        let Some(target_id) = self
+            .story_layout_popover_state
+            .target_block_id
+            .as_deref()
+            .or(studio.selected_block_id.as_deref())
+        else {
+            self.story_layout_popover_state.previewed_layout = None;
+            return;
+        };
+        let committed = studio.story.blocks.iter().find_map(|b| match b {
+            StoryBlock::PhotoGroup { id, layout, .. } if id == target_id => Some(*layout),
+            _ => None,
+        });
+        let Some(committed) = committed else {
+            self.story_layout_popover_state.previewed_layout = None;
+            return;
+        };
+
+        let desired = hovered.filter(|&layout| layout != committed);
+        if self.story_layout_popover_state.previewed_layout == desired {
+            return;
+        }
+        self.story_layout_popover_state.previewed_layout = desired;
+
+        let Some(server) = &self.story_preview_server else {
+            return;
+        };
+        let mut preview_story = studio.story.clone();
+        if let Some(preview_layout) = desired {
+            for block in &mut preview_story.blocks {
+                if let StoryBlock::PhotoGroup { id, layout, .. } = block
+                    && id == target_id
+                {
+                    *layout = preview_layout;
+                    break;
+                }
+            }
+        }
+        server.update_story_async(self.stories_index.site_config.clone(), preview_story);
+    }
+
+    fn paint_story_layout_popover_canvas(&mut self) -> Result<()> {
+        if !self.story_layout_popover.is_shown().unwrap_or(false) {
+            if self.story_layout_popover_state.previewed_layout.is_some()
+                || self.story_layout_popover_state.target_block_id.is_some()
+            {
+                self.hide_story_layout_popover(true);
+            }
+            return Ok(());
+        }
+        let Some((_, current_layout)) = self.selected_photo_group_layout() else {
+            self.hide_story_layout_popover(true);
+            return Ok(());
+        };
+        let size = self.story_layout_pop_canvas.size()?;
+        if size.width < 10.0 || size.height < 10.0 {
+            return Ok(());
+        }
+        let mut ctx = self.story_layout_pop_canvas.context()?;
+        paint_story_layout_popover(
+            &mut ctx,
+            size,
+            current_layout,
+            &mut self.story_layout_popover_state,
+            self.palette,
+        )?;
         Ok(())
     }
 
@@ -6210,8 +6356,11 @@ impl AppWindow {
                 ..
             }) if items.len() > 2
         );
-        self.story_group_layout_combo
+        self.story_group_layout_btn
             .set_visible(show_editor && is_photo_group)?;
+        if !(show_editor && is_photo_group) {
+            self.hide_story_layout_popover(true);
+        }
         self.story_group_balance_btn
             .set_visible(show_editor && is_photo_group)?;
         self.story_group_balance_btn
@@ -7285,7 +7434,8 @@ impl Component for AppWindow {
                 text: "Delete",
                 visible: false,
             },
-            story_group_layout_combo: ComboBox = (splitter.second()) => {
+            story_group_layout_btn: Button = (splitter.second()) => {
+                text: "Layout: Justified ▾",
                 visible: false,
             },
             story_group_balance_btn: Button = (splitter.second()) => {
@@ -7454,6 +7604,9 @@ impl Component for AppWindow {
             map_pop_zoom_btn: Button = (&map_popover) => {
                 text: "Zoom",
             },
+
+            story_layout_popover: Popover = (window.as_window()),
+            story_layout_pop_canvas: Canvas = (&story_layout_popover),
         }
 
         let _ = map_pop_title.set_font(ui::canvas_font(12.5, FontWeight::SemiBold));
@@ -7477,10 +7630,6 @@ impl Component for AppWindow {
         let _ = story_theme_combo.push("Dark");
         let _ = story_theme_combo.push("Light");
         let _ = story_theme_combo.set_selection(0);
-        for layout in stories::PhotoGroupLayout::ALL {
-            let _ = story_group_layout_combo.push(layout.label());
-        }
-        let _ = story_group_layout_combo.set_selection(0);
         for profile in stories::RouteProfile::ALL {
             let _ = story_map_profile_combo.push(profile.label());
         }
@@ -7504,6 +7653,7 @@ impl Component for AppWindow {
         let _ = story_block_up_btn.set_style(ButtonStyle::Tool);
         let _ = story_block_down_btn.set_style(ButtonStyle::Tool);
         let _ = story_block_delete_btn.set_style(ButtonStyle::Tool);
+        let _ = story_group_layout_btn.set_style(ButtonStyle::Compact);
         let _ = story_group_balance_btn.set_style(ButtonStyle::Tool);
         let _ = story_block_apply_btn.set_style(ButtonStyle::Compact);
         let _ = story_picker_heading.set_trimming(TextTrimming::EndEllipsis);
@@ -7702,6 +7852,7 @@ impl Component for AppWindow {
             stories_index: StoriesIndexState::default(),
             story_studio: None,
             stories_canvas: StoriesCanvasState::default(),
+            story_layout_popover_state: StoryLayoutPopoverState::default(),
             story_picker: StoryPickerCanvasState::default(),
             story_picker_dirs: Vec::new(),
             story_picker_sel_names: vec![None],
@@ -7796,6 +7947,8 @@ impl Component for AppWindow {
             map_pop_close_btn,
             map_pop_zoom_btn,
             map_popover,
+            story_layout_pop_canvas,
+            story_layout_popover,
             album_tree,
             import_back_btn,
             import_sources_heading,
@@ -7871,7 +8024,7 @@ impl Component for AppWindow {
             story_block_up_btn,
             story_block_down_btn,
             story_block_delete_btn,
-            story_group_layout_combo,
+            story_group_layout_btn,
             story_group_balance_btn,
             story_map_profile_combo,
             story_map_compute_btn,
@@ -8200,8 +8353,8 @@ impl Component for AppWindow {
                 self.story_block_delete_btn => {
                     ButtonEvent::Click => AppMessage::StoryBlockDelete,
                 },
-                self.story_group_layout_combo => {
-                    ComboBoxEvent::Select => AppMessage::StoryGroupLayoutChanged,
+                self.story_group_layout_btn => {
+                    ButtonEvent::Click => AppMessage::StoryGroupLayoutToggle,
                 },
                 self.story_group_balance_btn => {
                     ButtonEvent::Click => AppMessage::StoryGroupBalance,
@@ -8333,6 +8486,13 @@ impl Component for AppWindow {
                 },
                 self.map_pop_zoom_btn => {
                     ButtonEvent::Click => AppMessage::MapPopZoom,
+                },
+                self.story_layout_popover => {},
+                self.story_layout_pop_canvas => {
+                    CanvasEvent::MouseMove(ev) => AppMessage::StoryLayoutPopHover(Some(ev.pos)),
+                    CanvasEvent::MouseLeave => AppMessage::StoryLayoutPopHover(None),
+                    CanvasEvent::MouseDown(ev) => AppMessage::StoryLayoutPopClick(ev.pos),
+                    CanvasEvent::KeyDown(ev) => AppMessage::StoryLayoutPopKeyDown(ev),
                 },
             }
         };
@@ -8477,7 +8637,7 @@ impl Component for AppWindow {
             self.story_block_up_btn,
             self.story_block_down_btn,
             self.story_block_delete_btn,
-            self.story_group_layout_combo,
+            self.story_group_layout_btn,
             self.story_block_textbox,
             self.story_block_apply_btn,
             self.story_webview
@@ -8501,7 +8661,9 @@ impl Component for AppWindow {
             self.story_map_area_btn,
             self.story_video_local_btn,
             self.story_video_external_btn,
-            self.story_video_transcode_check
+            self.story_video_transcode_check,
+            self.story_layout_popover,
+            self.story_layout_pop_canvas
         );
         Ok(a? || b? || c? || d? || e? || f?)
     }
@@ -9313,6 +9475,11 @@ impl Component for AppWindow {
 
                 // Stories Index & Story Studio canvas interactions
                 if self.directory_view_mode == DirectoryViewMode::Stories {
+                    if self.story_layout_popover.is_shown().unwrap_or(false)
+                        || self.story_layout_popover_state.previewed_layout.is_some()
+                    {
+                        self.hide_story_layout_popover(true);
+                    }
                     if self.story_studio.is_some() {
                         if let Some(hit) = self.stories_canvas.hit_studio(ev.pos).cloned() {
                             match hit {
@@ -10063,6 +10230,12 @@ impl Component for AppWindow {
                     && self.story_studio.is_some()
                 {
                     if ev.code == KeyCode::Esc {
+                        if self.story_layout_popover.is_shown().unwrap_or(false)
+                            || self.story_layout_popover_state.previewed_layout.is_some()
+                        {
+                            self.hide_story_layout_popover(true);
+                            return Ok(true);
+                        }
                         if self.cancel_story_drag() {
                             return Ok(true);
                         }
@@ -12911,11 +13084,40 @@ impl Component for AppWindow {
                 }
                 Ok(false)
             }
-            AppMessage::StoryGroupLayoutChanged => {
-                let idx = self.story_group_layout_combo.selection()?.unwrap_or(0);
-                let layout = index_to_layout(idx);
+            AppMessage::StoryGroupLayoutToggle => {
+                if self.story_layout_popover.is_shown().unwrap_or(false) {
+                    self.hide_story_layout_popover(true);
+                } else {
+                    self.open_story_layout_popover()?;
+                }
+                Ok(true)
+            }
+            AppMessage::StoryLayoutPopHover(pos) => {
+                let hit = pos.and_then(|pt| self.story_layout_popover_state.hit(pt));
+                if self.story_layout_popover_state.hovered_layout == hit {
+                    return Ok(false);
+                }
+                self.story_layout_popover_state.hovered_layout = hit;
+                self.apply_story_layout_hover_preview(hit);
+                Ok(true)
+            }
+            AppMessage::StoryLayoutPopClick(pos) => {
+                let Some(layout) = self.story_layout_popover_state.hit(pos) else {
+                    return Ok(false);
+                };
+                let target_id = self
+                    .story_layout_popover_state
+                    .target_block_id
+                    .clone()
+                    .or_else(|| {
+                        self.story_studio
+                            .as_ref()
+                            .and_then(|s| s.selected_block_id.clone())
+                    });
+                let had_preview = self.story_layout_popover_state.previewed_layout.is_some();
+                self.hide_story_layout_popover(false);
                 let changed = if let Some(studio) = self.story_studio.as_mut()
-                    && let Some(id) = studio.selected_block_id.clone()
+                    && let Some(id) = target_id
                 {
                     studio.set_photo_group_layout(&id, layout)
                 } else {
@@ -12923,7 +13125,22 @@ impl Component for AppWindow {
                 };
                 if changed {
                     self.refresh_story_preview_and_save();
+                    self.sync_story_block_inspector()?;
                     self.sync_stories_chrome()?;
+                } else if had_preview
+                    && let (Some(studio), Some(server)) =
+                        (&self.story_studio, &self.story_preview_server)
+                {
+                    server.update_story_async(
+                        self.stories_index.site_config.clone(),
+                        studio.story.clone(),
+                    );
+                }
+                Ok(true)
+            }
+            AppMessage::StoryLayoutPopKeyDown(ev) => {
+                if ev.code == KeyCode::Esc {
+                    self.hide_story_layout_popover(true);
                     return Ok(true);
                 }
                 Ok(false)
@@ -14845,7 +15062,7 @@ impl Component for AppWindow {
             .is_some_and(|s| s.view_mode == StudioViewMode::Preview);
         let has_story_context_row = in_story_studio
             && !studio_preview_only
-            && (self.story_group_layout_combo.is_visible()?
+            && (self.story_group_layout_btn.is_visible()?
                 || self.story_map_area_btn.is_visible()?
                 || self.story_video_local_btn.is_visible()?);
         let sel_bar_h = if in_scanner {
@@ -15283,9 +15500,9 @@ impl Component for AppWindow {
             if has_story_context_row {
                 let r3_scale = ((main_w - 48.0) / 470.0).clamp(0.74, 1.0);
                 let mut row3 = StackPanel::new(Orient::Horizontal);
-                if self.story_group_layout_combo.is_visible()? {
-                    row3.push(&mut self.story_group_layout_combo)
-                        .width((124.0 * r3_scale).floor())
+                if self.story_group_layout_btn.is_visible()? {
+                    row3.push(&mut self.story_group_layout_btn)
+                        .width((148.0 * r3_scale).floor())
                         .height(24.0)
                         .valign(VAlign::Center)
                         .margin(ui::margin_ltrb(8.0, 3.0, 6.0, 3.0))
@@ -15469,6 +15686,7 @@ impl Component for AppWindow {
 
         self.paint_workspace_canvas(sender)?;
         self.paint_story_picker_drawer(sender)?;
+        self.paint_story_layout_popover_canvas()?;
         self.paint_map_card_canvas(sender)?;
 
         // Paint the floating Activity popup AFTER the workspace canvas so on
@@ -17089,6 +17307,73 @@ mod stub_tests {
                 assert!(test_driver::click_button(btn));
                 pump_briefly::<AppWindow>(&mut stream).await;
             }
+
+            // 3a. Open the anchored visual PhotoGroupLayout selector popover,
+            //     hover a card (must NOT persist), leave, then click Inset Right.
+            let layout_btn =
+                test_driver::find_widget(WidgetKind::Button, "Layout: Justified ▾")
+                    .expect("Layout button visible when PhotoGroup is selected");
+            assert_eq!(test_driver::widget_visible(layout_btn), Some(true));
+            assert!(test_driver::click_button(layout_btn));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let layout_canvas = *test_driver::find_widgets_by_kind(WidgetKind::Canvas)
+                .last()
+                .expect("story_layout_pop_canvas exists");
+            // Card index 4 (Inset Right): row 1, col 1 -> center around (218, 170).
+            let inset_right_pt = Point::new(218.0, 170.0);
+            assert!(test_driver::canvas_mouse_move(
+                layout_canvas,
+                MouseMoveEvent::new(inset_right_pt, Modifiers::empty()),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            // Hover preview alone must NOT change the committed layout in SQLite.
+            let before_click_summaries =
+                rekesz::catalog::stories::list_story_summaries(root.path()).unwrap();
+            let before_click =
+                rekesz::catalog::stories::load_story(root.path(), before_click_summaries[0].id)
+                    .unwrap()
+                    .unwrap();
+            assert!(before_click.blocks.iter().any(|b| matches!(
+                b,
+                rekesz::stories::StoryBlock::PhotoGroup {
+                    layout: rekesz::stories::PhotoGroupLayout::Justified,
+                    ..
+                }
+            )));
+            assert!(test_driver::canvas_mouse_leave(layout_canvas));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            // Click Inset Right card -> commits layout & updates toolbar trigger text.
+            assert!(test_driver::canvas_mouse_down(
+                layout_canvas,
+                MouseEvent::new(inset_right_pt, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            let layout_updated =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::widget_text(layout_btn).as_deref()
+                        == Some("Layout: Inset Right ▾")
+                        && rekesz::catalog::stories::load_story(
+                            root.path(),
+                            before_click_summaries[0].id,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| {
+                            s.blocks.iter().any(|b| {
+                                matches!(
+                                    b,
+                                    rekesz::stories::StoryBlock::PhotoGroup {
+                                        layout: rekesz::stories::PhotoGroupLayout::InsetRight,
+                                        ..
+                                    }
+                                )
+                            })
+                        })
+                })
+                .await;
+            assert!(
+                layout_updated,
+                "Clicking Inset Right in the visual layout popover must persist and update button text"
+            );
 
             // 3b. Switch view mode ComboBox (Edit / Split / Preview) to Edit -> WebView hides,
             //     then Preview -> editor hides & WebView shows, then back to Split.

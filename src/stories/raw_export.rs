@@ -258,6 +258,7 @@ pub fn export_story_raw_bundle(
                     PhotoGroupLayout::FullBleed => "full-bleed",
                     PhotoGroupLayout::InsetLeft => "inset-left",
                     PhotoGroupLayout::InsetCenter => "inset-center",
+                    PhotoGroupLayout::InsetRight => "inset-right",
                 };
                 md.push_str(&format!(":::photos layout={layout_str}\n"));
                 for item in items {

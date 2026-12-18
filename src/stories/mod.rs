@@ -840,26 +840,52 @@ pub enum PhotoGroupLayout {
     Justified,
     /// Edge-to-edge `100vw` single photo / panorama.
     FullBleed,
-    /// Single inset photo aligned with the prose column (~700px).
+    /// Narrow (`~700px`) inset column aligned to the left edge of the photo grid.
     InsetLeft,
-    /// Single centered inset photo (~700px).
+    /// Narrow (`~700px`) inset column centered with the prose column.
     InsetCenter,
+    /// Narrow (`~700px`) inset column aligned to the right edge of the photo grid.
+    InsetRight,
 }
 
 impl PhotoGroupLayout {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Justified,
         Self::FullBleed,
-        Self::InsetLeft,
         Self::InsetCenter,
+        Self::InsetLeft,
+        Self::InsetRight,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Justified => "Justified grid",
             Self::FullBleed => "Full bleed",
-            Self::InsetLeft => "Inset (left)",
             Self::InsetCenter => "Inset (center)",
+            Self::InsetLeft => "Inset (left)",
+            Self::InsetRight => "Inset (right)",
+        }
+    }
+
+    /// Compact name for toolbar trigger buttons and visual picker tiles.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Justified => "Justified",
+            Self::FullBleed => "Full Bleed",
+            Self::InsetCenter => "Inset Center",
+            Self::InsetLeft => "Inset Left",
+            Self::InsetRight => "Inset Right",
+        }
+    }
+
+    /// Short description shown in the visual layout picker footer.
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Justified => "Multi-photo rows filling the 1054px grid column",
+            Self::FullBleed => "Edge-to-edge full viewport width (one photo per row)",
+            Self::InsetCenter => "700px centered inset matching the story prose column",
+            Self::InsetLeft => "700px inset anchored to the left edge of the grid",
+            Self::InsetRight => "700px inset anchored to the right edge of the grid",
         }
     }
 }

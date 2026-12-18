@@ -392,15 +392,20 @@ body.index-page {
   height: auto;
 }
 
-.photo-group--inset-left {
+.photo-group--inset-left .photo-row {
   max-width: var(--inset-max);
-  padding: 0 24px;
+  margin-right: auto;
 }
 
-.photo-group--inset-center {
+.photo-group--inset-center .photo-row {
   max-width: var(--inset-max);
-  padding: 0 24px;
-  align-items: center;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.photo-group--inset-right .photo-row {
+  max-width: var(--inset-max);
+  margin-left: auto;
 }
 
 /* ─── Map Block ───────────────────────────────────────────────── */

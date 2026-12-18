@@ -1149,21 +1149,325 @@ fn measure_block_height(block: &StoryBlock, card_w: f64) -> f64 {
     }
 }
 
-/// Converts a [`PhotoGroupLayout`] to/from a ComboBox selection index.
-pub fn layout_to_index(layout: PhotoGroupLayout) -> usize {
-    match layout {
-        PhotoGroupLayout::Justified => 0,
-        PhotoGroupLayout::FullBleed => 1,
-        PhotoGroupLayout::InsetLeft => 2,
-        PhotoGroupLayout::InsetCenter => 3,
+/// Preferred size of the anchored visual `PhotoGroupLayout` selector popover.
+pub const STORY_LAYOUT_POPOVER_SIZE: Size = Size::new(436.0, 248.0);
+
+/// Interactive hover, live-preview, and hit-target state for the visual
+/// `PhotoGroupLayout` selector popover.
+#[derive(Clone, Debug, Default)]
+pub struct StoryLayoutPopoverState {
+    /// Block ID whose layout the popover was opened for.
+    pub target_block_id: Option<String>,
+    /// Layout card currently under the cursor, if any.
+    pub hovered_layout: Option<PhotoGroupLayout>,
+    /// Temporary layout currently pushed to the live WebView preview (when
+    /// hovering a card different from the committed layout).
+    pub previewed_layout: Option<PhotoGroupLayout>,
+    /// Painted card rectangles rebuilt on every paint for exact hit-testing.
+    pub hits: Vec<(Rect, PhotoGroupLayout)>,
+}
+
+impl StoryLayoutPopoverState {
+    pub fn hit(&self, pt: Point) -> Option<PhotoGroupLayout> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(pt))
+            .map(|(_, layout)| *layout)
     }
 }
 
-pub fn index_to_layout(idx: usize) -> PhotoGroupLayout {
-    PhotoGroupLayout::ALL
-        .get(idx)
-        .copied()
-        .unwrap_or(PhotoGroupLayout::Justified)
+/// Paints the anchored visual `PhotoGroupLayout` picker canvas with miniature
+/// page-wireframe cards for all 5 layouts (`Justified`, `Full Bleed`,
+/// `Inset Center`, `Inset Left`, `Inset Right`) and a dynamic hint footer.
+pub fn paint_story_layout_popover(
+    ctx: &mut DrawingContext<'_>,
+    size: Size,
+    current_layout: PhotoGroupLayout,
+    state: &mut StoryLayoutPopoverState,
+    palette: ThemePalette,
+) -> Result<()> {
+    state.hits.clear();
+
+    let bg = palette.system.window_background;
+    let card_bg = palette.system.control_background;
+    let page_bg = if palette.dark {
+        ui::rgb(0x14171d)
+    } else {
+        ui::rgb(0xf4f5f7)
+    };
+    let guide_color = if palette.dark {
+        ui::rgba(0xffffff24)
+    } else {
+        ui::rgba(0x0000001e)
+    };
+    let prose_color = if palette.dark {
+        ui::rgba(0xffffff38)
+    } else {
+        ui::rgba(0x0000002c)
+    };
+    let photo_idle = if palette.dark {
+        ui::rgb(0x5b6b82)
+    } else {
+        ui::rgb(0x7c8ca3)
+    };
+    let accent = palette.accent();
+    let text_color = palette.system.text;
+    let muted_color = palette.system.secondary_text;
+
+    ctx.clear(bg)?;
+
+    // Header row
+    let header_font = ui::canvas_font(11.5, FontWeight::SemiBold);
+    let hint_font = ui::canvas_font(10.5, FontWeight::Normal);
+    let label_font = ui::canvas_font(11.0, FontWeight::Normal);
+    let label_bold_font = ui::canvas_font(11.0, FontWeight::SemiBold);
+    let badge_font = ui::canvas_font(9.5, FontWeight::Bold);
+
+    let pad_x = 12.0;
+    let header_y = 10.0;
+    let _ = draw_truncated_text(
+        ctx,
+        text_color,
+        header_font,
+        Point::new(pad_x, header_y),
+        220.0,
+        "Photo Group Layout",
+    );
+    let _ = draw_truncated_text(
+        ctx,
+        muted_color,
+        hint_font.clone(),
+        Point::new(
+            (size.width - pad_x - 108.0).max(pad_x + 150.0),
+            header_y + 1.0,
+        ),
+        108.0,
+        "Hover to preview",
+    );
+
+    // 3×2 grid of miniature layout wireframe cards
+    let cols = 3usize;
+    let gap = 10.0;
+    let grid_top = 34.0;
+    let card_w = ((size.width - pad_x * 2.0 - gap * (cols as f64 - 1.0)) / cols as f64).max(90.0);
+    let card_h = 84.0;
+
+    for (idx, &layout) in PhotoGroupLayout::ALL.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = pad_x + col as f64 * (card_w + gap);
+        let y = grid_top + row as f64 * (card_h + gap);
+        let card_rect = Rect::new(Point::new(x, y), Size::new(card_w, card_h));
+
+        let is_active = layout == current_layout;
+        let is_hovered = state.hovered_layout == Some(layout);
+
+        ctx.fill_rect(SolidColorBrush::new(card_bg), card_rect)?;
+        if is_active || is_hovered {
+            ctx.fill_rect(SolidColorBrush::new(palette.selection_fill()), card_rect)?;
+        }
+
+        // Miniature page viewport inside the card
+        let vp_rect = Rect::new(
+            Point::new(x + 8.0, y + 8.0),
+            Size::new((card_w - 16.0).max(40.0), 48.0),
+        );
+        ctx.fill_rect(SolidColorBrush::new(page_bg), vp_rect)?;
+
+        // Subtle vertical column guides representing the 1054px grid column
+        let gx = vp_rect.origin.x + 13.0;
+        let gw = (vp_rect.size.width - 26.0).max(24.0);
+        let gx_right = gx + gw;
+        let guide_pen = BrushPen::new(SolidColorBrush::new(guide_color), 1.0);
+        ctx.draw_line(
+            &guide_pen,
+            Point::new(gx, vp_rect.origin.y + 1.0),
+            Point::new(gx, vp_rect.origin.y + vp_rect.size.height - 1.0),
+        )?;
+        ctx.draw_line(
+            &guide_pen,
+            Point::new(gx_right, vp_rect.origin.y + 1.0),
+            Point::new(gx_right, vp_rect.origin.y + vp_rect.size.height - 1.0),
+        )?;
+
+        // Miniature centered prose lines above and below the photo group
+        let prose_w = (gw * 0.64).round();
+        let prose_x = vp_rect.origin.x + (vp_rect.size.width - prose_w) * 0.5;
+        let prose_brush = SolidColorBrush::new(prose_color);
+        ctx.fill_rect(
+            &prose_brush,
+            Rect::new(
+                Point::new(prose_x, vp_rect.origin.y + 4.0),
+                Size::new(prose_w, 3.0),
+            ),
+        )?;
+        ctx.fill_rect(
+            &prose_brush,
+            Rect::new(
+                Point::new(prose_x, vp_rect.origin.y + vp_rect.size.height - 7.0),
+                Size::new(prose_w * 0.82, 3.0),
+            ),
+        )?;
+
+        // Miniature photo block wireframe
+        let photo_fill = if is_active || is_hovered {
+            accent
+        } else {
+            photo_idle
+        };
+        let photo_brush = SolidColorBrush::new(photo_fill);
+        let py = vp_rect.origin.y + 10.0;
+        let ph = vp_rect.size.height - 20.0; // 28px tall
+        let inset_w = (gw * 0.64).round();
+
+        match layout {
+            PhotoGroupLayout::Justified => {
+                let g = 2.5;
+                let row1_h = (ph - g) * 0.52;
+                let row2_h = ph - g - row1_h;
+                // Row 1: 2 asymmetric photos spanning full grid column
+                let r1_w1 = ((gw - g) * 0.58).round();
+                let r1_w2 = gw - g - r1_w1;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(gx, py), Size::new(r1_w1, row1_h)),
+                )?;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(gx + r1_w1 + g, py), Size::new(r1_w2, row1_h)),
+                )?;
+                // Row 2: 3 photos spanning full grid column
+                let r2_y = py + row1_h + g;
+                let r2_w1 = ((gw - g * 2.0) * 0.30).round();
+                let r2_w2 = ((gw - g * 2.0) * 0.40).round();
+                let r2_w3 = gw - g * 2.0 - r2_w1 - r2_w2;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(gx, r2_y), Size::new(r2_w1, row2_h)),
+                )?;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(gx + r2_w1 + g, r2_y), Size::new(r2_w2, row2_h)),
+                )?;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(
+                        Point::new(gx + r2_w1 + r2_w2 + g * 2.0, r2_y),
+                        Size::new(r2_w3, row2_h),
+                    ),
+                )?;
+            }
+            PhotoGroupLayout::FullBleed => {
+                // Edge-to-edge across the entire miniature viewport
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(
+                        Point::new(vp_rect.origin.x + 1.0, py),
+                        Size::new(vp_rect.size.width - 2.0, ph),
+                    ),
+                )?;
+            }
+            PhotoGroupLayout::InsetCenter => {
+                let ix = gx + (gw - inset_w) * 0.5;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(ix, py), Size::new(inset_w, ph)),
+                )?;
+            }
+            PhotoGroupLayout::InsetLeft => {
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(gx, py), Size::new(inset_w, ph)),
+                )?;
+            }
+            PhotoGroupLayout::InsetRight => {
+                let ix = gx + gw - inset_w;
+                ctx.fill_rect(
+                    &photo_brush,
+                    Rect::new(Point::new(ix, py), Size::new(inset_w, ph)),
+                )?;
+            }
+        }
+
+        // Crisp viewport border
+        ctx.draw_rect(
+            BrushPen::new(SolidColorBrush::new(palette.system.border), 1.0),
+            vp_rect,
+        )?;
+
+        // Card label & active check badge
+        let label_y = y + 62.0;
+        let label_w = if is_active {
+            card_w - 34.0
+        } else {
+            card_w - 16.0
+        };
+        let _ = draw_truncated_text(
+            ctx,
+            if is_active || is_hovered {
+                text_color
+            } else {
+                muted_color
+            },
+            if is_active || is_hovered {
+                label_bold_font.clone()
+            } else {
+                label_font.clone()
+            },
+            Point::new(x + 8.0, label_y),
+            label_w.max(40.0),
+            layout.short_label(),
+        );
+        if is_active {
+            let badge_rect = Rect::new(
+                Point::new(x + card_w - 22.0, label_y - 1.0),
+                Size::new(14.0, 14.0),
+            );
+            let _ = draw_badge(
+                ctx,
+                badge_rect,
+                accent,
+                accent,
+                palette.system.selection_text,
+                badge_font.clone(),
+                "✓",
+            );
+        }
+
+        // Card border
+        let border_color = if is_active || is_hovered {
+            accent
+        } else {
+            palette.system.border
+        };
+        let border_w = if is_active || is_hovered { 1.5 } else { 1.0 };
+        ctx.draw_rect(
+            BrushPen::new(SolidColorBrush::new(border_color), border_w),
+            card_rect,
+        )?;
+
+        state.hits.push((card_rect, layout));
+    }
+
+    // Bottom hint strip
+    let footer_y = (size.height - 26.0).max(grid_top + card_h * 2.0 + gap + 4.0);
+    ctx.draw_line(
+        BrushPen::new(SolidColorBrush::new(palette.system.separator), 1.0),
+        Point::new(pad_x, footer_y),
+        Point::new(size.width - pad_x, footer_y),
+    )?;
+    let hint_layout = state.hovered_layout.unwrap_or(current_layout);
+    let _ = draw_truncated_text(
+        ctx,
+        muted_color,
+        hint_font,
+        Point::new(pad_x, footer_y + 6.0),
+        (size.width - pad_x * 2.0).max(80.0),
+        hint_layout.hint(),
+    );
+
+    Ok(())
 }
 
 /// UI state for the Multi-Directory Story Picker Drawer (`splitter.first()`).

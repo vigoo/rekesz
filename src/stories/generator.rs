@@ -358,6 +358,7 @@ fn render_photo_group_html(
         PhotoGroupLayout::FullBleed => "photo-group photo-group--full-bleed",
         PhotoGroupLayout::InsetLeft => "photo-group photo-group--inset-left",
         PhotoGroupLayout::InsetCenter => "photo-group photo-group--inset-center",
+        PhotoGroupLayout::InsetRight => "photo-group photo-group--inset-right",
     };
     out.push_str("<section class=\"story-block ");
     out.push_str(layout_class);
@@ -381,10 +382,12 @@ fn render_photo_group_html(
         })
         .collect();
 
-    let sizes_attr = if layout == PhotoGroupLayout::FullBleed {
-        "100vw"
-    } else {
-        "(max-width: 640px) 100vw, 1054px"
+    let sizes_attr = match layout {
+        PhotoGroupLayout::FullBleed => "100vw",
+        PhotoGroupLayout::InsetLeft
+        | PhotoGroupLayout::InsetCenter
+        | PhotoGroupLayout::InsetRight => "(max-width: 640px) 100vw, 700px",
+        PhotoGroupLayout::Justified => "(max-width: 640px) 100vw, 1054px",
     };
 
     let rows = partition_photo_group(&layout_inputs, &JustifiedOptions::default());
@@ -2337,5 +2340,64 @@ mod tests {
         assert!(html.contains(&format!("media/map-{map_id}.jpg")));
         assert!(ticks.len() >= 3);
         assert_eq!(ticks.last().map(|(c, t, _)| (*c, *t)), Some((3, 3)));
+    }
+
+    #[test]
+    fn photo_group_layouts_emit_expected_classes_sizes_and_css() {
+        let mut story = Story::new_draft("Layout Gallery");
+        let mut media = ResolvedStoryMedia::default();
+
+        for (idx, layout) in PhotoGroupLayout::ALL.iter().copied().enumerate() {
+            let asset_id = (idx + 1) as i64;
+            let media_ref = StoryMediaRef::LibraryAsset { asset_id };
+            media.photos.insert(
+                media_ref.clone(),
+                ResolvedPhoto {
+                    width: 1600,
+                    height: 1067,
+                    fallback_src: format!("media/p{asset_id}.jpg"),
+                    jpeg_srcset: format!("media/p{asset_id}-800.jpg 800w"),
+                    avif_srcset: None,
+                    lightbox_href: format!("media/p{asset_id}-2560.jpg"),
+                },
+            );
+            story.blocks.push(StoryBlock::new_photo_group(
+                layout,
+                vec![PhotoGroupItem {
+                    media: media_ref,
+                    full_row: false,
+                    caption: None,
+                    alt: None,
+                }],
+            ));
+        }
+
+        let html = render_story_html(
+            &SiteConfig::default(),
+            &story,
+            &[],
+            &media,
+            &RenderTarget::Static,
+        );
+
+        assert!(html.contains("class=\"story-block photo-group\""));
+        assert!(html.contains("class=\"story-block photo-group photo-group--full-bleed\""));
+        assert!(html.contains("class=\"story-block photo-group photo-group--inset-center\""));
+        assert!(html.contains("class=\"story-block photo-group photo-group--inset-left\""));
+        assert!(html.contains("class=\"story-block photo-group photo-group--inset-right\""));
+        assert!(html.contains("sizes=\"100vw\""));
+        assert!(html.contains("sizes=\"(max-width: 640px) 100vw, 700px\""));
+        assert!(html.contains("sizes=\"(max-width: 640px) 100vw, 1054px\""));
+
+        // Distinct CSS alignment rules for InsetLeft / InsetCenter / InsetRight.
+        assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-left .photo-row"));
+        assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-center .photo-row"));
+        assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-right .photo-row"));
+
+        // Backward-compatible snake_case serde round-trip for InsetRight.
+        let json = serde_json::to_string(&PhotoGroupLayout::InsetRight).unwrap();
+        assert_eq!(json, "\"inset_right\"");
+        let parsed: PhotoGroupLayout = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, PhotoGroupLayout::InsetRight);
     }
 }
