@@ -36,7 +36,8 @@ use super::{
     },
     resolve_safe_story_attachment,
     routing::{
-        build_route_geojson, extract_map_preview_geometry, render_story_map_snapshot_jpeg_bytes,
+        build_route_geojson, extract_map_preview_geometry, load_route_points_from_geojson,
+        render_story_map_snapshot_jpeg_bytes,
     },
     story_attachments_dir, validate_block_id, validate_slug, validate_story_relative_path,
 };
@@ -386,8 +387,8 @@ fn render_photo_group_html(
         PhotoGroupLayout::FullBleed => "100vw",
         PhotoGroupLayout::InsetLeft
         | PhotoGroupLayout::InsetCenter
-        | PhotoGroupLayout::InsetRight => "(max-width: 640px) 100vw, 700px",
-        PhotoGroupLayout::Justified => "(max-width: 640px) 100vw, 1054px",
+        | PhotoGroupLayout::InsetRight => "(max-width: 640px) 100vw, 720px",
+        PhotoGroupLayout::Justified => "(max-width: 640px) 100vw, (min-width: 2000px) 1680px, 84vw",
     };
 
     let rows = partition_photo_group(&layout_inputs, &JustifiedOptions::default());
@@ -1115,13 +1116,30 @@ struct SearchIndexEntry {
     headings: Vec<String>,
 }
 
-fn built_photo_to_resolved(built: &BuiltPhotoMedia, path_prefix: &str) -> ResolvedPhoto {
-    let jpeg_srcset = built
+fn built_photo_to_resolved(
+    built: &BuiltPhotoMedia,
+    path_prefix: &str,
+    include_lightbox_in_srcset: bool,
+) -> ResolvedPhoto {
+    let mut jpeg_parts: Vec<String> = built
         .variants
         .iter()
         .map(|v| format!("{path_prefix}{} {}w", v.jpeg_rel_path, v.width))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect();
+    let max_variant_w = built.variants.iter().map(|v| v.width).max().unwrap_or(0);
+    let lightbox_included = include_lightbox_in_srcset && built.lightbox_width > max_variant_w;
+    if lightbox_included {
+        jpeg_parts.push(format!(
+            "{path_prefix}{} {}w",
+            built.lightbox_jpeg_rel_path, built.lightbox_width
+        ));
+    }
+    let max_jpeg_w = if lightbox_included {
+        built.lightbox_width
+    } else {
+        max_variant_w
+    };
+    let jpeg_srcset = jpeg_parts.join(", ");
     let avif_parts: Vec<String> = built
         .variants
         .iter()
@@ -1131,16 +1149,30 @@ fn built_photo_to_resolved(built: &BuiltPhotoMedia, path_prefix: &str) -> Resolv
                 .map(|p| format!("{path_prefix}{p} {}w", v.width))
         })
         .collect();
-    let avif_srcset = if avif_parts.is_empty() {
+    let max_avif_w = built
+        .variants
+        .iter()
+        .filter(|v| v.avif_rel_path.is_some())
+        .map(|v| v.width)
+        .max()
+        .unwrap_or(0);
+    // Omit AVIF <source> when it would force browsers to pick a lower-resolution
+    // image than the JPEG srcset (e.g. 1600w AVIF overriding a 2400w cover JPEG).
+    let avif_srcset = if avif_parts.is_empty() || max_avif_w < max_jpeg_w {
         None
     } else {
         Some(avif_parts.join(", "))
     };
-    let fallback = built
-        .variants
-        .last()
-        .map(|v| format!("{path_prefix}{}", v.jpeg_rel_path))
-        .unwrap_or_else(|| format!("{path_prefix}{}", built.lightbox_jpeg_rel_path));
+    let fallback = if lightbox_included {
+        format!("{path_prefix}{}", built.lightbox_jpeg_rel_path)
+    } else {
+        built
+            .variants
+            .iter()
+            .max_by_key(|v| v.width)
+            .map(|v| format!("{path_prefix}{}", v.jpeg_rel_path))
+            .unwrap_or_else(|| format!("{path_prefix}{}", built.lightbox_jpeg_rel_path))
+    };
     ResolvedPhoto {
         width: built.width,
         height: built.height,
@@ -1275,12 +1307,28 @@ fn build_one_story_media(
         };
         report_progress(acc.completed_units, acc.total_units, &label);
         let built = build_photo_ref(&cover_ref, acc, &mut keep_media_rel)?;
-        let cover_resolved = built_photo_to_resolved(&built, "");
+        let cover_resolved = built_photo_to_resolved(&built, "", true);
         cover_fallback = Some(cover_resolved.fallback_src.clone());
         resolved.cover = Some(cover_resolved);
         acc.completed_units += 1;
         report_progress(acc.completed_units, acc.total_units, &label);
     }
+
+    // Pre-scan which media refs appear in full-bleed (100vw) blocks so static
+    // export includes their 2400w lightbox JPEG in `srcset` (just like covers).
+    let full_bleed_media: HashSet<StoryMediaRef> = story
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            StoryBlock::PhotoGroup {
+                layout: PhotoGroupLayout::FullBleed,
+                items,
+                ..
+            } => Some(items.iter().map(|it| it.media.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
 
     let mut headings = Vec::new();
     for block in &story.blocks {
@@ -1303,9 +1351,11 @@ fn build_one_story_media(
                     };
                     report_progress(acc.completed_units, acc.total_units, &label);
                     let built = build_photo_ref(&item.media, acc, &mut keep_media_rel)?;
-                    resolved
-                        .photos
-                        .insert(item.media.clone(), built_photo_to_resolved(&built, ""));
+                    let include_lightbox = full_bleed_media.contains(&item.media);
+                    resolved.photos.insert(
+                        item.media.clone(),
+                        built_photo_to_resolved(&built, "", include_lightbox),
+                    );
                     acc.completed_units += 1;
                     report_progress(acc.completed_units, acc.total_units, &label);
                 }
@@ -1326,6 +1376,7 @@ fn build_one_story_media(
                     id,
                     mode,
                     cached_route.as_ref(),
+                    story.effective_theme(env.site),
                     &attachments_dir,
                     story_dir,
                     env.map_cache_db,
@@ -1349,7 +1400,7 @@ fn build_one_story_media(
                 report_progress(acc.completed_units, acc.total_units, &label);
                 let custom_poster = if let Some(poster_ref) = poster {
                     let built = build_photo_ref(poster_ref, acc, &mut keep_media_rel)?;
-                    Some(built_photo_to_resolved(&built, "").fallback_src)
+                    Some(built_photo_to_resolved(&built, "", false).fallback_src)
                 } else {
                     None
                 };
@@ -1822,6 +1873,7 @@ fn resolve_map_block_for_static_export(
     id: &str,
     mode: &MapMode,
     cached_route: Option<&super::CachedRoute>,
+    story_theme: StoryTheme,
     attachments_dir: &Path,
     story_dir: &Path,
     map_cache_db: &Path,
@@ -1834,6 +1886,7 @@ fn resolve_map_block_for_static_export(
         snapshot_src: None,
         route_geojson_url: None,
     };
+    let mut cached_geojson_path = None;
     if let Some(route) = cached_route {
         validate_story_relative_path(&route.geojson_relative_path)?;
         if let Ok(src_geojson) =
@@ -1850,9 +1903,13 @@ fn resolve_map_block_for_static_export(
             copy_atomic(&src_geojson, &story_dir.join(&dest_rel), cancelled)?;
             keep_routes_rel.insert(dest_rel.clone());
             resolved_map.route_geojson_url = Some(dest_rel);
+            cached_geojson_path = Some(src_geojson);
         }
+        let cached_theme = route.snapshot_theme.unwrap_or(StoryTheme::Dark);
         let snap_rel = format!("maps/{id}.jpg");
-        if let Ok(snap_src) = resolve_safe_story_attachment(attachments_dir, &snap_rel) {
+        if cached_theme == story_theme
+            && let Ok(snap_src) = resolve_safe_story_attachment(attachments_dir, &snap_rel)
+        {
             let Some(_disk) =
                 pipeline
                     .broker()
@@ -1867,11 +1924,21 @@ fn resolve_map_block_for_static_export(
         }
     }
 
-    // If no pre-computed snapshot exists on disk yet, auto-render a crisp
-    // offline snapshot & GeoJSON from geocoded stops/pins so exported HTML
-    // never shows an empty grey map frame.
+    // If no pre-computed snapshot exists on disk for the story's current theme,
+    // render a crisp offline snapshot (reusing snapped GeoJSON coordinates if available)
+    // so exported HTML always matches the story theme and never shows a blank frame.
     if resolved_map.snapshot_src.is_none() || resolved_map.route_geojson_url.is_none() {
-        let (pts, stops) = extract_map_preview_geometry(mode, cached_route);
+        let (mut pts, mut stops) = extract_map_preview_geometry(mode, cached_route);
+        if let Some(route) = cached_route
+            && !route.resolved_stops.is_empty()
+        {
+            stops = route.resolved_stops.clone();
+        }
+        if let Some(geo_path) = cached_geojson_path.as_deref()
+            && let Some(snapped_pts) = load_route_points_from_geojson(geo_path)
+        {
+            pts = snapped_pts;
+        }
         if !pts.is_empty() || !stops.is_empty() {
             if resolved_map.route_geojson_url.is_none() {
                 let geojson = build_route_geojson(&pts, &stops);
@@ -1893,6 +1960,7 @@ fn resolve_map_block_for_static_export(
                     &stops,
                     map_cache_db,
                     64 * 1024 * 1024,
+                    crate::map::MapTheme::from(story_theme),
                     None,
                     pipeline.broker(),
                     cancelled,
@@ -2386,10 +2454,17 @@ mod tests {
         assert!(html.contains("class=\"story-block photo-group photo-group--inset-left\""));
         assert!(html.contains("class=\"story-block photo-group photo-group--inset-right\""));
         assert!(html.contains("sizes=\"100vw\""));
-        assert!(html.contains("sizes=\"(max-width: 640px) 100vw, 700px\""));
-        assert!(html.contains("sizes=\"(max-width: 640px) 100vw, 1054px\""));
+        assert!(html.contains("sizes=\"(max-width: 640px) 100vw, 720px\""));
+        assert!(
+            html.contains("sizes=\"(max-width: 640px) 100vw, (min-width: 2000px) 1680px, 84vw\"")
+        );
 
-        // Distinct CSS alignment rules for InsetLeft / InsetCenter / InsetRight.
+        // Distinct CSS alignment rules, wide gallery container, and full-viewport hero.
+        assert!(
+            super::super::assets::STORY_CSS
+                .contains("--grid-max: min(100%, max(var(--prose-max), min(84vw, 1680px)));")
+        );
+        assert!(super::super::assets::STORY_CSS.contains("min-height: 100vh;"));
         assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-left .photo-row"));
         assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-center .photo-row"));
         assert!(super::super::assets::STORY_CSS.contains(".photo-group--inset-right .photo-row"));

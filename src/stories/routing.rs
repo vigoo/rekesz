@@ -25,14 +25,17 @@ use tiny_skia::{
 };
 
 use crate::{
-    map::{Camera, OnlineMapAccess, mercator_project, renderer::render_map_with_broker},
+    map::{
+        Camera, MapTheme, OnlineMapAccess, mercator_project,
+        renderer::{MapRenderOptions, render_map_with_options},
+    },
     metadata::GeoCoordinate,
     scheduler::{ResourceBroker, ResourceKind, TaskPriority, TrackedTaskKind, TrackedTaskStatus},
 };
 
 use super::{
     CachedRoute, MapBounds, MapStop, RouteProfile, RoutingProviderKind, RoutingSettings,
-    draft::haversine_km, media::write_atomic, story_attachments_dir, validate_block_id,
+    StoryTheme, draft::haversine_km, media::write_atomic, story_attachments_dir, validate_block_id,
 };
 
 const SNAPSHOT_WIDTH: u32 = 1200;
@@ -325,6 +328,7 @@ pub fn compute_and_cache_road_route(
     routing_settings: &RoutingSettings,
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: StoryTheme,
     access: OnlineMapAccess,
     broker: &ResourceBroker,
     cancel: &Arc<AtomicBool>,
@@ -386,6 +390,7 @@ pub fn compute_and_cache_road_route(
         raw_route.duration_seconds,
         &map_cache_root.join("ambient.sqlite3"),
         map_cache_bytes,
+        theme,
         Some(access),
         broker,
         cancel,
@@ -410,6 +415,7 @@ pub fn import_gpx_and_cache(
     gpx_source_path: &Path,
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: StoryTheme,
     online_access: Option<OnlineMapAccess>,
     broker: &ResourceBroker,
     cancel: &Arc<AtomicBool>,
@@ -495,6 +501,7 @@ pub fn import_gpx_and_cache(
         0.0,
         &map_cache_root.join("ambient.sqlite3"),
         map_cache_bytes,
+        theme,
         online_access,
         broker,
         cancel,
@@ -521,6 +528,7 @@ pub fn cache_area_pins_and_snapshot(
     routing_settings: &RoutingSettings,
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: StoryTheme,
     online_access: Option<OnlineMapAccess>,
     broker: &ResourceBroker,
     cancel: &Arc<AtomicBool>,
@@ -580,6 +588,7 @@ pub fn cache_area_pins_and_snapshot(
         0.0,
         &map_cache_root.join("ambient.sqlite3"),
         map_cache_bytes,
+        theme,
         online_access,
         broker,
         cancel,
@@ -607,6 +616,7 @@ fn persist_route_and_snapshot(
     duration_seconds: f64,
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: StoryTheme,
     online_access: Option<OnlineMapAccess>,
     broker: &ResourceBroker,
     cancel: &AtomicBool,
@@ -636,6 +646,7 @@ fn persist_route_and_snapshot(
         &snapshot_path,
         map_cache_root,
         map_cache_bytes,
+        MapTheme::from(theme),
         online_access,
         broker,
         cancel,
@@ -656,6 +667,7 @@ fn persist_route_and_snapshot(
         },
         resolved_stops: stops.to_vec(),
         computed_at: chrono::Utc::now().to_rfc3339(),
+        snapshot_theme: Some(theme),
     };
     Ok((cached_route, bounds, snapshot_path))
 }
@@ -1310,14 +1322,71 @@ pub fn extract_map_preview_geometry(
     }
 }
 
+/// Extracts snapped route polyline points (`(lat, lon)`) from a previously cached
+/// story route GeoJSON file so theme changes can re-render snapshots offline without
+/// calling any routing service.
+pub fn load_route_points_from_geojson(geojson_path: &Path) -> Option<Vec<(f64, f64)>> {
+    use std::io::Read as _;
+    let file = fs::File::open(geojson_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_HTTP_RESPONSE_BYTES as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > MAX_HTTP_RESPONSE_BYTES {
+        return None;
+    }
+    let parsed: geojson::GeoJson = text.parse().ok()?;
+    let geojson::GeoJson::FeatureCollection(fc) = parsed else {
+        return None;
+    };
+    let mut pts = Vec::new();
+    for feat in fc.features {
+        let Some(geom) = feat.geometry else {
+            continue;
+        };
+        match geom.value {
+            geojson::GeometryValue::LineString { coordinates } => {
+                for pos in coordinates {
+                    let s = pos.as_slice();
+                    if let (Some(&lon), Some(&lat)) = (s.first(), s.get(1))
+                        && GeoCoordinate::new(lat, lon).is_some()
+                    {
+                        pts.push((lat, lon));
+                    }
+                }
+            }
+            geojson::GeometryValue::MultiLineString { coordinates } => {
+                for line in coordinates {
+                    for pos in line {
+                        let s = pos.as_slice();
+                        if let (Some(&lon), Some(&lat)) = (s.first(), s.get(1))
+                            && GeoCoordinate::new(lat, lon).is_some()
+                        {
+                            pts.push((lat, lon));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!pts.is_empty()).then_some(pts)
+}
+
 /// Renders a 4:3 (`1200×900`) static map snapshot stroking the route polyline
 /// and stop pins on top of Rekesz's vector/Natural-Earth basemap renderer,
 /// returning JPEG bytes in memory.
+#[allow(clippy::too_many_arguments)]
 pub fn render_story_map_snapshot_jpeg_bytes(
     route_points: &[(f64, f64)],
     stops: &[MapStop],
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: MapTheme,
     online_access: Option<OnlineMapAccess>,
     broker: &ResourceBroker,
     cancel: &AtomicBool,
@@ -1344,15 +1413,18 @@ pub fn render_story_map_snapshot_jpeg_bytes(
     if let Some(parent) = map_cache_root.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let rendered = render_map_with_broker(
-        SNAPSHOT_WIDTH,
-        SNAPSHOT_HEIGHT,
-        camera,
-        map_cache_root.to_path_buf(),
-        map_cache_bytes,
-        online_access,
-        Some(broker),
-        Some(cancel),
+    let rendered = render_map_with_options(
+        MapRenderOptions {
+            width: SNAPSHOT_WIDTH,
+            height: SNAPSHOT_HEIGHT,
+            camera,
+            cache_path: map_cache_root.to_path_buf(),
+            cache_capacity: map_cache_bytes,
+            online_access,
+            theme,
+            broker: Some(broker),
+            cancel_flag: Some(cancel),
+        },
         || cancel.load(Ordering::Acquire),
     )
     .map_err(|e| anyhow::anyhow!("static map basemap render failed: {e}"))?;
@@ -1418,11 +1490,20 @@ pub fn render_story_map_snapshot_jpeg_bytes(
             }
         }
         if let Some(path) = pb.finish() {
+            let (casing_rgba, route_rgba) = match theme {
+                MapTheme::Dark => ([18, 22, 30, 210], [232, 108, 60, 255]),
+                MapTheme::Light => ([255, 255, 255, 245], [214, 72, 42, 255]),
+            };
             let mut casing_paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            casing_paint.set_color(SkiaColor::from_rgba8(18, 22, 30, 210));
+            casing_paint.set_color(SkiaColor::from_rgba8(
+                casing_rgba[0],
+                casing_rgba[1],
+                casing_rgba[2],
+                casing_rgba[3],
+            ));
             let casing_stroke = Stroke {
                 width: 8.5,
                 line_cap: LineCap::Round,
@@ -1441,7 +1522,12 @@ pub fn render_story_map_snapshot_jpeg_bytes(
                 anti_alias: true,
                 ..Paint::default()
             };
-            route_paint.set_color(SkiaColor::from_rgba8(232, 108, 60, 255));
+            route_paint.set_color(SkiaColor::from_rgba8(
+                route_rgba[0],
+                route_rgba[1],
+                route_rgba[2],
+                route_rgba[3],
+            ));
             let route_stroke = Stroke {
                 width: 4.5,
                 line_cap: LineCap::Round,
@@ -1458,7 +1544,11 @@ pub fn render_story_map_snapshot_jpeg_bytes(
         }
     }
 
-    // Draw circular stop pins (outer dark halo, crisp white ring, coral/green/blue fill).
+    // Draw circular stop pins (outer dark halo, crisp white ring, coral/green/blue fill)
+    // and collect callout badges to render cleanly without overlapping pins or each other.
+    let mut stop_placer =
+        crate::map::labels::LabelPlacer::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, 12.0);
+    let mut pending_callouts: Vec<(usize, f32, f32, [u8; 4], String)> = Vec::new();
     for (idx, stop) in stops.iter().enumerate() {
         let (Some(lat), Some(lon)) = (stop.lat, stop.lon) else {
             continue;
@@ -1466,20 +1556,19 @@ pub fn render_story_map_snapshot_jpeg_bytes(
         let Some((x, y)) = project(lat, lon) else {
             continue;
         };
-        let fill = if idx == 0 {
-            SkiaColor::from_rgba8(34, 197, 94, 255) // Start: green
+        let accent = if idx == 0 {
+            [34, 197, 94, 255] // Start: green
         } else if idx + 1 == stops.len() && stops.len() > 1 {
-            SkiaColor::from_rgba8(239, 68, 68, 255) // End: red
+            [239, 68, 68, 255] // End: red
         } else {
-            SkiaColor::from_rgba8(232, 108, 60, 255) // Mid-stop: amber-coral
+            [232, 108, 60, 255] // Mid-stop: amber-coral
         };
-        draw_circle(
-            &mut pixmap,
-            x,
-            y,
-            12.0,
-            SkiaColor::from_rgba8(15, 18, 24, 190),
-        );
+        let fill = SkiaColor::from_rgba8(accent[0], accent[1], accent[2], accent[3]);
+        let pin_halo = match theme {
+            MapTheme::Dark => SkiaColor::from_rgba8(15, 18, 24, 190),
+            MapTheme::Light => SkiaColor::from_rgba8(30, 38, 48, 115),
+        };
+        draw_circle(&mut pixmap, x, y, 12.0, pin_halo);
         draw_circle(
             &mut pixmap,
             x,
@@ -1488,6 +1577,56 @@ pub fn render_story_map_snapshot_jpeg_bytes(
             SkiaColor::from_rgba8(255, 255, 255, 255),
         );
         draw_circle(&mut pixmap, x, y, 7.0, fill);
+        stop_placer.reserve(crate::map::labels::LabelRect::new(
+            x - 12.0,
+            y - 12.0,
+            x + 12.0,
+            y + 12.0,
+        ));
+        if (0.0..=SNAPSHOT_WIDTH as f32).contains(&x)
+            && (0.0..=SNAPSHOT_HEIGHT as f32).contains(&y)
+            && let Some(short_label) = crate::map::labels::concise_stop_callout_label(&stop.label)
+        {
+            pending_callouts.push((idx, x, y, accent, short_label));
+        }
+    }
+
+    // Prioritize start & end stop callouts before intermediate waypoints,
+    // skipping duplicate identical labels within 36px (e.g. round-trip start/end).
+    let last_stop_idx = stops.len().saturating_sub(1);
+    pending_callouts.sort_by_key(|(idx, _, _, _, _)| {
+        if *idx == 0 {
+            0usize
+        } else if *idx == last_stop_idx {
+            1usize
+        } else {
+            2 + *idx
+        }
+    });
+    let mut placed_stop_labels: Vec<(String, f32, f32)> = Vec::new();
+    for (_, x, y, accent, label) in pending_callouts {
+        let lower = label.to_lowercase();
+        let dup_near = placed_stop_labels.iter().any(|(prev, px, py)| {
+            *prev == lower && {
+                let dx = px - x;
+                let dy = py - y;
+                dx * dx + dy * dy <= 36.0 * 36.0
+            }
+        });
+        if dup_near {
+            continue;
+        }
+        if crate::map::labels::draw_stop_callout_badge(
+            &mut pixmap,
+            &mut stop_placer,
+            x,
+            y,
+            &label,
+            accent,
+            theme,
+        ) {
+            placed_stop_labels.push((lower, x, y));
+        }
     }
 
     // Convert premultiplied RGBA pixmap -> RGB8 JPEG.
@@ -1522,6 +1661,7 @@ pub fn render_story_map_snapshot(
     output_jpg: &Path,
     map_cache_root: &Path,
     map_cache_bytes: u64,
+    theme: MapTheme,
     online_access: Option<OnlineMapAccess>,
     broker: &ResourceBroker,
     cancel: &AtomicBool,
@@ -1531,6 +1671,7 @@ pub fn render_story_map_snapshot(
         stops,
         map_cache_root,
         map_cache_bytes,
+        theme,
         online_access,
         broker,
         cancel,
@@ -1793,6 +1934,7 @@ mod tests {
             &out,
             &cache.path().join("ambient.sqlite3"),
             16 * 1024 * 1024,
+            MapTheme::Light,
             None, // offline Natural Earth basemap!
             &broker,
             &cancel,

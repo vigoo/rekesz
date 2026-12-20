@@ -17,9 +17,9 @@ pub struct JustifiedOptions {
 impl Default for JustifiedOptions {
     fn default() -> Self {
         Self {
-            container_width: 1054.0,
-            target_row_height: 360.0,
-            gutter: 5.0,
+            container_width: 1440.0,
+            target_row_height: 460.0,
+            gutter: 6.0,
             max_items_per_row: 4,
         }
     }

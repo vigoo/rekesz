@@ -343,6 +343,11 @@ pub fn from_env() -> Result<Config> {
     from_cli(Cli::parse(), project_dirs()?)
 }
 
+/// Loads Rekesz's persisted configuration using default CLI options (no process argv parsing).
+pub fn load_default() -> Result<Config> {
+    from_cli(Cli::try_parse_from(["rekesz"])?, project_dirs()?)
+}
+
 #[cfg(test)]
 fn from_args_with_dirs(
     args: impl IntoIterator<Item = OsString>,

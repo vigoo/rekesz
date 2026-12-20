@@ -44,7 +44,8 @@ use super::{
     media::{render_identity_for_recipe, video_mime_type},
     read_header_dimensions, resolve_safe_story_attachment,
     routing::{
-        build_route_geojson, extract_map_preview_geometry, render_story_map_snapshot_jpeg_bytes,
+        build_route_geojson, extract_map_preview_geometry, load_route_points_from_geojson,
+        render_story_map_snapshot_jpeg_bytes,
     },
     story_attachments_dir, validate_story_relative_path,
 };
@@ -1269,35 +1270,96 @@ fn render_preview_html(state: &PreviewServerState) -> String {
         recipe_version_hash(recipe)
     };
 
-    let make_photo = |asset_id: i64| -> ResolvedPhoto {
-        let (w, h) = snap
+    let make_photo = |asset_id: i64, is_cover: bool| -> ResolvedPhoto {
+        let known_dims = snap
             .asset_dimensions
             .get(&asset_id)
             .copied()
-            .unwrap_or((1500, 1000));
+            .filter(|&(w, h)| w > 0 && h > 0);
+        let (w, h) = known_dims.unwrap_or((1500, 1000));
         let ver = asset_recipe_ver(asset_id);
+        let target_boxes: &[u32] = if is_cover {
+            &[1200, 2400]
+        } else {
+            &[960, 1800]
+        };
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        for &req_box in target_boxes {
+            // `render_preview_asset_jpeg` fits within `(req_box, req_box)` without
+            // upscaling, so advertise the true rendered width for portrait/small images
+            // and collapse duplicate tiers when the source is smaller than `req_box`.
+            let (actual_w, clamped_box) = if let Some((sw, sh)) = known_dims {
+                let long_edge = sw.max(sh);
+                let eff_box = req_box.min(long_edge).clamp(200, 2400);
+                let rw = if sw >= sh {
+                    sw.min(eff_box)
+                } else {
+                    ((u64::from(sw) * u64::from(sh.min(eff_box))) / u64::from(sh)).max(1) as u32
+                };
+                (rw, eff_box)
+            } else {
+                (req_box, req_box)
+            };
+            if entries.last().is_none_or(|&(prev_w, _)| actual_w > prev_w) {
+                entries.push((actual_w, clamped_box));
+            }
+        }
+        let jpeg_srcset = entries
+            .iter()
+            .map(|&(actual_w, req_box)| {
+                format!("{prefix}/asset/{asset_id}?w={req_box}&v={ver:x} {actual_w}w")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fallback_box = if is_cover {
+            entries.last().map(|&(_, b)| b).unwrap_or(2400)
+        } else {
+            known_dims
+                .map(|(sw, sh)| 1400u32.min(sw.max(sh)).clamp(200, 2400))
+                .unwrap_or(1400)
+        };
+        let lightbox_box = known_dims
+            .map(|(sw, sh)| 2400u32.min(sw.max(sh)).clamp(200, 2400))
+            .unwrap_or(2400);
         ResolvedPhoto {
             width: w,
             height: h,
-            fallback_src: format!("{prefix}/asset/{asset_id}?w=960&v={ver:x}"),
-            jpeg_srcset: String::new(),
+            fallback_src: format!("{prefix}/asset/{asset_id}?w={fallback_box}&v={ver:x}"),
+            jpeg_srcset,
             avif_srcset: None,
-            lightbox_href: format!("{prefix}/asset/{asset_id}?w=2000&v={ver:x}"),
+            lightbox_href: format!("{prefix}/asset/{asset_id}?w={lightbox_box}&v={ver:x}"),
         }
     };
 
+    let mut full_bleed_assets: HashSet<i64> = HashSet::new();
+    for block in &snap.story.blocks {
+        if let StoryBlock::PhotoGroup {
+            layout: super::PhotoGroupLayout::FullBleed,
+            items,
+            ..
+        } = block
+        {
+            for item in items {
+                if let StoryMediaRef::LibraryAsset { asset_id } = item.media {
+                    full_bleed_assets.insert(asset_id);
+                }
+            }
+        }
+    }
+
     if let Some(cover_id) = snap.story.cover_asset_id {
-        media.cover = Some(make_photo(cover_id));
+        media.cover = Some(make_photo(cover_id, true));
     }
     for block in &snap.story.blocks {
         match block {
             StoryBlock::PhotoGroup { items, .. } => {
                 for item in items {
                     if let StoryMediaRef::LibraryAsset { asset_id } = item.media {
+                        let is_hi_res = full_bleed_assets.contains(&asset_id);
                         media
                             .photos
                             .entry(item.media.clone())
-                            .or_insert_with(|| make_photo(asset_id));
+                            .or_insert_with(|| make_photo(asset_id, is_hi_res));
                     } else if let StoryMediaRef::StoryFile { relative_path } = &item.media {
                         let enc_rel = encode_url_path(relative_path);
                         media
@@ -1320,6 +1382,7 @@ fn render_preview_html(state: &PreviewServerState) -> String {
                 cached_route,
                 ..
             } => {
+                let story_theme = snap.story.effective_theme(&snap.site);
                 let mut resolved_map = ResolvedMap {
                     snapshot_src: None,
                     route_geojson_url: None,
@@ -1332,7 +1395,10 @@ fn render_preview_html(state: &PreviewServerState) -> String {
                     let enc_geo = encode_url_path(&route.geojson_relative_path);
                     resolved_map.route_geojson_url =
                         Some(format!("{prefix}/story-file/{enc_geo}?v={route_ver:x}"));
-                    if let Ok(dir) = story_attachments_dir(&state.library_root, &snap.story.uuid)
+                    let cached_theme = route.snapshot_theme.unwrap_or(super::StoryTheme::Dark);
+                    if cached_theme == story_theme
+                        && let Ok(dir) =
+                            story_attachments_dir(&state.library_root, &snap.story.uuid)
                         && resolve_safe_story_attachment(&dir, &format!("maps/{id}.jpg")).is_ok()
                     {
                         resolved_map.snapshot_src =
@@ -1341,8 +1407,13 @@ fn render_preview_html(state: &PreviewServerState) -> String {
                 }
                 if resolved_map.snapshot_src.is_none() {
                     let (pts, stops) = extract_map_preview_geometry(mode, cached_route.as_ref());
-                    if !pts.is_empty() || !stops.is_empty() {
-                        let hash = map_geometry_hash(&pts, &stops);
+                    if !pts.is_empty() || !stops.is_empty() || cached_route.is_some() {
+                        let hash = map_geometry_hash(
+                            &pts,
+                            &stops,
+                            story_theme,
+                            cached_route.as_ref().map(|r| r.computed_at.as_str()),
+                        );
                         resolved_map.snapshot_src =
                             Some(format!("{prefix}/map-preview/{id}.jpg?v={hash}"));
                         if resolved_map.route_geojson_url.is_none() {
@@ -1520,7 +1591,8 @@ fn render_preview_asset_jpeg(
         && dec_h > 0
         && let Ok(mut guard) = state.snapshot.lock()
     {
-        let needs_update = match guard.asset_dimensions.get(&asset_id).copied() {
+        let prev = guard.asset_dimensions.get(&asset_id).copied();
+        let needs_update = match prev {
             None => true,
             Some((prev_w, prev_h)) if prev_w > 0 && prev_h > 0 => {
                 let prev_ar = prev_w as f64 / prev_h as f64;
@@ -1530,10 +1602,30 @@ fn render_preview_asset_jpeg(
             Some(_) => true,
         };
         if needs_update {
+            // If the decoded preview hit the requested `max_width` bounding box, it was
+            // downscaled and is NOT the full source resolution. Preserve the exact
+            // aspect ratio scaled up to at least `prev_long.max(2400)` so `make_photo`
+            // never permanently downgrades `srcset` / `lightbox_href` to the first
+            // preview tier (e.g. 960px or 1200px).
+            let (stored_w, stored_h) = if dec_w.max(dec_h) >= max_width {
+                let prev_long = prev.map_or(2400, |(pw, ph)| pw.max(ph).max(2400));
+                let dec_long = dec_w.max(dec_h);
+                if dec_long < prev_long {
+                    let scale = prev_long as f64 / dec_long as f64;
+                    (
+                        ((dec_w as f64 * scale).round() as u32).max(1),
+                        ((dec_h as f64 * scale).round() as u32).max(1),
+                    )
+                } else {
+                    (dec_w, dec_h)
+                }
+            } else {
+                (dec_w, dec_h)
+            };
             let next_rev = state.snapshot_rev.fetch_add(1, Ordering::AcqRel) + 1;
             let snap = Arc::make_mut(&mut *guard);
             snap.rev = next_rev;
-            snap.asset_dimensions.insert(asset_id, (dec_w, dec_h));
+            snap.asset_dimensions.insert(asset_id, (stored_w, stored_h));
             snap.dimensions_probed_ids.insert(asset_id);
             true
         } else {
@@ -1553,8 +1645,15 @@ fn render_preview_asset_jpeg(
     Ok((bytes, recipe_ver))
 }
 
-fn map_geometry_hash(points: &[(f64, f64)], stops: &[super::MapStop]) -> u64 {
+fn map_geometry_hash(
+    points: &[(f64, f64)],
+    stops: &[super::MapStop],
+    theme: super::StoryTheme,
+    route_tag: Option<&str>,
+) -> u64 {
     let mut h = DefaultHasher::new();
+    theme.as_str().hash(&mut h);
+    route_tag.hash(&mut h);
     for &(lat, lon) in points {
         lat.to_bits().hash(&mut h);
         lon.to_bits().hash(&mut h);
@@ -1567,39 +1666,77 @@ fn map_geometry_hash(points: &[(f64, f64)], stops: &[super::MapStop]) -> u64 {
     h.finish()
 }
 
-type MapPreviewGeometry = (Vec<(f64, f64)>, Vec<super::MapStop>);
+struct MapPreviewGeometry {
+    points: Vec<(f64, f64)>,
+    stops: Vec<super::MapStop>,
+    theme: super::StoryTheme,
+    route_tag: Option<String>,
+}
 
 fn lookup_preview_map_geometry(
     state: &PreviewServerState,
     block_id: &str,
 ) -> Result<MapPreviewGeometry> {
-    let snap = state
-        .snapshot
-        .lock()
-        .map_err(|_| anyhow::anyhow!("preview lock poisoned"))?;
-    for block in &snap.story.blocks {
-        if let StoryBlock::Map {
-            id,
-            mode,
-            cached_route,
-            ..
-        } = block
-            && id == block_id
-        {
-            let (pts, stops) = extract_map_preview_geometry(mode, cached_route.as_ref());
-            if pts.is_empty() && stops.is_empty() {
-                bail!("map block has no geocoded coordinates yet");
+    let (story_uuid, story_theme, mode, cached_route) = {
+        let snap = state
+            .snapshot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("preview lock poisoned"))?;
+        let story_theme = snap.story.effective_theme(&snap.site);
+        let found = snap.story.blocks.iter().find_map(|block| {
+            if let StoryBlock::Map {
+                id,
+                mode,
+                cached_route,
+                ..
+            } = block
+                && id == block_id
+            {
+                Some((mode.clone(), cached_route.clone()))
+            } else {
+                None
             }
-            return Ok((pts, stops));
+        });
+        let Some((mode, cached_route)) = found else {
+            bail!("map block not found in story");
+        };
+        (snap.story.uuid.clone(), story_theme, mode, cached_route)
+    };
+
+    let (mut pts, mut stops) = extract_map_preview_geometry(&mode, cached_route.as_ref());
+    let mut route_tag = None;
+    if let Some(route) = &cached_route {
+        route_tag = Some(route.computed_at.clone());
+        if !route.resolved_stops.is_empty() {
+            stops = route.resolved_stops.clone();
+        }
+        if let Ok(dir) = story_attachments_dir(&state.library_root, &story_uuid)
+            && let Ok(geo_path) = resolve_safe_story_attachment(&dir, &route.geojson_relative_path)
+            && let Some(snapped_pts) = load_route_points_from_geojson(&geo_path)
+        {
+            pts = snapped_pts;
         }
     }
-    bail!("map block not found in story")
+    if pts.is_empty() && stops.is_empty() {
+        bail!("map block has no geocoded coordinates yet");
+    }
+    Ok(MapPreviewGeometry {
+        points: pts,
+        stops,
+        theme: story_theme,
+        route_tag,
+    })
 }
 
 fn render_preview_map_geojson(state: &PreviewServerState, block_id: &str) -> Result<(String, u64)> {
-    let (pts, stops) = lookup_preview_map_geometry(state, block_id)?;
-    let hash = map_geometry_hash(&pts, &stops);
-    Ok((build_route_geojson(&pts, &stops), hash))
+    let geom = lookup_preview_map_geometry(state, block_id)?;
+    let hash = map_geometry_hash(
+        &geom.points,
+        &geom.stops,
+        geom.theme,
+        geom.route_tag.as_deref(),
+    );
+    Ok((build_route_geojson(&geom.points, &geom.stops), hash))
 }
 
 fn render_preview_map_jpeg(
@@ -1609,8 +1746,13 @@ fn render_preview_map_jpeg(
     if state.shutdown.load(Ordering::Acquire) {
         bail!("preview server shutting down");
     }
-    let (pts, stops) = lookup_preview_map_geometry(state, block_id)?;
-    let hash = map_geometry_hash(&pts, &stops);
+    let geom = lookup_preview_map_geometry(state, block_id)?;
+    let hash = map_geometry_hash(
+        &geom.points,
+        &geom.stops,
+        geom.theme,
+        geom.route_tag.as_deref(),
+    );
     let key = (block_id.to_owned(), hash);
     if let Ok(cache) = state.map_preview_cache.lock()
         && let Some(cached) = cache.get(&key)
@@ -1652,10 +1794,11 @@ fn render_preview_map_jpeg(
             .context("cannot allocate temporary map cache directory")?
     };
     let bytes = Arc::new(render_story_map_snapshot_jpeg_bytes(
-        &pts,
-        &stops,
+        &geom.points,
+        &geom.stops,
         &cache_db,
         64 * 1024 * 1024,
+        crate::map::MapTheme::from(geom.theme),
         None,
         broker,
         &state.shutdown,
@@ -2017,7 +2160,8 @@ mod tests {
         assert!(page.contains("X-Content-Type-Options: nosniff"));
         assert!(page.contains("data-preview-mode=\"1\""));
         assert!(page.contains("data-preview-rev=\"1\""));
-        assert!(page.contains(&format!("/{tok}/asset/{id1}?w=960&amp;v=")));
+        assert!(page.contains(&format!("/{tok}/asset/{id1}?w=320&amp;v=")));
+        assert!(!page.contains("1800w"));
         assert!(page.contains("Cache-Control: no-store"));
 
         // 3b. SSE endpoint immediately pushes `data: reload` when client rev lags snapshot_rev.
@@ -2276,5 +2420,119 @@ mod tests {
             assert_eq!(snap.asset_paths.get(&1), Some(&p_new));
             assert!(!snap.recipes_loaded_ids.contains(&1));
         }
+    }
+
+    #[test]
+    fn preview_html_serves_high_resolution_cover_and_wide_body_srcset() {
+        let lib_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let broker = ResourceBroker::new(2, 1, 2);
+        let pipeline = RenderPipeline::with_broker(cache_dir.path().to_path_buf(), broker, 4);
+
+        let mut story = Story::new_draft("Hi-Res Cover Test");
+        story.cover_asset_id = Some(10);
+        story.blocks.push(StoryBlock::new_photo_group(
+            PhotoGroupLayout::Justified,
+            vec![PhotoGroupItem {
+                media: StoryMediaRef::LibraryAsset { asset_id: 20 },
+                full_row: false,
+                caption: None,
+                alt: None,
+            }],
+        ));
+
+        let mut paths = HashMap::new();
+        paths.insert(10, lib_dir.path().join("cover.jpg"));
+        paths.insert(20, lib_dir.path().join("body.jpg"));
+        let mut dims = HashMap::new();
+        dims.insert(10, (6000, 4000));
+        dims.insert(20, (4000, 3000));
+
+        let state = PreviewServerState::new_lightweight(
+            lib_dir.path().to_path_buf(),
+            0,
+            pipeline,
+            SiteConfig::default(),
+            story,
+            PreviewInitialData {
+                asset_paths: paths,
+                asset_dimensions: dims,
+                recipes: Some(HashMap::new()),
+                map_cache_db: None,
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let html = render_preview_html(&state);
+        assert!(
+            html.contains("/asset/10?w=2400") && html.contains("2400w"),
+            "hero cover must request 2400w high-resolution preview"
+        );
+        assert!(
+            html.contains("/asset/20?w=1800") && html.contains("1800w"),
+            "body photo must include 1800w srcset entry for wide layouts"
+        );
+    }
+
+    #[test]
+    fn preview_asset_decode_at_small_tier_does_not_downgrade_high_res_srcset() {
+        let lib_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let img_path = lib_dir.path().join("wide.jpg");
+        let img = image::RgbImage::from_fn(2000, 1000, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        img.save(&img_path).unwrap();
+
+        let broker = ResourceBroker::new(2, 1, 2);
+        let pipeline = RenderPipeline::with_broker(cache_dir.path().to_path_buf(), broker, 4);
+
+        let mut story = Story::new_draft("No Downgrade Test");
+        story.cover_asset_id = Some(1);
+        story.blocks.push(StoryBlock::new_photo_group(
+            PhotoGroupLayout::Justified,
+            vec![PhotoGroupItem {
+                media: StoryMediaRef::LibraryAsset { asset_id: 1 },
+                full_row: false,
+                caption: None,
+                alt: None,
+            }],
+        ));
+
+        let mut paths = HashMap::new();
+        paths.insert(1, img_path);
+        // Unprobed initial dimensions: first request at w=960 must preserve aspect ratio
+        // WITHOUT capping asset_dimensions at 960px and stripping 1800w/2400w tiers.
+        let state = PreviewServerState::new_lightweight(
+            lib_dir.path().to_path_buf(),
+            0,
+            pipeline,
+            SiteConfig::default(),
+            story,
+            PreviewInitialData {
+                asset_paths: paths,
+                asset_dimensions: HashMap::new(),
+                recipes: Some(HashMap::new()),
+                map_cache_db: None,
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let (_bytes, _ver) = render_preview_asset_jpeg(&state, 1, 960).unwrap();
+        let dims = state
+            .snapshot
+            .lock()
+            .unwrap()
+            .asset_dimensions
+            .get(&1)
+            .copied()
+            .unwrap();
+        assert_eq!(dims, (2400, 1200));
+
+        let html = render_preview_html(&state);
+        assert!(html.contains("/asset/1?w=2400") && html.contains("2400w"));
+        assert!(html.contains("/asset/1?w=1800") && html.contains("1800w"));
     }
 }

@@ -961,6 +961,15 @@ impl MapBounds {
     }
 }
 
+impl From<StoryTheme> for crate::map::MapTheme {
+    fn from(theme: StoryTheme) -> Self {
+        match theme {
+            StoryTheme::Dark => Self::Dark,
+            StoryTheme::Light => Self::Light,
+        }
+    }
+}
+
 /// Authoring-time computed route geometry cached locally so previews and
 /// published static sites never call routing services.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -971,6 +980,10 @@ pub struct CachedRoute {
     pub duration_seconds: f64,
     pub resolved_stops: Vec<MapStop>,
     pub computed_at: String,
+    /// Visual theme used when rendering the cached `maps/<id>.jpg` snapshot.
+    /// Legacy entries without this field default to [`StoryTheme::Dark`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_theme: Option<StoryTheme>,
 }
 
 impl CachedRoute {

@@ -147,5 +147,10 @@ path = "src/bin/develop_parity.rs"
 harness = false
 test = false
 
+[[bin]]
+name = "exposure-import"
+path = "src/bin/exposure_import.rs"
+harness = false
+
 [dev-dependencies]
 test-r = { version = "3.0.12", default-features = false }

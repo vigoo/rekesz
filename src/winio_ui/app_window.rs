@@ -121,9 +121,9 @@ use super::{
     people_view::{PeopleHitTarget, PeopleSubView, PeopleViewState, paint_people_view},
     stories_view::{
         STORY_LAYOUT_POPOVER_SIZE, StoriesCanvasState, StoriesDragKind, StoriesDragState,
-        StoriesIndexHit, StoryLayoutPopoverState, StoryPickerCanvasState, StudioBlockHit,
-        open_localhost_url_in_browser, paint_stories_index, paint_story_editor_canvas,
-        paint_story_layout_popover, paint_story_picker_canvas,
+        StoriesIndexHit, StoryLayoutPopoverState, StoryPickerCanvasState, StoryPickerHit,
+        StudioBlockHit, open_localhost_url_in_browser, paint_stories_index,
+        paint_story_editor_canvas, paint_story_layout_popover, paint_story_picker_canvas,
     },
     thumbnail_grid::{
         GridHoldPreview, GridMetrics, GridPaintContext, paint_thumbnail_grid,
@@ -486,6 +486,8 @@ pub struct AppWindow {
     capture_times: HashMap<PathBuf, SystemTime>,
     photo_coordinates: HashMap<PathBuf, GeoCoordinate>,
     selections_by_dir: BTreeMap<PathBuf, Vec<AlbumSelection>>,
+    selections_load_seq: u64,
+    selections_loaded: bool,
     selection_mode: GridSelectionMode,
     person_filter: Option<(String, HashSet<PathBuf>)>,
     grid_scroll_y: f64,
@@ -535,8 +537,9 @@ pub struct AppWindow {
     story_layout_popover_state: StoryLayoutPopoverState,
     story_picker: StoryPickerCanvasState,
     story_picker_dirs: Vec<PathBuf>,
-    story_picker_sel_names: Vec<Option<String>>,
+    story_picker_sel_names: Vec<Option<(PathBuf, String, String)>>,
     story_picker_load_seq: u64,
+    story_picker_cancel: Option<Arc<AtomicBool>>,
     story_usage_by_path: HashMap<PathBuf, Vec<String>>,
     story_usage_seq: u64,
     story_usage_cancel: Option<Arc<AtomicBool>>,
@@ -936,7 +939,11 @@ pub enum AppMessage {
         metadata: Vec<ImageOrderingMetadata>,
     },
     RecipesLoaded(HashMap<PathBuf, catalog::RecipeEntry>),
-    SelectionsLoaded(BTreeMap<PathBuf, Vec<AlbumSelection>>),
+    SelectionsLoaded {
+        root: PathBuf,
+        seq: u64,
+        selections: BTreeMap<PathBuf, Vec<AlbumSelection>>,
+    },
     HiddenSubtreesLoaded(HashSet<PathBuf>),
     ThumbnailRendered {
         path: PathBuf,
@@ -1130,8 +1137,8 @@ pub enum AppMessage {
         seq: u64,
         root: PathBuf,
         dir: PathBuf,
-        images: Vec<PathBuf>,
-        companions: HashMap<PathBuf, PathBuf>,
+        cancelled: bool,
+        result: Result<(Vec<PathBuf>, HashMap<PathBuf, PathBuf>), String>,
     },
     StoriesIndexLoaded {
         seq: u64,
@@ -3230,6 +3237,12 @@ impl AppWindow {
         }
         if let Some(studio) = self.story_studio.as_mut() {
             let sources_changed = studio.relocate_paths(moved);
+            let old_active_dir = self.story_picker.active_dir.clone();
+            let picker_tree_affected = old_active_dir.as_ref().is_some_and(|active| {
+                moved.iter().any(|(from, to)| {
+                    active.starts_with(from) || from.starts_with(active) || to.starts_with(active)
+                })
+            });
             if let Some(dir) = &mut self.story_picker.active_dir {
                 *dir = controller::relocated_by(dir, moved);
             }
@@ -3258,7 +3271,12 @@ impl AppWindow {
                 );
                 server.update_story_async(self.stories_index.site_config.clone(), story_clone);
             }
-            if sources_changed {
+            if sources_changed || picker_tree_affected {
+                // Force a fresh recursive scan when active_dir or any descendant moved/renamed
+                // so in-flight scans can't leave stale paths or a blank picker.
+                if picker_tree_affected {
+                    self.story_picker.active_dir = None;
+                }
                 self.sync_story_picker_sources_and_load()?;
             } else {
                 self.recompute_story_picker_candidates();
@@ -3763,6 +3781,10 @@ impl AppWindow {
                     cancel.store(true, Ordering::Release);
                 }
                 self.story_video_job_seq = self.story_video_job_seq.wrapping_add(1);
+                if let Some(cancel) = self.story_picker_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                    self.broker.notify_pool(ResourceKind::DiskIo);
+                }
                 self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
                 self.story_index_load_seq = self.story_index_load_seq.wrapping_add(1);
                 self.story_open_seq = self.story_open_seq.wrapping_add(1);
@@ -3834,6 +3856,27 @@ impl AppWindow {
                 self.reload_library_tree(None)?;
             }
             if root_changed {
+                self.selections_by_dir.clear();
+                self.selections_loaded = false;
+                self.selections_load_seq = self.selections_load_seq.wrapping_add(1);
+                let seq = self.selections_load_seq;
+                let selections_root = self.settings.root.clone();
+                let broker = self.broker.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let _permit = broker.acquire(
+                        ResourceKind::DiskIo,
+                        TaskPriority::Visible,
+                        cancel.as_ref(),
+                    );
+                    let selections = catalog::selections::load_album_selections(&selections_root)
+                        .unwrap_or_default();
+                    AppMessage::SelectionsLoaded {
+                        root: selections_root,
+                        seq,
+                        selections,
+                    }
+                });
                 self.refresh_story_usage_async();
             }
             if root_changed && self.directory_view_mode == DirectoryViewMode::Stories {
@@ -6381,8 +6424,14 @@ impl AppWindow {
         self.story_studio = None;
         self.cancel_story_drag();
         self.stories_canvas.scroll_y = 0.0;
+        if let Some(cancel) = self.story_picker_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
+        self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
         self.story_picker = StoryPickerCanvasState::default();
         self.story_picker_dirs.clear();
+        self.story_picker_sel_names = vec![None];
         self.scheduler.clear_scope(STORY_PICKER_SCOPE);
         self.scheduler.clear_scope(STORY_STRIP_SCOPE);
         Ok(true)
@@ -6457,32 +6506,57 @@ impl AppWindow {
     }
 
     fn load_story_picker_dir_async(&mut self, dir: PathBuf) {
+        if let Some(prev) = self.story_picker_cancel.take() {
+            prev.store(true, Ordering::Release);
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
         self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
         let seq = self.story_picker_load_seq;
         let root = self.settings.root.clone();
         self.story_picker.dir_images.clear();
         self.story_picker.visible_candidates.clear();
         self.story_picker.selected_paths.clear();
+        self.story_picker.collapsed_groups.clear();
         self.story_picker.scroll_y = 0.0;
 
+        let dir_label = path_display_name(&dir);
         let scanner = self.directory_scanner.clone();
+        let metadata_loader = self.metadata_loader.clone();
+        let broker = self.broker.clone();
         let pref = self.settings.pair_preference.into();
+        let hidden = self.hidden_subtrees.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.story_picker_cancel = Some(Arc::clone(&cancel));
         let dir_clone = dir.clone();
         spawn_blocking_msg(self.async_bridge.sender(), move || {
-            let (images, companions) = scanner
-                .scan_with_priority(
-                    &dir_clone,
-                    pref,
-                    rekesz::discovery::DirectoryScanPriority::Interactive,
-                )
-                .map(|(scan, _)| (scan.images, scan.companions))
-                .unwrap_or_default();
+            let _task = broker.track_task(
+                TrackedTaskKind::RecursiveGrid,
+                format!("Story picker: {dir_label}"),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            let outcome = controller::collect_recursive_images_cached(
+                &scanner,
+                &metadata_loader,
+                dir_clone.clone(),
+                pref,
+                &hidden,
+                Arc::clone(&cancel),
+            );
+            let cancelled = cancel.load(Ordering::Acquire)
+                || outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted);
             AppMessage::StoryPickerDirLoaded {
                 seq,
                 root,
                 dir: dir_clone,
-                images,
-                companions,
+                cancelled,
+                result: outcome
+                    .map(|(rec, _missing)| (rec.paths, rec.companions))
+                    .map_err(|e| e.to_string()),
             }
         });
     }
@@ -6499,24 +6573,52 @@ impl AppWindow {
             .and_then(|s| s.picker_active_selection.clone());
         let mut selected_idx = 0usize;
 
-        if let Some(dir) = &self.story_picker.active_dir
-            && let Some(sels) = self.selections_by_dir.get(dir)
-        {
-            for sel in sels {
-                let idx = self.story_picker_sel_names.len();
-                self.story_picker_sel_combo.push(format!(
-                    "{} ({})",
-                    sel.name,
-                    sel.members.len()
-                ))?;
-                if active_sel.as_deref() == Some(sel.name.as_str()) {
-                    selected_idx = idx;
+        if let Some(dir) = self.story_picker.active_dir.clone() {
+            // Collect selections from `dir` and all non-hidden nested subdirectories.
+            let mut matching_dirs: Vec<PathBuf> = self
+                .selections_by_dir
+                .keys()
+                .filter(|sub| {
+                    sub.starts_with(&dir)
+                        && !self
+                            .hidden_subtrees
+                            .iter()
+                            .any(|hidden| sub.starts_with(hidden))
+                })
+                .cloned()
+                .collect();
+            matching_dirs.sort();
+            for sub in matching_dirs {
+                let Some(sels) = self.selections_by_dir.get(&sub) else {
+                    continue;
+                };
+                let rel_prefix = sub
+                    .strip_prefix(&dir)
+                    .ok()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.display().to_string());
+                for sel in sels {
+                    let idx = self.story_picker_sel_names.len();
+                    let encoded_key = match &rel_prefix {
+                        Some(rel) => format!("{rel} / {}", sel.name),
+                        None => sel.name.clone(),
+                    };
+                    self.story_picker_sel_combo
+                        .push(format!("{encoded_key} ({})", sel.members.len()))?;
+                    if active_sel.as_deref() == Some(encoded_key.as_str()) {
+                        selected_idx = idx;
+                    }
+                    self.story_picker_sel_names.push(Some((
+                        sub.clone(),
+                        sel.name.clone(),
+                        encoded_key,
+                    )));
                 }
-                self.story_picker_sel_names.push(Some(sel.name.clone()));
             }
         }
         let _ = self.story_picker_sel_combo.set_selection(selected_idx);
         if selected_idx == 0
+            && self.selections_loaded
             && let Some(studio) = self.story_studio.as_mut()
         {
             studio.picker_active_selection = None;
@@ -6543,14 +6645,27 @@ impl AppWindow {
             .is_some_and(|s| s.picker_unused_only);
         let active_sel_members: Option<HashSet<PathBuf>> =
             self.story_picker.active_dir.as_ref().and_then(|dir| {
-                let sel_name = self
+                let active_key = self
                     .story_studio
                     .as_ref()
                     .and_then(|s| s.picker_active_selection.as_deref())?;
+                if let Some((sel_dir, sel_name, _)) = self
+                    .story_picker_sel_names
+                    .iter()
+                    .flatten()
+                    .find(|(_, _, key)| key == active_key)
+                {
+                    return self
+                        .selections_by_dir
+                        .get(sel_dir)?
+                        .iter()
+                        .find(|s| s.name == *sel_name)
+                        .map(|s| s.members.iter().cloned().collect());
+                }
                 self.selections_by_dir
                     .get(dir)?
                     .iter()
-                    .find(|s| s.name == sel_name)
+                    .find(|s| s.name == active_key)
                     .map(|s| s.members.iter().cloned().collect())
             });
 
@@ -8760,6 +8875,8 @@ impl Component for AppWindow {
             capture_times: HashMap::new(),
             photo_coordinates: HashMap::new(),
             selections_by_dir: BTreeMap::new(),
+            selections_load_seq: 1,
+            selections_loaded: false,
             selection_mode: GridSelectionMode::Default,
             person_filter: None,
             grid_scroll_y: 0.0,
@@ -8809,6 +8926,7 @@ impl Component for AppWindow {
             story_picker_dirs: Vec::new(),
             story_picker_sel_names: vec![None],
             story_picker_load_seq: 0,
+            story_picker_cancel: None,
             story_usage_by_path: HashMap::new(),
             story_usage_seq: 0,
             story_usage_cancel: None,
@@ -9027,10 +9145,22 @@ impl Component for AppWindow {
             AppMessage::RecipesLoaded(recipes)
         });
         let selections_root = app.settings.root.clone();
+        let selections_seq = app.selections_load_seq;
+        let selections_broker = app.broker.clone();
+        let selections_cancel = Arc::new(AtomicBool::new(false));
         spawn_blocking_msg(app.async_bridge.sender(), move || {
+            let _permit = selections_broker.acquire(
+                ResourceKind::DiskIo,
+                TaskPriority::Visible,
+                selections_cancel.as_ref(),
+            );
             let selections =
                 catalog::selections::load_album_selections(&selections_root).unwrap_or_default();
-            AppMessage::SelectionsLoaded(selections)
+            AppMessage::SelectionsLoaded {
+                root: selections_root,
+                seq: selections_seq,
+                selections,
+            }
         });
         app.refresh_story_usage_async();
         spawn_blocking_msg(app.async_bridge.sender(), || {
@@ -10074,6 +10204,13 @@ impl Component for AppWindow {
                 if self.selection_members_cancel.is_some() {
                     self.selection_members_gen = self.selection_members_gen.wrapping_add(1);
                     if let Some(prev) = self.selection_members_cancel.take() {
+                        prev.store(true, Ordering::Release);
+                        self.broker.notify_pool(ResourceKind::DiskIo);
+                    }
+                }
+                if self.story_picker_cancel.is_some() {
+                    self.story_picker_load_seq = self.story_picker_load_seq.wrapping_add(1);
+                    if let Some(prev) = self.story_picker_cancel.take() {
                         prev.store(true, Ordering::Release);
                         self.broker.notify_pool(ResourceKind::DiskIo);
                     }
@@ -12669,7 +12806,15 @@ impl Component for AppWindow {
                 }
                 Ok(true)
             }
-            AppMessage::SelectionsLoaded(selections) => {
+            AppMessage::SelectionsLoaded {
+                root,
+                seq,
+                selections,
+            } => {
+                if root != self.settings.root || seq != self.selections_load_seq {
+                    return Ok(false);
+                }
+                self.selections_loaded = true;
                 self.selections_by_dir = selections;
                 self.maybe_request_selection_members();
                 self.sync_grid_chrome()?;
@@ -15128,8 +15273,7 @@ impl Component for AppWindow {
                 let chosen = self
                     .story_picker_sel_names
                     .get(sel_idx)
-                    .cloned()
-                    .unwrap_or(None);
+                    .and_then(|entry| entry.as_ref().map(|(_, _, key)| key.clone()));
                 if let Some(studio) = self.story_studio.as_mut() {
                     studio.picker_active_selection = chosen;
                 }
@@ -15161,21 +15305,34 @@ impl Component for AppWindow {
                 seq,
                 root,
                 dir,
-                images,
-                companions,
+                cancelled,
+                result,
             } => {
-                if self.story_studio.is_none()
+                if seq == self.story_picker_load_seq {
+                    self.story_picker_cancel = None;
+                }
+                if cancelled
+                    || self.story_studio.is_none()
                     || seq != self.story_picker_load_seq
                     || root != self.settings.root
                     || self.story_picker.active_dir.as_ref() != Some(&dir)
                 {
                     return Ok(false);
                 }
-                self.companions.extend(companions);
-                self.story_picker.dir_images = images;
-                self.recompute_story_picker_candidates();
-                self.sync_stories_chrome()?;
-                Ok(true)
+                match result {
+                    Ok((images, companions)) => {
+                        self.companions.extend(companions);
+                        self.story_picker.dir_images = images;
+                        self.recompute_story_picker_candidates();
+                        self.sync_stories_chrome()?;
+                        Ok(true)
+                    }
+                    Err(err) => {
+                        self.status_label
+                            .set_text(format!("Story picker scan failed: {err}"))?;
+                        Ok(false)
+                    }
+                }
             }
             AppMessage::StoriesIndexLoaded {
                 seq,
@@ -15581,32 +15738,57 @@ impl Component for AppWindow {
                 if ev.button != MouseButton::Left || self.story_studio.is_none() {
                     return Ok(false);
                 }
-                if let Some(path) = self.story_picker.hit(ev.pos).cloned() {
-                    let now = Instant::now();
-                    let is_double =
-                        self.story_picker
-                            .last_click
-                            .as_ref()
-                            .is_some_and(|(prev_p, prev_t)| {
-                                prev_p == &path
-                                    && now.duration_since(*prev_t) <= Duration::from_millis(450)
-                            });
-                    self.story_picker.last_click = Some((path.clone(), now));
-                    if is_double {
+                match self.story_picker.hit(ev.pos).cloned() {
+                    Some(StoryPickerHit::GroupHeader(group_key)) => {
                         self.story_picker.last_click = None;
-                        self.add_paths_to_active_story(std::slice::from_ref(&path), false)?;
+                        if ev.modifiers.contains_primary() {
+                            let group_paths = self.story_picker.paths_in_group(&group_key);
+                            let all_selected = !group_paths.is_empty()
+                                && group_paths
+                                    .iter()
+                                    .all(|p| self.story_picker.selected_paths.contains(p));
+                            if all_selected {
+                                for p in &group_paths {
+                                    self.story_picker.selected_paths.remove(p);
+                                }
+                            } else {
+                                self.story_picker.collapsed_groups.remove(&group_key);
+                                for p in group_paths {
+                                    self.story_picker.selected_paths.insert(p);
+                                }
+                            }
+                        } else if !self.story_picker.collapsed_groups.remove(&group_key) {
+                            self.story_picker.collapsed_groups.insert(group_key);
+                        }
+                        self.sync_stories_chrome()?;
                         return Ok(true);
                     }
-                    if ev.modifiers.contains_primary() {
-                        if !self.story_picker.selected_paths.remove(&path) {
+                    Some(StoryPickerHit::Photo(path)) => {
+                        let now = Instant::now();
+                        let is_double = self.story_picker.last_click.as_ref().is_some_and(
+                            |(prev_p, prev_t)| {
+                                prev_p == &path
+                                    && now.duration_since(*prev_t) <= Duration::from_millis(450)
+                            },
+                        );
+                        self.story_picker.last_click = Some((path.clone(), now));
+                        if is_double {
+                            self.story_picker.last_click = None;
+                            self.add_paths_to_active_story(std::slice::from_ref(&path), false)?;
+                            return Ok(true);
+                        }
+                        if ev.modifiers.contains_primary() {
+                            if !self.story_picker.selected_paths.remove(&path) {
+                                self.story_picker.selected_paths.insert(path);
+                            }
+                        } else {
+                            self.story_picker.selected_paths.clear();
                             self.story_picker.selected_paths.insert(path);
                         }
-                    } else {
-                        self.story_picker.selected_paths.clear();
-                        self.story_picker.selected_paths.insert(path);
+                        self.sync_stories_chrome()?;
+                        return Ok(true);
                     }
-                    self.sync_stories_chrome()?;
-                    return Ok(true);
+                    None => {}
                 }
                 Ok(false)
             }
@@ -15802,6 +15984,11 @@ impl Component for AppWindow {
                 let map_cache_root = self.settings.cache_root.join("map");
                 let map_cache_bytes = self.settings.map_cache_bytes;
                 let routing_settings = self.stories_index.site_config.routing_settings.clone();
+                let map_theme = self
+                    .story_studio
+                    .as_ref()
+                    .map(|s| s.story.effective_theme(&self.stories_index.site_config))
+                    .unwrap_or(self.stories_index.site_config.default_theme);
                 let broker = self.broker.clone();
                 let tx = self.async_bridge.sender();
 
@@ -15828,6 +16015,7 @@ impl Component for AppWindow {
                                 &routing_settings,
                                 &map_cache_root,
                                 map_cache_bytes,
+                                map_theme,
                                 access,
                                 &broker,
                                 &cancel,
@@ -15851,6 +16039,7 @@ impl Component for AppWindow {
                                 &routing_settings,
                                 &map_cache_root,
                                 map_cache_bytes,
+                                map_theme,
                                 online_access,
                                 &broker,
                                 &cancel,
@@ -15932,6 +16121,11 @@ impl Component for AppWindow {
                 let root = self.settings.root.clone();
                 let map_cache_root = self.settings.cache_root.join("map");
                 let map_cache_bytes = self.settings.map_cache_bytes;
+                let map_theme = self
+                    .story_studio
+                    .as_ref()
+                    .map(|s| s.story.effective_theme(&self.stories_index.site_config))
+                    .unwrap_or(self.stories_index.site_config.default_theme);
                 let online_access =
                     OnlineMapAccess::from_permission(self.settings.online_map_permission);
                 let broker = self.broker.clone();
@@ -15945,6 +16139,7 @@ impl Component for AppWindow {
                         &gpx_path,
                         &map_cache_root,
                         map_cache_bytes,
+                        map_theme,
                         online_access,
                         &broker,
                         &cancel,
@@ -19438,6 +19633,207 @@ mod stub_tests {
             assert!(
                 drafted_opened,
                 "Auto-Draft must persist a 2-photo story and open it in Studio"
+            );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_story_picker_loads_nested_subdirectories() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let trip = root.path().join("2023").join("RoadTrip");
+        let day1 = trip.join("2023-08-16");
+        let day2 = trip.join("2023-08-17").join("mobil");
+        std::fs::create_dir_all(&day1).unwrap();
+        std::fs::create_dir_all(&day2).unwrap();
+        let morning = day1.join("01_morning.png");
+        let evening = day2.join("02_evening.png");
+        write_tiny_png(&morning);
+        write_tiny_png(&evening);
+
+        // Save a selection inside a nested day folder to verify recursive selection discovery.
+        rekesz::catalog::selections::save_album_selections(
+            root.path(),
+            &day1,
+            &[rekesz::catalog::selections::AlbumSelection {
+                name: "Highlights".to_owned(),
+                members: vec![morning.clone()],
+                created_at: "2023-08-16T10:00:00Z".to_owned(),
+            }],
+        )
+        .unwrap();
+
+        // Pre-create a draft story whose pinned source is the parent `trip` folder,
+        // which has NO direct photo files — only nested day subdirectories.
+        let mut story = rekesz::stories::Story::new_draft("Nested Trip");
+        story.sources.push(rekesz::stories::StorySource {
+            directory: trip.clone(),
+            default_selection_name: None,
+        });
+        rekesz::catalog::stories::save_story(root.path(), &story).unwrap();
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-stories-nested-picker-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+
+            let stories_btn =
+                test_driver::find_widget(WidgetKind::ToggleButton, "Stories").unwrap();
+            assert!(test_driver::click_button(stories_btn));
+            let open_enabled =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Open")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                        && test_driver::find_widget(WidgetKind::Button, "Open")
+                            .and_then(test_driver::widget_enabled)
+                            == Some(true)
+                })
+                .await;
+            assert!(open_enabled, "Open must be enabled for saved draft");
+
+            let open_btn = test_driver::find_widget(WidgetKind::Button, "Open").unwrap();
+            assert!(test_driver::click_button(open_btn));
+            let in_studio =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "+ Pin…")
+                        .and_then(test_driver::widget_visible)
+                        == Some(true)
+                })
+                .await;
+            assert!(in_studio, "Story Studio must open");
+
+            let picker_canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)
+                .into_iter()
+                .find(|&id| {
+                    test_driver::widget_visible(id) == Some(true)
+                        && test_driver::widget_rect(id)
+                            .is_some_and(|r| r.size.width > 50.0 && r.size.width < 420.0)
+                })
+                .expect("visible story_picker_canvas");
+
+            // Wait for the recursive picker scan to finish and click the first nested thumbnail
+            // below the 26px subfolder section header (header sits at y=8..34, thumb starts at y=40).
+            let add_enabled =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let _ = test_driver::canvas_mouse_down(
+                        picker_canvas,
+                        MouseEvent::new(
+                            Point::new(30.0, 60.0),
+                            MouseButton::Left,
+                            Modifiers::empty(),
+                            1,
+                        ),
+                    );
+                    test_driver::find_widget(WidgetKind::Button, "+ Add (1)")
+                        .and_then(test_driver::widget_enabled)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                add_enabled,
+                "Story Picker must recursively load photos under subfolder section headers"
+            );
+
+            let add_btn = test_driver::find_widget(WidgetKind::Button, "+ Add (1)").unwrap();
+            assert!(test_driver::click_button(add_btn));
+            let photo_added =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    rekesz::catalog::stories::list_story_summaries(root.path())
+                        .ok()
+                        .and_then(|s| s.first().map(|x| x.photo_count))
+                        == Some(1)
+                })
+                .await;
+            assert!(
+                photo_added,
+                "Adding a nested-folder photo from Story Picker must persist it into the story"
+            );
+
+            // Click the first subfolder header (y=20) to collapse it; clicking where its
+            // thumbnail used to be (y=50) now hits the second subfolder header instead of a photo.
+            assert!(test_driver::canvas_mouse_down(
+                picker_canvas,
+                MouseEvent::new(
+                    Point::new(30.0, 20.0),
+                    MouseButton::Left,
+                    Modifiers::empty(),
+                    1,
+                ),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_mouse_down(
+                picker_canvas,
+                MouseEvent::new(
+                    Point::new(30.0, 50.0),
+                    MouseButton::Left,
+                    Modifiers::empty(),
+                    1,
+                ),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                test_driver::find_widget(WidgetKind::Button, "+ Add (1)").is_none(),
+                "Collapsed subfolder must hide its thumbnails from hit-testing"
+            );
+
+            // Click the first subfolder header again to re-expand it and select its thumbnail.
+            assert!(test_driver::canvas_mouse_down(
+                picker_canvas,
+                MouseEvent::new(
+                    Point::new(30.0, 20.0),
+                    MouseButton::Left,
+                    Modifiers::empty(),
+                    1,
+                ),
+            ));
+            let reexpanded =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    let _ = test_driver::canvas_mouse_down(
+                        picker_canvas,
+                        MouseEvent::new(
+                            Point::new(30.0, 60.0),
+                            MouseButton::Left,
+                            Modifiers::empty(),
+                            1,
+                        ),
+                    );
+                    test_driver::find_widget(WidgetKind::Button, "+ Add (1)")
+                        .and_then(test_driver::widget_enabled)
+                        == Some(true)
+                })
+                .await;
+            assert!(
+                reexpanded,
+                "Clicking a collapsed subfolder header again must re-expand its thumbnails"
+            );
+
+            // Verify nested-subfolder selections are discovered in the Story Picker selection combo.
+            let sel_combo = test_driver::find_widgets_by_kind(WidgetKind::ComboBox)
+                .into_iter()
+                .find(|&id| {
+                    test_driver::widget_visible(id) == Some(true)
+                        && test_driver::widget_text(id).as_deref() == Some("All photos")
+                })
+                .expect("visible story_picker_sel_combo");
+            let nested_sel_loaded =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::select_combo_item(sel_combo, 1)
+                        && test_driver::widget_text(sel_combo).as_deref()
+                            == Some("2023-08-16 / Highlights (1)")
+                })
+                .await;
+            assert!(
+                nested_sel_loaded,
+                "Story Picker must discover saved selections inside nested subdirectories"
             );
 
             Ok::<(), anyhow::Error>(())

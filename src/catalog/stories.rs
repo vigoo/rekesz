@@ -1216,6 +1216,7 @@ mod tests {
                     duration_seconds: 21_600.0,
                     resolved_stops: vec![],
                     computed_at: "2026-08-17T10:00:00Z".to_owned(),
+                    snapshot_theme: None,
                 }),
                 bounds: Some(MapBounds {
                     min_lat: 47.0,

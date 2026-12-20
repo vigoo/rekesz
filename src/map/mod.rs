@@ -1,6 +1,7 @@
 use crate::config::OnlineMapPermission;
 use crate::metadata::GeoCoordinate;
 
+pub mod labels;
 pub mod network;
 pub mod renderer;
 
@@ -32,6 +33,16 @@ impl OnlineMapAccess {
     pub fn accepts_resource(self, resource: &str) -> bool {
         is_allowed_provider_resource(resource)
     }
+}
+
+/// Visual color palette for rendered maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MapTheme {
+    /// Dark atlas theme (used for dark stories and the in-app Map View).
+    #[default]
+    Dark,
+    /// Light editorial atlas theme (used for light-theme stories).
+    Light,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

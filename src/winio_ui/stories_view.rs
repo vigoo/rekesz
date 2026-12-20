@@ -1470,6 +1470,24 @@ pub fn paint_story_layout_popover(
     Ok(())
 }
 
+/// A subfolder group inside the Story Picker canvas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoryPickerGroup {
+    /// Platform-independent relative subfolder key (`""` for files directly in `active_dir`).
+    pub key: String,
+    /// Human-readable header label (e.g. `"2023-08-16"`, `"2023-08-17 / mobil"`).
+    pub label: String,
+    /// Visible candidate photos inside this subfolder, in capture order.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Hit-test target inside the Story Picker canvas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoryPickerHit {
+    Photo(PathBuf),
+    GroupHeader(String),
+}
+
 /// UI state for the Multi-Directory Story Picker Drawer (`splitter.first()`).
 #[derive(Default)]
 pub struct StoryPickerCanvasState {
@@ -1483,31 +1501,108 @@ pub struct StoryPickerCanvasState {
     pub selected_paths: HashSet<PathBuf>,
     /// Photo paths already placed inside the currently open story.
     pub used_paths: HashSet<PathBuf>,
+    /// Relative subfolder keys currently collapsed by the user.
+    pub collapsed_groups: HashSet<String>,
     pub scroll_y: f64,
     pub total_height: f64,
-    pub hits: Vec<(Rect, PathBuf)>,
+    pub hits: Vec<(Rect, StoryPickerHit)>,
     pub last_click: Option<(PathBuf, std::time::Instant)>,
 }
 
 impl StoryPickerCanvasState {
-    pub fn hit(&self, pt: Point) -> Option<&PathBuf> {
+    pub fn hit(&self, pt: Point) -> Option<&StoryPickerHit> {
         self.hits
             .iter()
             .rev()
             .find(|(r, _)| r.contains(pt))
-            .map(|(_, p)| p)
+            .map(|(_, h)| h)
+    }
+
+    /// Groups `visible_candidates` by their subfolder relative to `active_dir`,
+    /// preserving first-seen chronological order across subfolders and capture order
+    /// within each subfolder. Returns `(show_headers, groups)`.
+    pub fn grouped_candidates(&self) -> (bool, Vec<StoryPickerGroup>) {
+        let root_label = self
+            .active_dir
+            .as_ref()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Folder")
+            .to_owned();
+
+        let mut groups: Vec<StoryPickerGroup> = Vec::new();
+        let mut group_idx_by_key: HashMap<String, usize> = HashMap::new();
+
+        for path in &self.visible_candidates {
+            let (key, label) = self.subfolder_key_and_label(path, &root_label);
+            if let Some(&idx) = group_idx_by_key.get(&key) {
+                groups[idx].paths.push(path.clone());
+            } else {
+                let idx = groups.len();
+                group_idx_by_key.insert(key.clone(), idx);
+                groups.push(StoryPickerGroup {
+                    key,
+                    label,
+                    paths: vec![path.clone()],
+                });
+            }
+        }
+
+        let show_headers = groups.len() > 1 || groups.first().is_some_and(|g| !g.key.is_empty());
+        (show_headers, groups)
+    }
+
+    fn subfolder_key_and_label(
+        &self,
+        path: &std::path::Path,
+        root_label: &str,
+    ) -> (String, String) {
+        let Some(active_dir) = self.active_dir.as_ref() else {
+            return (String::new(), root_label.to_owned());
+        };
+        let Some(parent) = path.parent() else {
+            return (String::new(), root_label.to_owned());
+        };
+        let Ok(rel) = parent.strip_prefix(active_dir) else {
+            return (String::new(), root_label.to_owned());
+        };
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if comps.is_empty() {
+            (String::new(), root_label.to_owned())
+        } else {
+            (comps.join("/"), comps.join(" / "))
+        }
+    }
+
+    pub fn paths_in_group(&self, key: &str) -> Vec<PathBuf> {
+        self.grouped_candidates()
+            .1
+            .into_iter()
+            .find(|g| g.key == key)
+            .map(|g| g.paths)
+            .unwrap_or_default()
     }
 
     pub fn ordered_selected(&self) -> Vec<PathBuf> {
-        self.visible_candidates
-            .iter()
-            .filter(|p| self.selected_paths.contains(*p))
-            .cloned()
+        let (_, groups) = self.grouped_candidates();
+        groups
+            .into_iter()
+            .flat_map(|g| g.paths)
+            .filter(|p| self.selected_paths.contains(p))
             .collect()
     }
 }
 
-/// Paints the Story Picker thumbnail grid inside `splitter.first()`.
+/// Paints the Story Picker thumbnail grid inside `splitter.first()`, grouping
+/// photos under collapsible subfolder headers whenever nested subdirectories
+/// are present.
 /// Returns `(device_lost, visible_paths_to_schedule)`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_story_picker_canvas(
@@ -1527,10 +1622,16 @@ pub fn paint_story_picker_canvas(
     ctx.clear(palette.photo_canvas_bg())?;
     let pad = 8.0;
     let gap = 6.0;
+    let header_h = 26.0;
+    let header_gap = 6.0;
+    let section_gap = 12.0;
+    let collapsed_gap = 4.0;
     let text_color = ui::rgb(ui::TEXT_EMPHASIS);
     let muted_color = ui::rgb(ui::TEXT_DIM);
     let caption_font = ui::canvas_font(10.0, FontWeight::Normal);
     let badge_font = ui::canvas_font(10.0, FontWeight::Bold);
+    let header_font = ui::canvas_font(11.5, FontWeight::SemiBold);
+    let count_font = ui::canvas_font(10.0, FontWeight::SemiBold);
 
     if picker.visible_candidates.is_empty() {
         picker.scroll_y = 0.0;
@@ -1555,99 +1656,281 @@ pub fn paint_story_picker_canvas(
     let cols = if usable_w >= 190.0 { 2 } else { 1 };
     let cell_w = ((usable_w - gap * (cols - 1) as f64) / cols as f64).max(60.0);
     let cell_h = cell_w * 0.78 + 18.0;
-    let rows = picker.visible_candidates.len().div_ceil(cols);
-    picker.total_height =
-        (pad * 2.0 + rows as f64 * cell_h + rows.saturating_sub(1) as f64 * gap).max(size.height);
+
+    let (show_headers, groups) = picker.grouped_candidates();
+
+    // First pass: compute exact content height so scroll clamping is stable.
+    let mut content_h = pad;
+    for (gi, group) in groups.iter().enumerate() {
+        if show_headers {
+            if gi > 0 {
+                let prev_collapsed = picker.collapsed_groups.contains(&groups[gi - 1].key);
+                content_h += if prev_collapsed {
+                    collapsed_gap
+                } else {
+                    section_gap
+                };
+            }
+            content_h += header_h;
+            if picker.collapsed_groups.contains(&group.key) {
+                continue;
+            }
+            content_h += header_gap;
+        }
+        let rows = group.paths.len().div_ceil(cols);
+        content_h += rows as f64 * cell_h + rows.saturating_sub(1) as f64 * gap;
+    }
+    content_h += pad;
+
+    picker.total_height = content_h.max(size.height);
     let max_scroll = (picker.total_height - size.height).max(0.0);
     picker.scroll_y = picker.scroll_y.clamp(0.0, max_scroll);
 
-    for (idx, path) in picker.visible_candidates.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let x = pad + col as f64 * (cell_w + gap);
-        let y = pad + row as f64 * (cell_h + gap) - picker.scroll_y;
-        if y + cell_h < 0.0 || y > size.height {
-            continue;
-        }
-        visible_paths.push(path.clone());
-        let cell_rect = Rect::new(Point::new(x, y), Size::new(cell_w, cell_h));
-        let img_rect = Rect::new(
-            Point::new(x + 2.0, y + 2.0),
-            Size::new((cell_w - 4.0).max(1.0), (cell_h - 20.0).max(1.0)),
-        );
-        let selected = picker.selected_paths.contains(path);
-        let used = picker.used_paths.contains(path);
+    // Second pass: paint visible headers and thumbnail cells.
+    let mut cur_y = pad;
+    for (gi, group) in groups.iter().enumerate() {
+        let collapsed = show_headers && picker.collapsed_groups.contains(&group.key);
+        if show_headers {
+            if gi > 0 {
+                let prev_collapsed = picker.collapsed_groups.contains(&groups[gi - 1].key);
+                cur_y += if prev_collapsed {
+                    collapsed_gap
+                } else {
+                    section_gap
+                };
+            }
+            let hy = cur_y - picker.scroll_y;
+            if hy + header_h >= 0.0 && hy <= size.height {
+                let header_rect = Rect::new(Point::new(pad, hy), Size::new(usable_w, header_h));
+                ctx.fill_rect(SolidColorBrush::new(ui::rgb(ui::PANEL)), header_rect)?;
+                ctx.draw_rect(
+                    BrushPen::new(SolidColorBrush::new(ui::rgb(ui::BORDER)), 1.0),
+                    header_rect,
+                )?;
 
-        ctx.fill_rect(SolidColorBrush::new(palette.tile_surface()), cell_rect)?;
-        ctx.fill_rect(SolidColorBrush::new(ui::rgb(ui::CANVAS_DEEP)), img_rect)?;
+                let used_in_group = group
+                    .paths
+                    .iter()
+                    .filter(|p| picker.used_paths.contains(*p))
+                    .count();
+                let total_in_group = group.paths.len();
+                let count_text = if used_in_group > 0 {
+                    format!("{used_in_group}/{total_in_group}")
+                } else {
+                    format!("{total_in_group}")
+                };
+                let badge_w = (count_text.len() as f64 * 6.5 + 12.0).clamp(24.0, 64.0);
+                let badge_rect = Rect::new(
+                    Point::new(pad + usable_w - badge_w - 5.0, hy + 5.0),
+                    Size::new(badge_w, 16.0),
+                );
+                let (badge_fill, badge_border, badge_fg) = if used_in_group == total_in_group {
+                    (ui::rgb(ui::SUCCESS), ui::rgb(ui::SUCCESS), text_color)
+                } else if used_in_group > 0 {
+                    (
+                        ui::rgb(ui::PANEL_SUNK),
+                        ui::rgb(ui::SUCCESS),
+                        ui::rgb(ui::TEXT),
+                    )
+                } else {
+                    (
+                        ui::rgb(ui::PANEL_SUNK),
+                        ui::rgb(ui::BORDER_STRONG),
+                        muted_color,
+                    )
+                };
+                let _ = draw_badge(
+                    ctx,
+                    badge_rect,
+                    badge_fill,
+                    badge_border,
+                    badge_fg,
+                    count_font.clone(),
+                    &count_text,
+                );
 
-        let (display_path, identity) = resolve_thumb(path);
-        match thumbnails.state_for_variant(&display_path, identity, thumb_variant) {
-            PreviewState::Loaded(preview) => match image_cache.get_or_upload(ctx, &preview.image) {
-                Ok(img) => {
-                    let (iw, ih) = preview.metadata.output_dimensions;
-                    let fit = fitted_rect(img_rect, iw, ih);
-                    if let Err(err) = ctx.draw_image(img, fit, None)
-                        && err.is_device_lost()
-                    {
-                        device_lost = true;
-                    }
-                }
-                Err(err) if err.is_device_lost() => device_lost = true,
-                Err(_) => {}
-            },
-            PreviewState::Error(_) => {
+                let chevron = if collapsed { "▸" } else { "▾" };
+                let heading = format!("{chevron} {}", group.label);
+                let title_max_w = (usable_w - badge_w - 18.0).max(24.0);
                 let _ = draw_truncated_text(
                     ctx,
-                    ui::rgb(0xf87171),
+                    text_color,
+                    header_font.clone(),
+                    Point::new(pad + 6.0, hy + 6.0),
+                    title_max_w,
+                    &heading,
+                );
+
+                picker
+                    .hits
+                    .push((header_rect, StoryPickerHit::GroupHeader(group.key.clone())));
+            }
+            cur_y += header_h;
+            if collapsed {
+                continue;
+            }
+            cur_y += header_gap;
+        }
+
+        for (idx, path) in group.paths.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x = pad + col as f64 * (cell_w + gap);
+            let y = cur_y + row as f64 * (cell_h + gap) - picker.scroll_y;
+            if y + cell_h < 0.0 || y > size.height {
+                continue;
+            }
+            visible_paths.push(path.clone());
+            let cell_rect = Rect::new(Point::new(x, y), Size::new(cell_w, cell_h));
+            let img_rect = Rect::new(
+                Point::new(x + 2.0, y + 2.0),
+                Size::new((cell_w - 4.0).max(1.0), (cell_h - 20.0).max(1.0)),
+            );
+            let selected = picker.selected_paths.contains(path);
+            let used = picker.used_paths.contains(path);
+
+            ctx.fill_rect(SolidColorBrush::new(palette.tile_surface()), cell_rect)?;
+            ctx.fill_rect(SolidColorBrush::new(ui::rgb(ui::CANVAS_DEEP)), img_rect)?;
+
+            let (display_path, identity) = resolve_thumb(path);
+            match thumbnails.state_for_variant(&display_path, identity, thumb_variant) {
+                PreviewState::Loaded(preview) => {
+                    match image_cache.get_or_upload(ctx, &preview.image) {
+                        Ok(img) => {
+                            let (iw, ih) = preview.metadata.output_dimensions;
+                            let fit = fitted_rect(img_rect, iw, ih);
+                            if let Err(err) = ctx.draw_image(img, fit, None)
+                                && err.is_device_lost()
+                            {
+                                device_lost = true;
+                            }
+                        }
+                        Err(err) if err.is_device_lost() => device_lost = true,
+                        Err(_) => {}
+                    }
+                }
+                PreviewState::Error(_) => {
+                    let _ = draw_truncated_text(
+                        ctx,
+                        ui::rgb(ui::ERROR_TEXT),
+                        badge_font.clone(),
+                        Point::new(img_rect.origin.x + 6.0, img_rect.origin.y + 18.0),
+                        (img_rect.size.width - 12.0).max(20.0),
+                        "Error",
+                    );
+                }
+                _ => {}
+            }
+
+            let border = if selected {
+                palette.accent()
+            } else {
+                palette.tile_border()
+            };
+            let thickness = if selected { 2.0 } else { 1.0 };
+            ctx.draw_rect(
+                BrushPen::new(SolidColorBrush::new(border), thickness),
+                cell_rect,
+            )?;
+
+            if used {
+                let badge_rect = Rect::new(
+                    Point::new(x + cell_w - 24.0, y + 4.0),
+                    Size::new(20.0, 16.0),
+                );
+                let _ = draw_badge(
+                    ctx,
+                    badge_rect,
+                    ui::rgb(ui::SUCCESS),
+                    ui::rgb(ui::SUCCESS),
+                    text_color,
                     badge_font.clone(),
-                    Point::new(img_rect.origin.x + 6.0, img_rect.origin.y + 18.0),
-                    (img_rect.size.width - 12.0).max(20.0),
-                    "Error",
+                    "✓",
                 );
             }
-            _ => {}
-        }
 
-        let border = if selected {
-            palette.accent()
-        } else {
-            palette.tile_border()
-        };
-        let thickness = if selected { 2.0 } else { 1.0 };
-        ctx.draw_rect(
-            BrushPen::new(SolidColorBrush::new(border), thickness),
-            cell_rect,
-        )?;
-
-        if used {
-            let badge_rect = Rect::new(
-                Point::new(x + cell_w - 24.0, y + 4.0),
-                Size::new(20.0, 16.0),
-            );
-            let _ = draw_badge(
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("photo");
+            let _ = draw_truncated_text(
                 ctx,
-                badge_rect,
-                ui::rgb(0x16a34a),
-                ui::rgb(0x16a34a),
-                ui::rgb(0xffffff),
-                badge_font.clone(),
-                "✓",
+                if selected { text_color } else { muted_color },
+                caption_font.clone(),
+                Point::new(x + 4.0, y + cell_h - 16.0),
+                (cell_w - 8.0).max(20.0),
+                fname,
             );
+
+            picker
+                .hits
+                .push((cell_rect, StoryPickerHit::Photo(path.clone())));
         }
 
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("photo");
-        let _ = draw_truncated_text(
-            ctx,
-            if selected { text_color } else { muted_color },
-            caption_font.clone(),
-            Point::new(x + 4.0, y + cell_h - 16.0),
-            (cell_w - 8.0).max(20.0),
-            fname,
-        );
-
-        picker.hits.push((cell_rect, path.clone()));
+        let rows = group.paths.len().div_ceil(cols);
+        cur_y += rows as f64 * cell_h + rows.saturating_sub(1) as f64 * gap;
     }
 
     Ok((device_lost, visible_paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use test_r::test;
+
+    use super::*;
+
+    #[test]
+    fn story_picker_flat_folder_stays_ungrouped() {
+        let root = PathBuf::from("/photos/2025/Beach");
+        let mut picker = StoryPickerCanvasState {
+            active_dir: Some(root.clone()),
+            visible_candidates: vec![root.join("a.jpg"), root.join("b.jpg")],
+            ..Default::default()
+        };
+        let (show_headers, groups) = picker.grouped_candidates();
+        assert!(!show_headers);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].key, "");
+        assert_eq!(groups[0].paths.len(), 2);
+
+        picker.selected_paths.insert(root.join("b.jpg"));
+        assert_eq!(picker.ordered_selected(), vec![root.join("b.jpg")]);
+    }
+
+    #[test]
+    fn story_picker_nested_folders_group_by_subfolder_in_chronological_order() {
+        let root = PathBuf::from("/photos/2023/Motorozás");
+        let day1_a = root.join("2023-08-16").join("IMG_001.JPG");
+        let day2_mob = root.join("2023-08-17").join("mobil").join("IMG_002.HEIC");
+        let day1_b = root.join("2023-08-16").join("IMG_003.JPG");
+        let direct = root.join("overview.jpg");
+
+        let mut picker = StoryPickerCanvasState {
+            active_dir: Some(root),
+            visible_candidates: vec![
+                day1_a.clone(),
+                day2_mob.clone(),
+                day1_b.clone(),
+                direct.clone(),
+            ],
+            ..Default::default()
+        };
+
+        let (show_headers, groups) = picker.grouped_candidates();
+        assert!(show_headers);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].key, "2023-08-16");
+        assert_eq!(groups[0].label, "2023-08-16");
+        assert_eq!(groups[0].paths, vec![day1_a.clone(), day1_b.clone()]);
+        assert_eq!(groups[1].key, "2023-08-17/mobil");
+        assert_eq!(groups[1].label, "2023-08-17 / mobil");
+        assert_eq!(groups[1].paths, vec![day2_mob.clone()]);
+        assert_eq!(groups[2].key, "");
+        assert_eq!(groups[2].label, "Motorozás");
+        assert_eq!(groups[2].paths, vec![direct.clone()]);
+
+        // `ordered_selected()` follows visual grouped order (day1_a, day1_b before day2_mob).
+        picker.selected_paths.insert(day2_mob.clone());
+        picker.selected_paths.insert(day1_b.clone());
+        picker.selected_paths.insert(day1_a.clone());
+        assert_eq!(picker.ordered_selected(), vec![day1_a, day1_b, day2_mob]);
+    }
 }

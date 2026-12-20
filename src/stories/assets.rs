@@ -7,10 +7,10 @@ pub const STORY_CSS: &str = r#"/* Rekesz Photo Stories — Editorial Dark & Ligh
 :root {
   --font-serif: "EB Garamond", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
   --font-sans: "Montserrat", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --prose-max: 667px;
-  --inset-max: 700px;
-  --grid-max: 1054px;
-  --gutter: 5px;
+  --prose-max: 680px;
+  --inset-max: 720px;
+  --grid-max: min(100%, max(var(--prose-max), min(84vw, 1680px)));
+  --gutter: 6px;
   --radius: 2px;
 }
 
@@ -196,7 +196,8 @@ body.index-page {
 /* ─── Story Cover Hero ────────────────────────────────────────── */
 .story-hero {
   position: relative;
-  min-height: 92vh;
+  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -410,7 +411,7 @@ body.index-page {
 
 /* ─── Map Block ───────────────────────────────────────────────── */
 .map-block {
-  max-width: 648px;
+  max-width: min(100%, max(var(--prose-max), min(84vw, 960px)));
   margin: 24px auto 44px;
   padding: 0 24px;
 }
@@ -844,7 +845,10 @@ body[data-preview-mode="1"] .photo-tile.drag-over {
 
 /* ─── Mobile Breakpoint ───────────────────────────────────────── */
 @media (max-width: 640px) {
+  :root { --grid-max: 100%; }
   body { font-size: 18px; }
+  .map-block { max-width: 100%; padding: 0 12px; }
+  .video-block { padding: 0 12px; }
   .story-card { min-height: 260px; aspect-ratio: 4 / 3; }
   .overview-map-frame { min-height: 260px; aspect-ratio: 4 / 3; }
   .photo-group { padding: 0 8px; gap: 4px; }
