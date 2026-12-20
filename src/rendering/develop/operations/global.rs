@@ -167,12 +167,12 @@ impl DevelopAction for Global<'_> {
 
     fn apply(&self, image: &mut RgbaImage, cancelled: &AtomicBool) -> image::ImageResult<()> {
         check(cancelled)?;
-        let exposure = 2.0_f32.powf(
-            self.exposure_ev
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .clamp(-5.0, 5.0),
-        );
+        let exposure_ev = self
+            .exposure_ev
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-5.0, 5.0);
+        let exposure = 2.0_f32.powf(exposure_ev);
         let contrast = finite_slider(self.contrast);
         let highlights = finite_slider(self.highlights);
         let shadows = finite_slider(self.shadows);
@@ -224,7 +224,7 @@ impl DevelopAction for Global<'_> {
         } else {
             None
         };
-        let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || whites > 0.0 || blacks < 0.0 {
+        let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || blacks < 0.0 {
             estimate_perceptual_percentiles(&linear, cancelled)?
         } else {
             (0.04, 0.85)
@@ -283,8 +283,8 @@ impl DevelopAction for Global<'_> {
                 0.04
             };
             let floor_excess = (p_lo - 0.085).max(0.0);
-            let base_scale = (-blacks) * 0.125;
-            let haze_scale = (-blacks) * (0.90 * floor_excess);
+            let base_scale = (-blacks) * 0.115;
+            let haze_scale = (-blacks) * (1.75 * floor_excess);
             for (index, rgb) in linear.iter_mut().enumerate() {
                 if index % 16_384 == 0 {
                     check(cancelled)?;
@@ -313,24 +313,83 @@ impl DevelopAction for Global<'_> {
             }
         }
 
+        // Stage B2: luminance-invariant RGB-coupled Contrast before Whites so
+        // Whites sees the true post-Contrast highlight ceiling, with monotonic
+        // endpoint tapering for negative Contrast.
+        if contrast != 0.0 {
+            let pos_contrast_gamma = 2.0_f32.powf(contrast * 0.50);
+            const PIVOT: f32 = 0.18;
+            const PIVOT_P: f32 = 0.458_66; // 0.18^(1 / 2.2)
+            for (index, rgb) in linear.iter_mut().enumerate() {
+                if index % 16_384 == 0 {
+                    check(cancelled)?;
+                }
+                let luma_in = luminance(*rgb);
+                if !luma_in.is_finite() || luma_in <= 1e-6 {
+                    continue;
+                }
+                let contrast_gamma = if contrast > 0.0 {
+                    pos_contrast_gamma
+                } else {
+                    let p_c = luma_in.clamp(0.0, 1.0).powf(1.0 / 2.2);
+                    let dist = ((p_c - PIVOT_P).abs() / (1.0 - PIVOT_P)).clamp(0.0, 1.0);
+                    let taper = (1.0 - dist * dist).powi(2).clamp(0.15, 1.0);
+                    2.0_f32.powf(contrast * 0.38 * taper)
+                };
+                let luma_target = PIVOT * (luma_in / PIVOT).max(1e-6).powf(contrast_gamma);
+                if luma_target.is_finite() {
+                    let ratio = luma_target / luma_in;
+                    let mut blended = [0.0_f32; 3];
+                    for c in 0..3 {
+                        let per_ch = if rgb[c] > 1e-6 {
+                            PIVOT * (rgb[c] / PIVOT).powf(contrast_gamma)
+                        } else {
+                            0.0
+                        };
+                        let luma_scaled = (rgb[c] * ratio).max(0.0);
+                        blended[c] = (0.85 * per_ch + 0.15 * luma_scaled).max(0.0);
+                    }
+                    let blended_luma = luminance(blended);
+                    if blended_luma > 1e-6 {
+                        let norm = luma_target / blended_luma;
+                        for c in 0..3 {
+                            rgb[c] = blended[c] * norm;
+                        }
+                    } else {
+                        *rgb = [0.0; 3];
+                    }
+                }
+            }
+        }
+
         let p_hi = if whites > 0.0 {
             estimate_perceptual_percentiles(&linear, cancelled)?
                 .1
-                .max(p_hi_scene)
+                .max(0.25)
         } else {
             0.85
         };
         let headroom = (0.90 - p_hi).max(0.0);
         let white_adapt = (headroom / 0.55).clamp(0.0, 1.0);
-        let has_post_tonal = whites != 0.0 || contrast != 0.0;
-        let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
+        // Display-linear JPEGs/HEICs lack a filmic tone mapper; when positive
+        // Exposure, Highlights, or Whites push highlights toward 1.0, apply a
+        // smooth C1 highlight roll-off shoulder like Lightroom PV2012 instead
+        // of hard-clipping bright skin, walls, and skies.
+        let highlight_push =
+            (exposure_ev.max(0.0) + whites.max(0.0) * 0.55 + highlights.max(0.0) * 0.45)
+                .clamp(0.0, 1.5);
+        let shoulder = if highlight_push > 0.01 {
+            Some((0.94 - 0.34 * highlight_push.clamp(0.0, 1.0)).clamp(0.58, 0.94))
+        } else {
+            None
+        };
 
         for (index, (pixel, mut rgb)) in image.pixels_mut().zip(linear).enumerate() {
             if index % 16_384 == 0 {
                 check(cancelled)?;
             }
             let alpha = pixel[3];
-            if has_post_tonal {
+            if whites != 0.0 {
                 let raw_luma = luminance(rgb);
                 if raw_luma.is_finite() && raw_luma > 1e-6 {
                     if whites > 0.0 {
@@ -343,38 +402,11 @@ impl DevelopAction for Global<'_> {
                         for channel in &mut rgb {
                             *channel *= gain;
                         }
-                    } else if whites < 0.0 {
+                    } else {
                         let p_w = raw_luma.clamp(0.0, 1.0).powf(1.0 / 2.2);
                         let gain = 2.0_f32.powf(whites * p_w.powi(2) * 0.90);
                         for channel in &mut rgb {
                             *channel *= gain;
-                        }
-                    }
-                    if contrast != 0.0 {
-                        let luma_in = luminance(rgb);
-                        if luma_in.is_finite() && luma_in > 1e-6 {
-                            let luma_target =
-                                0.18 * (luma_in / 0.18).max(1e-6).powf(contrast_gamma);
-                            let ratio = luma_target / luma_in;
-                            let mut blended = [0.0_f32; 3];
-                            for c in 0..3 {
-                                let per_ch = if rgb[c] > 1e-6 {
-                                    0.18 * (rgb[c] / 0.18).powf(contrast_gamma)
-                                } else {
-                                    0.0
-                                };
-                                let luma_scaled = (rgb[c] * ratio).max(0.0);
-                                blended[c] = (0.85 * per_ch + 0.15 * luma_scaled).max(0.0);
-                            }
-                            let blended_luma = luminance(blended);
-                            if blended_luma > 1e-6 {
-                                let norm = luma_target / blended_luma;
-                                for c in 0..3 {
-                                    rgb[c] = blended[c] * norm;
-                                }
-                            } else {
-                                rgb = [0.0; 3];
-                            }
                         }
                     }
                 }
@@ -403,6 +435,9 @@ impl DevelopAction for Global<'_> {
                 if let Some(curve) = curve {
                     rgb[channel] = eval_srgb_curve_linear(curve, rgb[channel]);
                 }
+            }
+            if let Some(shoulder) = shoulder {
+                rgb = soft_highlight_shoulder(rgb, shoulder);
             }
             *pixel = Rgba([
                 linear_to_srgb(rgb[0]),
@@ -468,8 +503,32 @@ fn shift_black_point_display_linear(value: f32, base_scale: f32, haze_scale: f32
     }
     let p = value.powf(1.0 / 2.2);
     let one_minus_p = 1.0 - p;
-    let shift = base_scale * one_minus_p.powi(3) + haze_scale * one_minus_p.powi(2);
+    let shift = base_scale * one_minus_p.powi(4) + haze_scale * one_minus_p.powi(2);
     (p - shift).max(0.0).powf(2.2)
+}
+
+#[inline]
+fn soft_highlight_shoulder(rgb: [f32; 3], shoulder: f32) -> [f32; 3] {
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+    if !peak.is_finite() || peak <= shoulder {
+        return rgb;
+    }
+    let span = (1.0 - shoulder).max(0.05);
+    let compress = |v: f32| {
+        if !v.is_finite() || v <= shoulder {
+            v
+        } else {
+            let d = v - shoulder;
+            shoulder + span * (d / (d + span))
+        }
+    };
+    let peak_out = compress(peak);
+    let ratio = peak_out / peak;
+    [
+        0.65 * (rgb[0] * ratio) + 0.35 * compress(rgb[0]),
+        0.65 * (rgb[1] * ratio) + 0.35 * compress(rgb[1]),
+        0.65 * (rgb[2] * ratio) + 0.35 * compress(rgb[2]),
+    ]
 }
 
 fn eval_srgb_curve_linear(curve: &[[f32; 2]], linear: f32) -> f32 {

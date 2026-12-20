@@ -701,3 +701,64 @@ fn non_raw_detail_handles_nan_sharpen_parameters_without_blackout() {
     let px = img.get_pixel(4, 4).0;
     assert_eq!(px, [120, 140, 160, 255]);
 }
+
+#[test]
+fn non_raw_positive_exposure_rolls_off_highlights_instead_of_hard_clipping() {
+    // Two distinct bright highlight tones (sRGB 210 vs 245) under +1.0 EV
+    // would both hard-clip to 255 without a display shoulder; with the soft
+    // shoulder they remain clearly separated and strictly ordered.
+    let mut img = RgbaImage::new(8, 2);
+    for x in 0..8 {
+        img.put_pixel(x, 0, Rgba([210, 210, 210, 255]));
+        img.put_pixel(x, 1, Rgba([245, 245, 245, 255]));
+    }
+    let recipe = DevelopRecipe {
+        exposure_ev: Some(1.0),
+        ..DevelopRecipe::default()
+    };
+    let (out, _, _) = apply(
+        &DynamicImage::ImageRgba8(img),
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rgba = out.to_rgba8();
+    let hi_lo = rgba.get_pixel(4, 0)[0];
+    let hi_hi = rgba.get_pixel(4, 1)[0];
+    assert!(
+        hi_lo < 252 && hi_hi > hi_lo,
+        "positive Exposure hard-clipped highlights instead of rolling off: {hi_lo} vs {hi_hi}"
+    );
+}
+
+#[test]
+fn non_raw_negative_blacks_anchors_hazy_floor_without_crushing_mid_shadows() {
+    // Hazy frame whose darkest pixels sit at sRGB 80 (~0.31 perceptual).
+    let mut hazy = RgbaImage::from_pixel(16, 16, Rgba([80, 95, 115, 255]));
+    for x in 8..16 {
+        for y in 0..16 {
+            hazy.put_pixel(x, y, Rgba([200, 205, 215, 255]));
+        }
+    }
+    let recipe = DevelopRecipe {
+        blacks: Some(-60.0),
+        ..DevelopRecipe::default()
+    };
+    let (out, _, _) = apply(
+        &DynamicImage::ImageRgba8(hazy),
+        &recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rgba = out.to_rgba8();
+    let dark = rgba.get_pixel(2, 2);
+    let bright = rgba.get_pixel(12, 8);
+    assert!(
+        dark[0] < 52,
+        "hazy black floor was not anchored strongly enough: {dark:?}"
+    );
+    assert!(
+        bright[0] > 180,
+        "hazy Blacks darkened bright highlights too much: {bright:?}"
+    );
+}

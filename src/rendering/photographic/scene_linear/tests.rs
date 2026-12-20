@@ -499,3 +499,57 @@ fn positive_whites_recovers_headroom_after_negative_highlights_and_contrast() {
         "Whites +45 lifted dark shadows too much: ratio={fg_ratio}"
     );
 }
+
+#[test]
+fn omitted_raw_detail_applies_default_capture_sharpening_while_explicit_zero_disables_it() {
+    let w = 16_usize;
+    let h = 16_usize;
+    let mut base = vec![[0.10_f32; 3]; w * h];
+    for y in 0..h {
+        for x in (w / 2)..w {
+            base[y * w + x] = [0.25, 0.25, 0.25];
+        }
+    }
+    let mut default_sharp = base.clone();
+    let mut zero_sharp = base.clone();
+    let default_recipe = crate::catalog::DevelopRecipe::default();
+    let explicit_zero = crate::catalog::DevelopRecipe {
+        detail: Some(crate::catalog::DetailRecipe {
+            sharpening: 0.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    apply_detail_controls(
+        &mut default_sharp,
+        w as u32,
+        h as u32,
+        &default_recipe,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    apply_detail_controls(
+        &mut zero_sharp,
+        w as u32,
+        h as u32,
+        &explicit_zero,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        zero_sharp, base,
+        "explicit Sharpness=0 must leave pixels untouched"
+    );
+    // Across the vertical step edge at x=7 -> x=8, default capture sharpening
+    // increases local edge contrast slightly without distorting flat regions.
+    let edge_before = base[8 * w + 8][0] - base[8 * w + 7][0];
+    let edge_after = default_sharp[8 * w + 8][0] - default_sharp[8 * w + 7][0];
+    assert!(
+        edge_after > edge_before * 1.02,
+        "default RAW capture sharpening did not crisp edge: before={edge_before}, after={edge_after}"
+    );
+    assert!(
+        (default_sharp[8 * w + 1][0] - base[8 * w + 1][0]).abs() < 1e-5,
+        "flat region away from edge shifted under default sharpening"
+    );
+}

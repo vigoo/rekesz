@@ -49,7 +49,20 @@ fn apply_detail_controls(
     recipe: &DevelopRecipe,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    if let Some(detail) = recipe.detail {
+    // Lightroom Classic strips unmodified default RAW detail settings
+    // (Sharpness=25/40, Radius=1.0, Detail=25) to `detail: None` on import so
+    // untouched photos remain `recipe.is_empty()`. Deliberate `Sharpness=0`
+    // survives as `Some(DetailRecipe { sharpening: 0.0, .. })`. Apply gentle
+    // LRC-equivalent default RAW capture sharpening when `detail` is omitted.
+    let detail = recipe
+        .detail
+        .unwrap_or_else(|| crate::catalog::DetailRecipe {
+            sharpening: 30.0,
+            sharpen_radius: 1.0,
+            sharpen_detail: 25.0,
+            ..crate::catalog::DetailRecipe::default()
+        });
+    {
         let w = width as usize;
         let h = height as usize;
         if w > 1 && h > 1 && pixels.len() == w.saturating_mul(h) {
@@ -193,8 +206,9 @@ fn apply_detail_controls(
                 }
             }
 
-            // Resolution-scaled luminance sharpening after denoising, attenuated
-            // under heavy luminance NR so denoised grain is not re-amplified.
+            // Resolution-scaled perceptual luminance sharpening after denoising,
+            // attenuated under heavy luminance NR and faded smoothly across HDR
+            // highlights [2.0, 4.0] so speculars never halo or explode.
             let sharpening = if detail.sharpening.is_finite() {
                 detail.sharpening.clamp(0.0, 150.0)
             } else {
@@ -218,33 +232,60 @@ fn apply_detail_controls(
                 };
                 let radius = crate::rendering::filters::scaled_radius(base_radius, w, h)
                     .max(base_radius.round().clamp(1.0, 3.0) as usize);
-                let mut luma_plane = Vec::with_capacity(pixels.len());
+                let inv_gamma = 1.0 / 2.2;
+                let mut p_luma_plane = Vec::with_capacity(pixels.len());
                 for (index, p) in pixels.iter().enumerate() {
                     if index % 16_384 == 0 {
                         check_cancelled(cancelled)?;
                     }
                     let lum = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-                    luma_plane.push(if lum.is_finite() { lum.max(0.0) } else { 0.0 });
+                    let safe_lum = if lum.is_finite() {
+                        lum.clamp(0.0, 8.0)
+                    } else {
+                        0.0
+                    };
+                    p_luma_plane.push((safe_lum / (1.0 + safe_lum)).powf(inv_gamma));
                 }
-                let low_luma =
-                    crate::rendering::filters::box_blur(&luma_plane, w, h, radius, cancelled)?;
+                let low_p =
+                    crate::rendering::filters::box_blur(&p_luma_plane, w, h, radius, cancelled)?;
                 let nr_damp = 1.0 - 0.40 * nr.luma_nr();
                 let sharpen =
-                    (sharpening / 100.0) * (0.5 + sharpen_detail / 200.0) * nr_damp * 0.65;
-                let threshold = edge_masking / 100.0 * 0.08;
-                for (index, ((pixel, &luma), low)) in
-                    pixels.iter_mut().zip(&luma_plane).zip(low_luma).enumerate()
+                    (sharpening / 100.0) * (0.55 + sharpen_detail / 200.0) * nr_damp * 0.90;
+                let threshold = (edge_masking / 100.0) * 0.12;
+                for (index, ((pixel, &p_in), low)) in
+                    pixels.iter_mut().zip(&p_luma_plane).zip(low_p).enumerate()
                 {
                     if index % 16_384 == 0 {
                         check_cancelled(cancelled)?;
                     }
+                    if !pixel[0].is_finite() || !pixel[1].is_finite() || !pixel[2].is_finite() {
+                        continue;
+                    }
+                    let luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
                     if luma <= 1e-6 || !low.is_finite() {
                         continue;
                     }
-                    let diff = luma - low;
-                    let edge_mask = ((diff.abs() - threshold) / 0.06).clamp(0.0, 1.0);
-                    let target = (luma + diff * sharpen * edge_mask).max(0.0);
-                    let ratio = (target / luma).clamp(0.25, 3.0);
+                    let peak = pixel[0].max(pixel[1]).max(pixel[2]).max(0.0);
+                    let hdr_fade = 1.0 - smoothstep(2.0, 4.0, peak);
+                    if hdr_fade <= 1e-5 {
+                        continue;
+                    }
+                    let diff = p_in - low;
+                    let abs_diff = diff.abs();
+                    let edge_mask = if edge_masking > 0.0 {
+                        ((abs_diff - threshold) / 0.04).clamp(0.0, 1.0)
+                    } else {
+                        // Tiny noise gate so flat skies do not amplify sensor grain.
+                        smoothstep(0.002, 0.008, abs_diff)
+                    };
+                    let delta_p = (diff * sharpen * edge_mask * hdr_fade).clamp(-0.18, 0.18);
+                    if delta_p.abs() <= 1e-6 {
+                        continue;
+                    }
+                    let p_out = (p_in + delta_p).clamp(0.0, 0.95);
+                    let n_out = p_out.powf(2.2);
+                    let luma_out = n_out / (1.0 - n_out).max(1e-4);
+                    let ratio = (luma_out / luma).clamp(0.35, 2.5);
                     for channel in pixel.iter_mut() {
                         *channel *= ratio;
                     }
