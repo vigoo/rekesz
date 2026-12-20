@@ -411,3 +411,91 @@ fn scene_linear_nr_and_sharpen_handle_hdr_highlights_and_nan_sliders_safely() {
         "neutral HDR corrupted: {neutral:?}"
     );
 }
+
+#[test]
+fn negative_contrast_is_strictly_monotonic_and_tapers_near_endpoints() {
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    // Log-spaced ramp from deep shadow (0.002) through bright sky (4.0).
+    let ramp: Vec<f32> = (0..64)
+        .map(|i| 0.002 * 2.0_f32.powf(i as f32 * 11.0 / 63.0))
+        .collect();
+    let mut pixels: Vec<[f32; 3]> = ramp.iter().map(|&v| [v, v, v]).collect();
+    let recipe = crate::catalog::DevelopRecipe {
+        contrast: Some(-50.0),
+        ..Default::default()
+    };
+    apply_recipe_scene_linear(&mut pixels, 8, 8, &settings, Some(&recipe), 0.0, &cancelled)
+        .unwrap();
+    for pair in pixels.windows(2) {
+        assert!(
+            pair[1][0] > pair[0][0],
+            "negative contrast broke monotonicity: {} -> {}",
+            pair[0][0],
+            pair[1][0]
+        );
+    }
+    // Near the bright highlight end, endpoint tapering keeps bright whites
+    // significantly brighter than an untapered power curve around 0.135.
+    let top_in = *ramp.last().unwrap();
+    let top_out = pixels.last().unwrap()[0];
+    let untapered = 0.135 * (top_in / 0.135).powf(2.0_f32.powf(-0.50 * 0.50));
+    assert!(
+        top_out > untapered * 1.15,
+        "negative contrast did not taper highlight pull: out={top_out}, untapered={untapered}"
+    );
+}
+
+#[test]
+fn positive_whites_recovers_headroom_after_negative_highlights_and_contrast() {
+    let settings = PhotographicSettings::default();
+    let cancelled = AtomicBool::new(false);
+    // High-key frame with overcast sky (~1.0 linear) and darker foreground (~0.10).
+    let mut base = vec![[0.10, 0.10, 0.10]; 100];
+    for px in base.iter_mut().skip(40) {
+        *px = [1.0, 1.0, 1.0];
+    }
+    let mut hi_only = base.clone();
+    let mut hi_and_whites = base.clone();
+    let recipe_hi = crate::catalog::DevelopRecipe {
+        contrast: Some(-20.0),
+        highlights: Some(-60.0),
+        ..Default::default()
+    };
+    let recipe_both = crate::catalog::DevelopRecipe {
+        whites: Some(45.0),
+        ..recipe_hi.clone()
+    };
+    apply_recipe_scene_linear(
+        &mut hi_only,
+        10,
+        10,
+        &settings,
+        Some(&recipe_hi),
+        0.0,
+        &cancelled,
+    )
+    .unwrap();
+    apply_recipe_scene_linear(
+        &mut hi_and_whites,
+        10,
+        10,
+        &settings,
+        Some(&recipe_both),
+        0.0,
+        &cancelled,
+    )
+    .unwrap();
+    // Positive Whites after negative Highlights + negative Contrast must lift
+    // the sky substantially (~+0.7+ EV) while leaving foreground shadows near-unchanged.
+    let sky_ratio = hi_and_whites[80][0] / hi_only[80][0];
+    let fg_ratio = hi_and_whites[0][0] / hi_only[0][0];
+    assert!(
+        sky_ratio > 1.7,
+        "Whites +45 failed to recover post-Highlights/Contrast sky headroom: ratio={sky_ratio}"
+    );
+    assert!(
+        fg_ratio < 1.15,
+        "Whites +45 lifted dark shadows too much: ratio={fg_ratio}"
+    );
+}

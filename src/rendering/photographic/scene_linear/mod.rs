@@ -447,7 +447,7 @@ fn apply_tonal_controls(
     } else {
         None
     };
-    let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || whites > 0.0 || blacks < 0.0 {
+    let (p_lo_scene, p_hi_scene) = if highlights > 0.0 || blacks < 0.0 {
         estimate_perceptual_percentiles(pixels, cancelled)?
     } else {
         (0.04, 0.85)
@@ -547,26 +547,88 @@ fn apply_tonal_controls(
         }
     }
 
+    // Stage B2: luminance-invariant RGB-coupled Contrast around L*=50 pre-image
+    // (0.135). Runs before Whites so Whites > 0 stretches the true post-Contrast
+    // ceiling instead of being undone by negative Contrast. Negative Contrast
+    // tapers smoothly toward black and white like Lightroom's endpoint-pinned
+    // reverse S-curve (monotonic everywhere because gamma'(x) * ln(x/0.135) >= 0).
+    if contrast != 0.0 {
+        let pos_contrast_gamma = 2.0_f32.powf(contrast * 0.50);
+        const PIVOT: f32 = 0.135;
+        const PIVOT_P: f32 = 0.380_17; // (0.135 / 1.135)^(1 / 2.2)
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            if index % 4096 == 0 {
+                check_cancelled(cancelled)?;
+            }
+            let luma_in = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+            if !luma_in.is_finite() || luma_in <= 1e-6 {
+                continue;
+            }
+            let contrast_gamma = if contrast > 0.0 {
+                pos_contrast_gamma
+            } else {
+                let p_c = (luma_in / (1.0 + luma_in)).powf(1.0 / 2.2);
+                let dist = ((p_c - PIVOT_P).abs() / (1.0 - PIVOT_P)).clamp(0.0, 1.0);
+                let taper = (1.0 - dist * dist).powi(2).clamp(0.15, 1.0);
+                2.0_f32.powf(contrast * 0.38 * taper)
+            };
+            let luma_target = PIVOT * (luma_in / PIVOT).max(1e-6).powf(contrast_gamma);
+            if luma_target.is_finite() {
+                let ratio = luma_target / luma_in;
+                // Blend 85% per-channel RGB power curve with 15% luminance-scaled
+                // contrast, renormalized to `luma_target` so saturation deepens
+                // naturally under positive Contrast (Lightroom CurveRefineSaturation)
+                // with zero luminance drift.
+                let mut blended = [0.0_f32; 3];
+                for c in 0..3 {
+                    let per_ch = if pixel[c].is_finite() && pixel[c] > 1e-6 {
+                        PIVOT * (pixel[c] / PIVOT).powf(contrast_gamma)
+                    } else {
+                        0.0
+                    };
+                    let luma_scaled = if pixel[c].is_finite() {
+                        (pixel[c] * ratio).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    blended[c] = if per_ch.is_finite() {
+                        (0.85 * per_ch + 0.15 * luma_scaled).max(0.0)
+                    } else {
+                        luma_scaled
+                    };
+                }
+                let blended_luma = 0.2126 * blended[0] + 0.7152 * blended[1] + 0.0722 * blended[2];
+                if blended_luma.is_finite() && blended_luma > 1e-6 {
+                    let norm = luma_target / blended_luma;
+                    for c in 0..3 {
+                        pixel[c] = blended[c] * norm;
+                    }
+                } else {
+                    *pixel = [0.0; 3];
+                }
+            }
+        }
+    }
+
+    // Measure post-Highlights / post-Contrast white ceiling so Whites > 0 sees
+    // the actual highlight headroom created by negative Highlights or Contrast.
     let p_hi = if whites > 0.0 {
         estimate_perceptual_percentiles(pixels, cancelled)?
             .1
-            .max(p_hi_scene)
+            .max(0.25)
     } else {
         0.85
     };
     let headroom = (0.90 - p_hi).max(0.0);
-    let white_adapt = (headroom / 0.55).clamp(0.0, 1.0);
+    let white_adapt = (headroom / 0.45).clamp(0.0, 1.0);
 
-    // Stage B2 + C + Tone curves: image-adaptive Whites endpoint stretch,
-    // luminance-invariant RGB-coupled Contrast around L*=50 pre-image (0.135),
-    // and RGB/master Tone Curves.
-    let has_post_tonal = whites != 0.0 || contrast != 0.0;
-    let contrast_gamma = 2.0_f32.powf(contrast * 0.50);
+    // Stage B3 + Tone curves: image-adaptive Whites endpoint stretch and
+    // RGB/master Tone Curves.
     for (index, pixel) in pixels.iter_mut().enumerate() {
         if index % 4096 == 0 {
             check_cancelled(cancelled)?;
         }
-        if has_post_tonal {
+        if whites != 0.0 {
             let raw_luma = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
             if raw_luma.is_finite() && raw_luma > 1e-6 {
                 if whites > 0.0 {
@@ -574,58 +636,20 @@ fn apply_tonal_controls(
                     let eff_p = (p_w / p_hi).clamp(0.0, 1.15);
                     let white_mask =
                         p_w.powi(2) * (1.0 - white_adapt) + eff_p.powi(3) * white_adapt;
-                    let white_gain = 1.65 + 2.00 * headroom;
+                    // Compensate for the ACES filmic shoulder above p_w = 0.55 so
+                    // positive Whites lifts bright skies/whites to the display white
+                    // point without bloating midtones.
+                    let shoulder_comp = 1.0 + 1.50 * smoothstep(0.55, 0.80, p_w);
+                    let white_gain = (2.05 + 1.90 * headroom) * shoulder_comp;
                     let gain = 2.0_f32.powf(whites * white_mask * white_gain);
                     for channel in pixel.iter_mut() {
                         *channel *= gain;
                     }
-                } else if whites < 0.0 {
+                } else {
                     let p_w = (raw_luma / (1.0 + raw_luma)).powf(1.0 / 2.2);
                     let gain = 2.0_f32.powf(whites * p_w.powi(2) * 1.10);
                     for channel in pixel.iter_mut() {
                         *channel *= gain;
-                    }
-                }
-                if contrast != 0.0 {
-                    let luma_in = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
-                    if luma_in.is_finite() && luma_in > 1e-6 {
-                        let luma_target = 0.135 * (luma_in / 0.135).max(1e-6).powf(contrast_gamma);
-                        if luma_target.is_finite() {
-                            let ratio = luma_target / luma_in;
-                            // Blend 85% per-channel RGB power curve with 15%
-                            // luminance-scaled contrast, renormalized to
-                            // `luma_target` so saturation deepens naturally under
-                            // positive Contrast (Lightroom CurveRefineSaturation)
-                            // with zero luminance drift.
-                            let mut blended = [0.0_f32; 3];
-                            for c in 0..3 {
-                                let per_ch = if pixel[c].is_finite() && pixel[c] > 1e-6 {
-                                    0.135 * (pixel[c] / 0.135).powf(contrast_gamma)
-                                } else {
-                                    0.0
-                                };
-                                let luma_scaled = if pixel[c].is_finite() {
-                                    (pixel[c] * ratio).max(0.0)
-                                } else {
-                                    0.0
-                                };
-                                blended[c] = if per_ch.is_finite() {
-                                    (0.85 * per_ch + 0.15 * luma_scaled).max(0.0)
-                                } else {
-                                    luma_scaled
-                                };
-                            }
-                            let blended_luma =
-                                0.2126 * blended[0] + 0.7152 * blended[1] + 0.0722 * blended[2];
-                            if blended_luma.is_finite() && blended_luma > 1e-6 {
-                                let norm = luma_target / blended_luma;
-                                for c in 0..3 {
-                                    pixel[c] = blended[c] * norm;
-                                }
-                            } else {
-                                *pixel = [0.0; 3];
-                            }
-                        }
                     }
                 }
             }
