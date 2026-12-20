@@ -23,7 +23,7 @@ use image::{DynamicImage, GenericImageView, codecs::jpeg::JpegEncoder, imageops:
 use rayon::prelude::*;
 
 use rekesz::{
-    catalog::{Crop, DevelopRecipe},
+    catalog::{Crop, DevelopRecipe, RENDERER_MODEL_VERSION},
     rendering::{
         RenderIdentity, RenderVariant,
         pipeline::{RenderInvocation, RenderPipeline},
@@ -74,6 +74,7 @@ pub struct PhotoMatchResult {
     pub matched_asset_id: Option<i64>,
     pub matched_rel_path: Option<PathBuf>,
     pub matched_thumb_path: Option<PathBuf>,
+    pub matched_thumb_developed: bool,
     pub visual_score: f32,
     pub runner_up_score: f32,
     pub runner_up_rel_path: Option<PathBuf>,
@@ -588,6 +589,157 @@ impl<'a> StoryMatcher<'a> {
             "{}_{}_{}_{}.jpg",
             asset.id, MATCH_THUMB_CACHE_VERSION, recipe_tag, file_tag
         ))
+    }
+
+    fn developed_thumb_path_for(&self, asset: &CatalogAsset) -> PathBuf {
+        let recipe_tag = self
+            .catalog
+            .recipes
+            .get(&asset.abs_path)
+            .map(|r| hex::encode(&r.digest[..6]))
+            .unwrap_or_else(|| "none".to_owned());
+        let file_tag = fs::metadata(&asset.abs_path)
+            .map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}_{}", m.len(), mtime)
+            })
+            .unwrap_or_else(|_| "0_0".to_owned());
+        self.matched_thumb_dir.join(format!(
+            "{}_dev_m{}_{}_{}.jpg",
+            asset.id, RENDERER_MODEL_VERSION, recipe_tag, file_tag
+        ))
+    }
+
+    /// Ensures every matched winner that has a develop recipe gets a real full-develop
+    /// thumbnail for the HTML report (also warming Rekesz's persistent thumbnail cache).
+    pub fn render_developed_report_thumbs(&self, matches: &mut [&mut PhotoMatchResult]) {
+        let mut unique_indices: Vec<usize> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        for m in matches.iter() {
+            if let Some(asset_id) = m.matched_asset_id
+                && seen.insert(asset_id)
+                && let Ok(idx) = self
+                    .catalog
+                    .assets
+                    .binary_search_by_key(&asset_id, |a| a.id)
+                && self
+                    .catalog
+                    .recipes
+                    .contains_key(&self.catalog.assets[idx].abs_path)
+            {
+                unique_indices.push(idx);
+            }
+        }
+        if unique_indices.is_empty() {
+            return;
+        }
+
+        let targets: Vec<(usize, PathBuf)> = unique_indices
+            .into_iter()
+            .map(|idx| {
+                (
+                    idx,
+                    self.developed_thumb_path_for(&self.catalog.assets[idx]),
+                )
+            })
+            .collect();
+        let uncached_count = targets.iter().filter(|(_, p)| !p.is_file()).count();
+        if uncached_count > 0 {
+            println!(
+                "  [report] rendering {uncached_count} developed thumbnails for HTML comparison..."
+            );
+        }
+
+        let broker = self.pipeline.broker();
+        let _task = broker.track_task(
+            TrackedTaskKind::StoryBuild,
+            format!("Render {} developed report thumbnails", targets.len()),
+            TaskPriority::UserBatch,
+            TrackedTaskStatus::Running,
+            Some(Arc::clone(self.cancelled)),
+        );
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+            .min(targets.len());
+        let next_pos = AtomicUsize::new(0);
+        let catalog = self.catalog;
+        let pipeline = self.pipeline;
+        let cancelled = self.cancelled;
+
+        let batches: Vec<Vec<(i64, PathBuf)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_pos = &next_pos;
+                let targets = &targets;
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    while !cancelled.load(Ordering::Acquire) {
+                        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(asset_idx, ref dev_path)) = targets.get(pos) else {
+                            break;
+                        };
+                        let asset = &catalog.assets[asset_idx];
+                        if dev_path.is_file() {
+                            out.push((asset.id, dev_path.clone()));
+                            continue;
+                        }
+                        let Some(recipe_entry) = catalog.recipes.get(&asset.abs_path) else {
+                            continue;
+                        };
+                        let Ok(dev_identity) =
+                            render_identity_for_recipe(Some(&recipe_entry.recipe))
+                        else {
+                            continue;
+                        };
+                        let Ok(rendered) = pipeline.render_with_recipe(
+                            RenderInvocation {
+                                path: asset.abs_path.clone(),
+                                variant: RenderVariant::Thumbnail {
+                                    width: THUMB_RENDER_WIDTH,
+                                },
+                                render_identity: dev_identity,
+                                recipe: Some(&recipe_entry.recipe),
+                                priority: TaskPriority::UserBatch,
+                                durable_cache_write: true,
+                            },
+                            cancelled,
+                        ) else {
+                            continue;
+                        };
+                        if save_thumb_atomic(dev_path, &rendered.image).is_ok() {
+                            out.push((asset.id, dev_path.clone()));
+                        }
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        let mut by_id: HashMap<i64, PathBuf> = HashMap::new();
+        for batch in batches {
+            for (aid, path) in batch {
+                by_id.insert(aid, path);
+            }
+        }
+        for m in matches.iter_mut() {
+            if let Some(aid) = m.matched_asset_id
+                && let Some(dev_path) = by_id.get(&aid)
+            {
+                m.matched_thumb_path = Some(dev_path.clone());
+                m.matched_thumb_developed = true;
+            }
+        }
     }
 
     fn ensure_exif_for_asset(&mut self, asset_idx: usize) {
@@ -1170,6 +1322,7 @@ impl<'a> StoryMatcher<'a> {
                 matched_asset_id: None,
                 matched_rel_path: None,
                 matched_thumb_path: None,
+                matched_thumb_developed: false,
                 visual_score: 0.0,
                 runner_up_score: 0.0,
                 runner_up_rel_path: None,
@@ -1256,6 +1409,7 @@ impl<'a> StoryMatcher<'a> {
                 matched_asset_id: None,
                 matched_rel_path: None,
                 matched_thumb_path: None,
+                matched_thumb_developed: false,
                 visual_score: best.visual_score,
                 runner_up_score,
                 runner_up_rel_path: Some(best_asset.rel_path.clone()),
@@ -1267,12 +1421,14 @@ impl<'a> StoryMatcher<'a> {
             };
         }
 
+        let developed_now = !best_asset.has_recipe || best.notes.contains(&"full-develop");
         PhotoMatchResult {
             exposure_key,
             exposure_thumb_path,
             matched_asset_id: Some(best_asset.id),
             matched_rel_path: Some(best_asset.rel_path.clone()),
             matched_thumb_path: self.rendered_thumbs.get(&best.asset_idx).cloned(),
+            matched_thumb_developed: developed_now,
             visual_score: best.visual_score,
             runner_up_score,
             runner_up_rel_path,

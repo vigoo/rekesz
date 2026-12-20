@@ -171,8 +171,13 @@ fn append_row(html: &mut String, index: usize, role: &str, m: &PhotoMatchResult)
         .matched_thumb_path
         .as_ref()
         .map(|p| {
+            let tag = if m.matched_thumb_developed {
+                ""
+            } else {
+                "<div style=\"color:#888;font-size:11px;margin-top:3px\">undeveloped preview</div>"
+            };
             format!(
-                "<img src=\"{}\" loading=\"lazy\">",
+                "<img src=\"{}\" loading=\"lazy\">{tag}",
                 esc(&path_to_file_uri(p))
             )
         })

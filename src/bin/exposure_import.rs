@@ -257,19 +257,33 @@ fn main() -> Result<()> {
             }
         }
 
-        let cover_match = if let (Some(cover_url), Some(key)) = (&story.cover_url, &cover_cache_key)
+        let mut cover_match =
+            if let (Some(cover_url), Some(key)) = (&story.cover_url, &cover_cache_key) {
+                let meta = header_metas.get(key).cloned().unwrap_or_default();
+                Some(matcher.match_cover_photo(
+                    key,
+                    cover_url,
+                    story.cover_file_name.as_deref(),
+                    &meta,
+                    &matched_body_for_cover,
+                )?)
+            } else {
+                None
+            };
+
+        // Render true developed thumbnails for the final matched winners so the HTML
+        // report compares LRC exports against Rekesz's actual develop pipeline.
         {
-            let meta = header_metas.get(key).cloned().unwrap_or_default();
-            Some(matcher.match_cover_photo(
-                key,
-                cover_url,
-                story.cover_file_name.as_deref(),
-                &meta,
-                &matched_body_for_cover,
-            )?)
-        } else {
-            None
-        };
+            let mut report_refs: Vec<&mut PhotoMatchResult> =
+                Vec::with_capacity(body_matches_vec.len() + usize::from(cover_match.is_some()));
+            if let Some(cov) = cover_match.as_mut() {
+                report_refs.push(cov);
+            }
+            for m in &mut body_matches_vec {
+                report_refs.push(m);
+            }
+            matcher.render_developed_report_thumbs(&mut report_refs);
+        }
 
         // Tally match confidence.
         let mut c_exact = 0usize;
