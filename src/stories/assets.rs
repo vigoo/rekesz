@@ -997,10 +997,15 @@ pub const STORY_CLIENT_JS: &str = r#"(() => {
     const btn = e.target.closest('.video-facade[data-embed-src]');
     if (!btn) return;
     const iframe = document.createElement('iframe');
-    iframe.src = btn.dataset.embedSrc;
-    iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+    // YouTube rejects embeds missing a Referer header (Error 153). Set an
+    // origin-only policy before assigning `src` so embeds receive the host
+    // origin without ever leaking the page path or preview token.
+    iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+    iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
     iframe.allowFullscreen = true;
+    iframe.title = 'Embedded video';
     iframe.style.aspectRatio = btn.dataset.aspectRatio || '16 / 9';
+    iframe.src = btn.dataset.embedSrc;
     btn.replaceWith(iframe);
   });
 

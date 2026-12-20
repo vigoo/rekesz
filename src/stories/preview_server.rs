@@ -2031,8 +2031,17 @@ fn write_response_with_cache(
     cache_control: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    // HTML preview pages use `strict-origin-when-cross-origin` so embedded
+    // YouTube/Vimeo iframes receive only the origin (`http://127.0.0.1:<port>/`,
+    // never the `/<token>/...` path) and avoid YouTube Error 153. Non-HTML
+    // responses stay `no-referrer`.
+    let referrer_policy = if content_type.starts_with("text/html") {
+        "strict-origin-when-cross-origin"
+    } else {
+        "no-referrer"
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nReferrer-Policy: {referrer_policy}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -2156,8 +2165,17 @@ mod tests {
             &format!("GET /{tok}/story/alpok/ HTTP/1.1\r\nHost: {host}\r\n\r\n"),
         );
         assert!(page.starts_with("HTTP/1.1 200 OK"));
-        assert!(page.contains("Referrer-Policy: no-referrer"));
+        assert!(page.contains("Referrer-Policy: strict-origin-when-cross-origin"));
+        assert!(forbidden.contains("Referrer-Policy: no-referrer"));
         assert!(page.contains("X-Content-Type-Options: nosniff"));
+        // Verify video facade JS sets referrerPolicy before src (prevents YouTube Error 153).
+        let rp_pos = crate::stories::assets::STORY_CLIENT_JS
+            .find("iframe.referrerPolicy = 'strict-origin-when-cross-origin'")
+            .expect("STORY_CLIENT_JS must set iframe.referrerPolicy");
+        let src_pos = crate::stories::assets::STORY_CLIENT_JS
+            .find("iframe.src = btn.dataset.embedSrc")
+            .expect("STORY_CLIENT_JS must assign iframe.src");
+        assert!(rp_pos < src_pos);
         assert!(page.contains("data-preview-mode=\"1\""));
         assert!(page.contains("data-preview-rev=\"1\""));
         assert!(page.contains(&format!("/{tok}/asset/{id1}?w=320&amp;v=")));
