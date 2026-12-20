@@ -2253,7 +2253,7 @@ impl AppWindow {
                 self.thumbnails
                     .state_for_variant(&display_path, identity, variant)
             {
-                let (w, h) = preview.metadata.output_dimensions;
+                let (w, h) = preview.metadata.effective_full_dimensions();
                 if w > 0 && h > 0 {
                     dims.insert(id, (w, h));
                 }
@@ -6900,7 +6900,7 @@ impl AppWindow {
                         .state_for_variant(&display_path, identity, thumb_variant)
                     {
                         PreviewState::Loaded(preview) => {
-                            let (w, h) = preview.metadata.output_dimensions;
+                            let (w, h) = preview.metadata.effective_full_dimensions();
                             (w > 0 && h > 0).then_some((w, h))
                         }
                         _ => None,

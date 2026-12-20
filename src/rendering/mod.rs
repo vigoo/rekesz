@@ -287,6 +287,47 @@ impl RenderMetadata {
             (width, height)
         }
     }
+
+    /// Full-resolution effective display dimensions suitable for story layout
+    /// and responsive `srcset` sizing. Uses oriented [`Self::display_source_dimensions`]
+    /// adjusted for any active develop crop (never returning a downscaled grid
+    /// thumbnail's `output_dimensions` directly).
+    pub fn effective_full_dimensions(&self) -> (u32, u32) {
+        let (src_w, src_h) = self.display_source_dimensions();
+        let (out_w, out_h) = self.output_dimensions;
+        if src_w == 0 || src_h == 0 {
+            return (out_w, out_h);
+        }
+        if out_w == 0 || out_h == 0 {
+            return (src_w, src_h);
+        }
+        if let Some(crop) = self.develop.as_ref().and_then(|d| d.recipe.crop) {
+            let frac_w = (crop.right - crop.left).abs().clamp(0.01, 1.0);
+            let frac_h = (crop.bottom - crop.top).abs().clamp(0.01, 1.0);
+            let est_w = (f64::from(src_w) * f64::from(frac_w)).round().max(1.0);
+            let est_h = (f64::from(src_h) * f64::from(frac_h)).round().max(1.0);
+            let est_long = est_w.max(est_h);
+            let out_long = f64::from(out_w.max(out_h));
+            let scale = (est_long / out_long).max(1.0);
+            return (
+                (f64::from(out_w) * scale).round().max(1.0) as u32,
+                (f64::from(out_h) * scale).round().max(1.0) as u32,
+            );
+        }
+        let src_ar = f64::from(src_w) / f64::from(src_h);
+        let out_ar = f64::from(out_w) / f64::from(out_h);
+        if (src_ar - out_ar).abs() / src_ar.max(out_ar) > 0.02 {
+            let fit_scale = (f64::from(src_w) / f64::from(out_w))
+                .min(f64::from(src_h) / f64::from(out_h))
+                .max(1.0);
+            (
+                (f64::from(out_w) * fit_scale).round().max(1.0) as u32,
+                (f64::from(out_h) * fit_scale).round().max(1.0) as u32,
+            )
+        } else {
+            (src_w, src_h)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

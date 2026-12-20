@@ -421,3 +421,54 @@ fn developed_face_crop_ignores_develop_crop_while_preview_updates_face_transform
     assert!((mapped[2] - 0.5).abs() < 1e-5);
     assert!((mapped[3] - 0.5).abs() < 1e-5);
 }
+
+#[test]
+fn effective_full_dimensions_returns_source_resolution_instead_of_thumbnail_size() {
+    let thumb = RenderVariant::Thumbnail { width: 320 };
+    let uncropped = RenderMetadata {
+        source_pipeline: SourcePipeline::Raw,
+        photographic: None,
+        source_dimensions: (6000, 4000),
+        output_dimensions: (320, 213),
+        variant: thumb,
+        orientation_applied: Some(1),
+        face_transform: None,
+        develop: None,
+    };
+    assert_eq!(uncropped.effective_full_dimensions(), (6000, 4000));
+
+    // A 50% crop rendered at thumbnail size must scale back to full cropped resolution.
+    let cropped = RenderMetadata {
+        output_dimensions: (240, 320),
+        develop: Some(DevelopRenderMetadata {
+            identity: RenderIdentity::default(),
+            recipe: DevelopRecipe {
+                crop: Some(crate::catalog::Crop {
+                    left: 0.25,
+                    top: 0.10,
+                    right: 0.625,
+                    bottom: 0.85,
+                    angle_degrees: 0.0,
+                    constrain_aspect: false,
+                }),
+                ..DevelopRecipe::default()
+            },
+            applied_actions: 0,
+            fidelity_warnings: 0,
+        }),
+        ..uncropped.clone()
+    };
+    let (cw, ch) = cropped.effective_full_dimensions();
+    assert!(
+        cw >= 2200 && ch >= 2900,
+        "expected full cropped size, got {cw}x{ch}"
+    );
+
+    // Genuinely tiny source stays at its true dimensions.
+    let tiny = RenderMetadata {
+        source_dimensions: (320, 200),
+        output_dimensions: (320, 200),
+        ..uncropped
+    };
+    assert_eq!(tiny.effective_full_dimensions(), (320, 200));
+}

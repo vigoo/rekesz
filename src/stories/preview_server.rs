@@ -363,8 +363,17 @@ impl PreviewServerState {
                 }
             }
             for (&id, &dims) in asset_dimensions {
-                snap.asset_dimensions.entry(id).or_insert(dims);
-                snap.dimensions_probed_ids.insert(id);
+                if dims.0 > 0 && dims.1 > 0 {
+                    snap.asset_dimensions
+                        .entry(id)
+                        .and_modify(|prev| {
+                            if dims.0.max(dims.1) > prev.0.max(prev.1) {
+                                *prev = dims;
+                            }
+                        })
+                        .or_insert(dims);
+                    snap.dimensions_probed_ids.insert(id);
+                }
             }
         }
     }
@@ -1563,6 +1572,7 @@ fn render_preview_asset_jpeg(
         )
         .map_err(|e| anyhow::anyhow!("preview render failed: {e}"))?;
 
+    let full_dims = rendered.metadata.effective_full_dimensions();
     let (dec_w, dec_h, bytes) = {
         let _cpu_permit = broker
             .acquire(
@@ -1592,36 +1602,38 @@ fn render_preview_asset_jpeg(
         && let Ok(mut guard) = state.snapshot.lock()
     {
         let prev = guard.asset_dimensions.get(&asset_id).copied();
+        // Prefer the true full-resolution effective dimensions from render
+        // metadata so a small preview tier (or previously seeded thumbnail
+        // dimensions) can never cap `srcset` / hero cover resolution.
+        let (stored_w, stored_h) = if full_dims.0 > 0 && full_dims.1 > 0 {
+            full_dims
+        } else if dec_w.max(dec_h) >= max_width {
+            let prev_long = prev.map_or(2400, |(pw, ph)| pw.max(ph).max(2400));
+            let dec_long = dec_w.max(dec_h);
+            if dec_long < prev_long {
+                let scale = prev_long as f64 / dec_long as f64;
+                (
+                    ((dec_w as f64 * scale).round() as u32).max(1),
+                    ((dec_h as f64 * scale).round() as u32).max(1),
+                )
+            } else {
+                (dec_w, dec_h)
+            }
+        } else {
+            (dec_w, dec_h)
+        };
         let needs_update = match prev {
             None => true,
             Some((prev_w, prev_h)) if prev_w > 0 && prev_h > 0 => {
                 let prev_ar = prev_w as f64 / prev_h as f64;
-                let dec_ar = dec_w as f64 / dec_h as f64;
-                ((dec_ar - prev_ar).abs() / prev_ar) > 0.01
+                let stored_ar = stored_w as f64 / stored_h as f64;
+                let ar_changed = ((stored_ar - prev_ar).abs() / prev_ar) > 0.01;
+                let res_upgraded = stored_w.max(stored_h) > prev_w.max(prev_h);
+                ar_changed || res_upgraded
             }
             Some(_) => true,
         };
         if needs_update {
-            // If the decoded preview hit the requested `max_width` bounding box, it was
-            // downscaled and is NOT the full source resolution. Preserve the exact
-            // aspect ratio scaled up to at least `prev_long.max(2400)` so `make_photo`
-            // never permanently downgrades `srcset` / `lightbox_href` to the first
-            // preview tier (e.g. 960px or 1200px).
-            let (stored_w, stored_h) = if dec_w.max(dec_h) >= max_width {
-                let prev_long = prev.map_or(2400, |(pw, ph)| pw.max(ph).max(2400));
-                let dec_long = dec_w.max(dec_h);
-                if dec_long < prev_long {
-                    let scale = prev_long as f64 / dec_long as f64;
-                    (
-                        ((dec_w as f64 * scale).round() as u32).max(1),
-                        ((dec_h as f64 * scale).round() as u32).max(1),
-                    )
-                } else {
-                    (dec_w, dec_h)
-                }
-            } else {
-                (dec_w, dec_h)
-            };
             let next_rev = state.snapshot_rev.fetch_add(1, Ordering::AcqRel) + 1;
             let snap = Arc::make_mut(&mut *guard);
             snap.rev = next_rev;
@@ -2498,7 +2510,7 @@ mod tests {
         let lib_dir = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
         let img_path = lib_dir.path().join("wide.jpg");
-        let img = image::RgbImage::from_fn(2000, 1000, |x, y| {
+        let img = image::RgbImage::from_fn(2400, 1200, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
         });
         img.save(&img_path).unwrap();
@@ -2520,8 +2532,11 @@ mod tests {
 
         let mut paths = HashMap::new();
         paths.insert(1, img_path);
-        // Unprobed initial dimensions: first request at w=960 must preserve aspect ratio
-        // WITHOUT capping asset_dimensions at 960px and stripping 1800w/2400w tiers.
+        // Seed with tiny grid-thumbnail dimensions (320x160): decoding at w=320
+        // must STILL upgrade asset_dimensions to the true 2400x1200 source size
+        // so the hero cover never stays stuck at 320px.
+        let mut stale_thumb_dims = HashMap::new();
+        stale_thumb_dims.insert(1, (320, 160));
         let state = PreviewServerState::new_lightweight(
             lib_dir.path().to_path_buf(),
             0,
@@ -2530,7 +2545,7 @@ mod tests {
             story,
             PreviewInitialData {
                 asset_paths: paths,
-                asset_dimensions: HashMap::new(),
+                asset_dimensions: stale_thumb_dims,
                 recipes: Some(HashMap::new()),
                 map_cache_db: None,
             },
@@ -2538,7 +2553,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_bytes, _ver) = render_preview_asset_jpeg(&state, 1, 960).unwrap();
+        let (_bytes, _ver) = render_preview_asset_jpeg(&state, 1, 320).unwrap();
         let dims = state
             .snapshot
             .lock()
