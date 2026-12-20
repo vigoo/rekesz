@@ -265,7 +265,7 @@ impl Component for ExportDialog {
             },
             conflict_combo: ComboBox = (&dialog),
             develop_check: CheckBox = (&dialog) => {
-                text: "Apply Lightroom develop edits",
+                text: "Use develop edits",
                 checked: init.settings.apply_develop_edits,
             },
             resize_check: CheckBox = (&dialog) => {

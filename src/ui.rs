@@ -34,6 +34,10 @@ pub const CAPACITY_WARN: u32 = 0xc06052;
 pub const ERROR_TEXT: u32 = 0xe8a598;
 /// Translucent dark overlay badge on photos.
 pub const FLOATING_BAR: u32 = 0x202630ee;
+/// Translucent dark scrim behind the hold-to-preview photo card.
+pub const PREVIEW_SCRIM: u32 = 0x0b0d10cc;
+/// Subtle outer drop-shadow halo behind elevated canvas preview cards.
+pub const PREVIEW_SHADOW: u32 = 0x00000066;
 
 /// Standard header row height in logical pixels.
 pub const HEADER_HEIGHT: f64 = 44.0;

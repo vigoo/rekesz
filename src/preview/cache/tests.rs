@@ -164,6 +164,42 @@ fn larger_preview_satisfies_smaller_request() {
 }
 
 #[test]
+fn loaded_full_frame_for_excludes_face_crops_and_prefers_largest_thumbnail() {
+    let mut cache = PreviewCache::new(4);
+    let path = Path::new("portrait.jpg");
+    let identity = RenderIdentity::default();
+
+    let face_crop = RenderVariant::face_crop(7, [0.2, 0.2, 0.6, 0.6], 480);
+    let req_crop = cache.begin_for(path, face_crop, identity).unwrap();
+    let crop_img = image::DynamicImage::new_rgba8(480, 480);
+    let mut crop_meta = match image_state_for(face_crop) {
+        PreviewState::Loaded(p) => p.metadata.clone(),
+        _ => unreachable!(),
+    };
+    crop_meta.output_dimensions = (480, 480);
+    cache.finish_for(
+        path,
+        identity,
+        face_crop,
+        req_crop,
+        PreviewState::Loaded(Arc::new(DecodedPreview {
+            image: Arc::new(DecodedImage::new(crop_img)),
+            metadata: crop_meta,
+        })),
+    );
+    assert!(
+        cache.loaded_full_frame_for(path, identity).is_none(),
+        "FaceCrop must never be returned as a full-frame thumbnail fallback"
+    );
+
+    let thumb_1x = RenderVariant::Thumbnail { width: 216 };
+    let req_1x = cache.begin_for(path, thumb_1x, identity).unwrap();
+    cache.finish_for(path, identity, thumb_1x, req_1x, image_state_for(thumb_1x));
+    let got = cache.loaded_full_frame_for(path, identity).unwrap();
+    assert_eq!(got.metadata.variant, thumb_1x);
+}
+
+#[test]
 fn evicts_least_recently_used_loaded_image() {
     let mut cache = PreviewCache::new(2);
     let first = Path::new("first");

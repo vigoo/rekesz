@@ -34,6 +34,11 @@ pub const IMPORT_IDLE_SCOPE: DemandScopeId = DemandScopeId(11);
 pub const STORY_PICKER_SCOPE: DemandScopeId = DemandScopeId(12);
 pub const STORY_STRIP_SCOPE: DemandScopeId = DemandScopeId(13);
 pub const ENSURE_THUMBNAILS_SCOPE: DemandScopeId = DemandScopeId(14);
+/// Demand scope for the press-and-hold quick preview overlay in selection
+/// editor mode. Runs at `JobPriority::INTERACTIVE`, pins its active preview
+/// key in `PreviewCache` while visible, and is cleared immediately on mouse
+/// release, `Esc`, or any view/selection-mode transition.
+pub const QUICK_PREVIEW_SCOPE: DemandScopeId = DemandScopeId(15);
 
 pub const ACTIVITY_DOCK_HEIGHT: f32 = 27.0;
 pub const ACTIVITY_DRAWER_BOTTOM_OFFSET: f32 = 30.0;

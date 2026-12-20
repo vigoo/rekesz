@@ -71,6 +71,45 @@ fn grid_columns_fits_whole_tiles_at_the_new_width() {
 }
 
 #[test]
+fn quick_preview_variant_quantizes_to_cache_friendly_buckets() {
+    assert_eq!(
+        quick_preview_variant(1000.0, 700.0, 1.0),
+        RenderVariant::Preview {
+            max_width: 1024,
+            max_height: 1024,
+        }
+    );
+    assert_eq!(
+        quick_preview_variant(1600.0, 900.0, 1.0),
+        RenderVariant::Preview {
+            max_width: 1536,
+            max_height: 1536,
+        }
+    );
+    assert_eq!(
+        quick_preview_variant(1200.0, 800.0, 2.0),
+        RenderVariant::Preview {
+            max_width: 2048,
+            max_height: 2048,
+        }
+    );
+    assert_eq!(
+        quick_preview_variant(2560.0, 1440.0, 2.0),
+        RenderVariant::Preview {
+            max_width: 2560,
+            max_height: 2560,
+        }
+    );
+    assert_eq!(
+        quick_preview_variant(0.0, 0.0, 0.5),
+        RenderVariant::Preview {
+            max_width: 1024,
+            max_height: 1024,
+        }
+    );
+}
+
+#[test]
 fn face_crop_scheduler_policy_capture_changes_live_before_cache_purge() {
     let policy = Arc::new(AtomicBool::new(true));
     let captured = policy.clone();
@@ -683,6 +722,97 @@ fn recursive_grid_collects_globally_sorted_images_and_excludes_hidden_subtrees()
     )
     .unwrap();
     assert_eq!(images.paths, [visible.join("a.jpg"), visible.join("z.jpg")]);
+}
+
+#[test]
+fn recursive_metadata_enrichment_surfaces_and_applies_pending_capture_order() {
+    let t1 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let t2 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
+    let t3 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(3_000);
+
+    let p_a = PathBuf::from("/album/sub1/a.jpg");
+    let p_b = PathBuf::from("/album/sub2/b.jpg");
+    let mut rec = RecursiveImages {
+        paths: vec![p_a.clone(), p_b.clone()],
+        coordinates: HashMap::new(),
+        capture_times: HashMap::from([(p_a.clone(), t2), (p_b.clone(), t3)]),
+        companions: HashMap::new(),
+        metadata_complete: false,
+        pending_capture_order: None,
+    };
+
+    // Enriched EXIF reveals b.jpg was actually shot earlier than a.jpg.
+    let enriched = vec![metadata::ImageOrderingMetadata {
+        path: p_b.clone(),
+        capture_time: Some(t1),
+        fallback_time: Some(t3),
+        coordinate: None,
+    }];
+    assert!(apply_recursive_metadata_enrichment(&mut rec, &enriched));
+    assert!(rec.metadata_complete);
+    assert_eq!(rec.paths, vec![p_a.clone(), p_b.clone()]);
+    assert_eq!(
+        rec.pending_capture_order.as_deref(),
+        Some(&[p_b.clone(), p_a.clone()][..])
+    );
+
+    assert!(apply_recursive_capture_order(&mut rec));
+    assert_eq!(rec.paths, vec![p_b.clone(), p_a.clone()]);
+    assert!(rec.pending_capture_order.is_none());
+    assert!(!apply_recursive_capture_order(&mut rec));
+
+    // Re-enriching when already in capture-time order produces no pending offer.
+    assert!(!apply_recursive_metadata_enrichment(&mut rec, &enriched));
+    assert!(rec.pending_capture_order.is_none());
+}
+
+#[test]
+fn selection_viewer_images_includes_non_hidden_subdirectory_members_and_respects_order() {
+    let dir = PathBuf::from("/lib/2026");
+    let direct_kept = dir.join("cover.jpg");
+    let direct_deleted = dir.join("gone_direct.jpg");
+    let sub_a = dir.join("Jan/a.jpg");
+    let sub_b = dir.join("Aug/b.jpg");
+    let sub_hidden = dir.join("Hidden/c.jpg");
+    let sub_missing = dir.join("Feb/gone.jpg");
+
+    let members = vec![
+        direct_kept.clone(),
+        direct_deleted,
+        sub_a.clone(),
+        sub_b.clone(),
+        sub_hidden,
+        sub_missing.clone(),
+    ];
+    let hidden = HashSet::from([dir.join("Hidden")]);
+    let missing = HashSet::from([sub_missing]);
+
+    // Without resolved order: live direct members first, then live non-hidden subdir members.
+    // Deleted direct files are NOT resurrected because `direct_images` is the live dir listing.
+    let initial = selection_viewer_images(
+        &dir,
+        std::slice::from_ref(&direct_kept),
+        &members,
+        &hidden,
+        &missing,
+        None,
+    );
+    assert_eq!(
+        initial,
+        vec![direct_kept.clone(), sub_a.clone(), sub_b.clone()]
+    );
+    assert!(selection_has_subdirectory_members(&dir, &members, &hidden));
+
+    // With resolved capture-time order: follows resolved order.
+    let ordered = selection_viewer_images(
+        &dir,
+        std::slice::from_ref(&direct_kept),
+        &members,
+        &hidden,
+        &missing,
+        Some(&[sub_b.clone(), direct_kept.clone(), sub_a.clone()]),
+    );
+    assert_eq!(ordered, vec![sub_b, direct_kept, sub_a]);
 }
 
 #[test]

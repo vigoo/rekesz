@@ -212,7 +212,7 @@ pub fn collect_recursive_images_cached(
     hidden_subtrees: &HashSet<PathBuf>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<(RecursiveImages, Vec<PathBuf>), std::io::Error> {
-    let mut pending = vec![root];
+    let mut pending = vec![root.clone()];
     let mut visited = HashSet::new();
     let mut images = Vec::new();
     let mut companions: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -230,21 +230,39 @@ pub fn collect_recursive_images_cached(
         {
             continue;
         }
-        let scan = scanner.scan_cancellable(
+        let scan = match scanner.scan_cancellable(
             &directory,
             pair_preference,
             DirectoryScanPriority::Interactive,
             &cancelled,
-        )?;
+        ) {
+            Ok(scan) => scan,
+            Err(error)
+                if directory != root
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         images.extend(scan.images);
         companions.extend(scan.companions);
         pending.extend(scan.directories);
     }
     let (mut metadata, missing) = metadata_loader.load_cached_directory_with_priority(
         images,
-        cancelled,
+        Arc::clone(&cancelled),
         TaskPriority::Interactive,
     );
+    if cancelled.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "recursive scan cancelled",
+        ));
+    }
     discovery::sort_metadata(&mut metadata);
     let coordinates = metadata
         .iter()
@@ -293,6 +311,48 @@ pub fn collect_recursive_images(
         cancelled,
     )?;
     Ok(images)
+}
+
+/// Merges newly loaded ordering metadata into `rec`, recomputes the full
+/// capture-time order across `rec.paths`, and populates
+/// `rec.pending_capture_order` whenever it differs from the current order.
+/// Returns `true` if a pending capture-time reorder is now available.
+pub fn apply_recursive_metadata_enrichment(
+    rec: &mut RecursiveImages,
+    enriched: &[metadata::ImageOrderingMetadata],
+) -> bool {
+    for entry in enriched {
+        if let Some(coordinate) = entry.coordinate {
+            rec.coordinates.insert(entry.path.clone(), coordinate);
+        }
+        if let Some(time) = entry.capture_time.or(entry.fallback_time) {
+            rec.capture_times.insert(entry.path.clone(), time);
+        }
+    }
+    let mut ordering: Vec<metadata::ImageOrderingMetadata> = rec
+        .paths
+        .iter()
+        .map(|path| metadata::ImageOrderingMetadata {
+            path: path.clone(),
+            capture_time: rec.capture_times.get(path).copied(),
+            fallback_time: None,
+            coordinate: rec.coordinates.get(path).copied(),
+        })
+        .collect();
+    discovery::sort_metadata(&mut ordering);
+    let ordered_paths: Vec<PathBuf> = ordering.into_iter().map(|entry| entry.path).collect();
+    rec.pending_capture_order = (ordered_paths != rec.paths).then_some(ordered_paths);
+    rec.metadata_complete = true;
+    rec.pending_capture_order.is_some()
+}
+
+/// Applies `rec.pending_capture_order` in place when available.
+pub fn apply_recursive_capture_order(rec: &mut RecursiveImages) -> bool {
+    let Some(order) = rec.pending_capture_order.take() else {
+        return false;
+    };
+    rec.paths = order;
+    true
 }
 
 pub fn path_display_name(path: &Path) -> String {

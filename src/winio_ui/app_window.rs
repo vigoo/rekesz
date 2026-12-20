@@ -35,13 +35,16 @@ use rekesz::{
         self, BatchVerificationOutcome, CacheCapacityAssessment, DEFAULT_THUMBNAIL_WIDTH,
         DirectoryViewMode, ENSURE_THUMBNAILS_BATCH_SIZE, ENSURE_THUMBNAILS_SCOPE,
         EnsureThumbnailTarget, EnsureThumbnailsPlan, GRID_SCOPE, GridSelectionMode, HIDDEN_NODE,
-        IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE, ImageSelection,
-        ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE, PeopleDecision,
-        PeopleFaceKey, PreviewAction, PreviewViewport, STORY_PICKER_SCOPE, STORY_STRIP_SCOPE,
+        HOLD_PREVIEW_DELAY, IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE,
+        ImageSelection, ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE,
+        PeopleDecision, PeopleFaceKey, PreviewAction, PreviewViewport, QUICK_PREVIEW_SCOPE,
+        RecursiveImages, STORY_PICKER_SCOPE, STORY_STRIP_SCOPE, SelectionMembersResolution,
         StoriesIndexState, StoryStudioState, StudioViewMode, ThumbnailTooltipData,
         TriageQueueSource, WorkProgress, ZoomLevel, auto_selection_name, format_bytes,
         format_tooltip_capture_time, format_tooltip_format, format_tooltip_resolution,
-        has_develop_recipe, path_display_name, photo_count_label, thumbnail_count_label,
+        has_develop_recipe, path_display_name, photo_count_label, quick_preview_variant,
+        remap_image_selection_to_paths, resolve_selection_members_metadata,
+        selection_has_subdirectory_members, selection_viewer_images, thumbnail_count_label,
         thumbnail_display_path_for, zoom_map_camera,
     },
     discovery::{
@@ -123,7 +126,8 @@ use super::{
         paint_story_layout_popover, paint_story_picker_canvas,
     },
     thumbnail_grid::{
-        GridMetrics, GridPaintContext, paint_thumbnail_grid, render_identity_for_path,
+        GridHoldPreview, GridMetrics, GridPaintContext, paint_thumbnail_grid,
+        render_identity_for_path,
     },
 };
 
@@ -433,6 +437,21 @@ impl Drop for EnsureThumbnailsJobState {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GridBannerState {
+    text: String,
+    capture_order_available: bool,
+    action_label: Option<&'static str>,
+}
+
+struct GridHoldPress {
+    index: usize,
+    path: PathBuf,
+    selection_name: String,
+    generation: u64,
+    preview_open: bool,
+}
+
 pub struct AppWindow {
     // Domain & async state
     settings: AppSettings,
@@ -475,11 +494,20 @@ pub struct AppWindow {
     hovered_tile_index: Option<usize>,
     hover_tooltip_gen: u64,
     active_grid_tooltip: Option<(Rect, Vec<String>)>,
-    last_banner_state: Option<(String, Option<String>)>,
-    last_banner_layout: Option<(u64, u64, u64)>,
+    grid_hold_press: Option<GridHoldPress>,
+    grid_hold_gen: u64,
+    last_banner_state: Option<GridBannerState>,
+    last_banner_layout: Option<(u64, u64, u64, bool, Option<&'static str>)>,
     grid_context_target: Option<PathBuf>,
     grid_empty_action_rect: Option<Rect>,
-    recursive_images: Option<Vec<PathBuf>>,
+    recursive_images: Option<RecursiveImages>,
+    recursive_gen: u64,
+    recursive_cancel: Option<Arc<AtomicBool>>,
+    recursive_in_flight: bool,
+    selection_viewer_order: Option<(PathBuf, String, Vec<PathBuf>)>,
+    selection_viewer_missing: HashSet<PathBuf>,
+    selection_members_gen: u64,
+    selection_members_cancel: Option<Arc<AtomicBool>>,
     canvas_image_cache: CanvasImageCache,
 
     // Single-image viewer, face overlay & activity drawer state
@@ -632,6 +660,7 @@ pub struct AppWindow {
     import_sources_list: Child<ListBox>,
     import_browse_btn: Child<Button>,
     grid_banner_label: Child<Label>,
+    grid_banner_capture_order_btn: Child<Button>,
     grid_banner_action_btn: Child<Button>,
     sel_all_btn: Child<ToggleButton>,
     sel_chip_0: Child<ToggleButton>,
@@ -779,7 +808,28 @@ pub enum AppMessage {
     ViewerBack,
     ViewerToggleFaces,
     ViewerToggleZoom,
-    RecursiveLoaded(Vec<PathBuf>),
+    RecursiveLoaded {
+        generation: u64,
+        node: NodeId,
+        work_id: u64,
+        cancelled: bool,
+        result: Result<(RecursiveImages, Vec<PathBuf>), String>,
+    },
+    RecursiveMetadataLoaded {
+        generation: u64,
+        node: NodeId,
+        work_id: u64,
+        cancelled: bool,
+        metadata: Vec<ImageOrderingMetadata>,
+    },
+    SelectionMembersLoaded {
+        generation: u64,
+        node: NodeId,
+        dir: PathBuf,
+        selection_name: String,
+        cancelled: bool,
+        resolution: Option<SelectionMembersResolution>,
+    },
     ModeSelected(Option<usize>),
     ToggleDeveloped,
     QuickAddSelection,
@@ -835,6 +885,7 @@ pub enum AppMessage {
 
     // Grid banner & selections bar actions
     GridBannerAction,
+    GridApplyCaptureOrder,
     SelAllClicked,
     SelChipClicked(usize),
     SelMoreClicked,
@@ -851,6 +902,7 @@ pub enum AppMessage {
     CanvasMouseMove(MouseMoveEvent),
     CanvasMouseUp(MouseEvent),
     CanvasMouseLeave,
+    CanvasFocusOut,
     CanvasMouseWheel(MouseWheelEvent),
     CanvasKeyDown(KeyEvent),
     CanvasContextMenu(Point),
@@ -866,6 +918,9 @@ pub enum AppMessage {
         generation: u64,
         index: usize,
         anchor: Rect,
+    },
+    OpenGridHoldPreview {
+        generation: u64,
     },
 
     // Background completions
@@ -1246,7 +1301,46 @@ impl AppWindow {
     /// active person filter and active selection filter (when in `Filter` mode).
     fn visible_grid_images(&self) -> Vec<PathBuf> {
         let mut images = if let Some(rec) = &self.recursive_images {
-            rec.clone()
+            let mut imgs = rec.paths.clone();
+            if let GridSelectionMode::Viewer { name: ref sel_name } = self.selection_mode {
+                let dir = self.selected_dir_path();
+                if let Some(sel) = self
+                    .selections_by_dir
+                    .get(&dir)
+                    .and_then(|list| list.iter().find(|s| &s.name == sel_name))
+                {
+                    let members: HashSet<&PathBuf> = sel.members.iter().collect();
+                    imgs.retain(|p| members.contains(p));
+                }
+            }
+            imgs
+        } else if let GridSelectionMode::Viewer { name: ref sel_name } = self.selection_mode {
+            let dir = self.selected_dir_path();
+            let direct_images: &[PathBuf] = self
+                .model
+                .loaded(self.selected)
+                .map(|c| c.images.as_slice())
+                .unwrap_or(&[]);
+            let Some(sel) = self
+                .selections_by_dir
+                .get(&dir)
+                .and_then(|list| list.iter().find(|s| &s.name == sel_name))
+            else {
+                return Vec::new();
+            };
+            let resolved_order = self
+                .selection_viewer_order
+                .as_ref()
+                .filter(|(d, n, _)| d == &dir && n == sel_name)
+                .map(|(_, _, order)| order.as_slice());
+            selection_viewer_images(
+                &dir,
+                direct_images,
+                &sel.members,
+                &self.hidden_subtrees,
+                &self.selection_viewer_missing,
+                resolved_order,
+            )
         } else {
             let Some(contents) = self.model.loaded(self.selected) else {
                 return Vec::new();
@@ -1256,18 +1350,80 @@ impl AppWindow {
         if let Some((_, allowed)) = &self.person_filter {
             images.retain(|p| allowed.contains(p));
         }
-        if let GridSelectionMode::Viewer { name: ref sel_name } = self.selection_mode {
-            let dir = self.selected_dir_path();
-            if let Some(sel) = self
-                .selections_by_dir
-                .get(&dir)
-                .and_then(|list| list.iter().find(|s| &s.name == sel_name))
-            {
-                let members: HashSet<&PathBuf> = sel.members.iter().collect();
-                images.retain(|p| members.contains(p));
-            }
-        }
         images
+    }
+
+    fn clear_selection_members_state(&mut self) {
+        self.selection_members_gen = self.selection_members_gen.wrapping_add(1);
+        if let Some(prev) = self.selection_members_cancel.take() {
+            prev.store(true, Ordering::Release);
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
+        self.selection_viewer_order = None;
+        self.selection_viewer_missing.clear();
+    }
+
+    fn maybe_request_selection_members(&mut self) {
+        if self.recursive_images.is_some() {
+            self.clear_selection_members_state();
+            return;
+        }
+        let GridSelectionMode::Viewer { name } = self.selection_mode.clone() else {
+            self.clear_selection_members_state();
+            return;
+        };
+        let dir = self.selected_dir_path();
+        let Some(members) = self
+            .selections_by_dir
+            .get(&dir)
+            .and_then(|list| list.iter().find(|s| s.name == name))
+            .map(|sel| sel.members.clone())
+        else {
+            self.clear_selection_members_state();
+            return;
+        };
+        if !selection_has_subdirectory_members(&dir, &members, &self.hidden_subtrees) {
+            self.clear_selection_members_state();
+            return;
+        }
+
+        self.clear_selection_members_state();
+        let generation = self.selection_members_gen;
+        let node = self.selected;
+        let broker = self.broker.clone();
+        let metadata_loader = self.metadata_loader.clone();
+        let hidden = self.hidden_subtrees.clone();
+        let pref = self.settings.pair_preference.into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.selection_members_cancel = Some(Arc::clone(&cancel));
+        let sel_label = name.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let _task = broker.track_task(
+                TrackedTaskKind::Metadata,
+                format!("Selection “{sel_label}”"),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            let resolution = resolve_selection_members_metadata(
+                &broker,
+                &metadata_loader,
+                &dir,
+                &members,
+                &hidden,
+                pref,
+                Arc::clone(&cancel),
+            );
+            let cancelled = cancel.load(Ordering::Acquire);
+            AppMessage::SelectionMembersLoaded {
+                generation,
+                node,
+                dir,
+                selection_name: name,
+                cancelled,
+                resolution,
+            }
+        });
     }
 
     fn selected_dir_has_subfolders(&self) -> bool {
@@ -1283,29 +1439,110 @@ impl AppWindow {
         })
     }
 
+    fn clear_recursive_grid(&mut self) {
+        self.recursive_gen = self.recursive_gen.wrapping_add(1);
+        if let Some(prev) = self.recursive_cancel.take() {
+            prev.store(true, Ordering::Release);
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
+        self.recursive_in_flight = false;
+        self.recursive_images = None;
+    }
+
     fn start_recursive_grid(&mut self) {
+        self.recursive_gen = self.recursive_gen.wrapping_add(1);
+        let generation = self.recursive_gen;
+        if let Some(prev) = self.recursive_cancel.take() {
+            prev.store(true, Ordering::Release);
+            self.broker.notify_pool(ResourceKind::DiskIo);
+        }
+        let node = self.selected;
         let dir = self.selected_dir_path();
+        let dir_label = path_display_name(&dir);
         let scanner = self.directory_scanner.clone();
         let metadata_loader = self.metadata_loader.clone();
+        let broker = self.broker.clone();
         let pref = self.settings.pair_preference.into();
         let hidden = self.hidden_subtrees.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        let _ = self
-            .status_label
-            .set_text("Collecting photos in subfolders…");
+        self.recursive_cancel = Some(Arc::clone(&cancel));
+        self.recursive_in_flight = true;
+        let work_id = self.work.start("Collecting photos in subfolders…");
+        let status = self.status_text();
+        let _ = self.status_label.set_text(status);
         spawn_blocking_msg(self.async_bridge.sender(), move || {
-            let images = controller::collect_recursive_images(
+            let _task = broker.track_task(
+                TrackedTaskKind::RecursiveGrid,
+                format!("Subfolders of {dir_label}"),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            let outcome = controller::collect_recursive_images_cached(
                 &scanner,
                 &metadata_loader,
                 dir,
                 pref,
                 &hidden,
-                cancel,
-            )
-            .map(|r| r.paths)
-            .unwrap_or_default();
-            AppMessage::RecursiveLoaded(images)
+                Arc::clone(&cancel),
+            );
+            let cancelled = cancel.load(Ordering::Acquire)
+                || outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted);
+            AppMessage::RecursiveLoaded {
+                generation,
+                node,
+                work_id,
+                cancelled,
+                result: outcome.map_err(|e| e.to_string()),
+            }
         });
+    }
+
+    fn has_pending_capture_order(&self) -> bool {
+        if let Some(rec) = &self.recursive_images {
+            rec.pending_capture_order.is_some()
+        } else {
+            self.model.has_pending_capture_order(self.selected)
+        }
+    }
+
+    fn apply_pending_capture_order(&mut self) -> bool {
+        let old_visible = self.visible_grid_images();
+        let applied = if let Some(rec) = &mut self.recursive_images {
+            controller::apply_recursive_capture_order(rec)
+        } else {
+            self.model.apply_pending_capture_order(self.selected)
+        };
+        if !applied {
+            return false;
+        }
+        let new_visible = self.visible_grid_images();
+        if let MainView::Dir(_, sel) = &mut self.main_view {
+            *sel = remap_image_selection_to_paths(sel, &old_visible, &new_visible);
+        }
+        true
+    }
+
+    fn update_grid_hover(&mut self, hit: Option<usize>, metrics: GridMetrics) {
+        self.hovered_tile_index = hit;
+        self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
+        self.active_grid_tooltip = None;
+        let _ = self.tooltip_popover.hide();
+        if let Some(index) = hit {
+            let anchor = metrics.tile_rect(index, self.grid_scroll_y);
+            spawn_delayed_msg(
+                self.async_bridge.sender(),
+                HOVER_TOOLTIP_DELAY,
+                AppMessage::ShowHoverTooltip {
+                    generation: self.hover_tooltip_gen,
+                    index,
+                    anchor,
+                },
+            );
+        }
     }
 
     fn sync_mode_switcher(&mut self) -> Result<()> {
@@ -1361,42 +1598,66 @@ impl AppWindow {
             .unwrap_or_default()
     }
 
-    fn grid_banner_state(&self) -> Option<(String, Option<&'static str>)> {
+    fn grid_banner_state(&self) -> Option<GridBannerState> {
         // C3 invariant: grid-only banners NEVER appear outside Grid directory view.
         if !self.is_grid_dir_view() {
             return None;
         }
-        if let Some(rec) = &self.recursive_images {
-            return Some((
-                format!(
-                    "Showing {} across subdirectories",
-                    photo_count_label(rec.len())
-                ),
-                Some("Exit recursive view"),
-            ));
-        }
-        if let Some((person_name, _)) = &self.person_filter {
-            return Some((
-                format!("Filtered by person: {person_name}"),
-                Some("Clear filter"),
-            ));
-        }
+        let capture_order_available = self.has_pending_capture_order();
+
         if let GridSelectionMode::Editor { name } = &self.selection_mode {
             let count = self.active_selection_members().len();
-            return Some((
-                format!("Editing selection “{name}” ({count} photos) — click thumbnails to toggle"),
-                Some("Done"),
-            ));
+            let scope_suffix = if self.recursive_images.is_some() {
+                " · subdirectories"
+            } else {
+                ""
+            };
+            return Some(GridBannerState {
+                text: format!(
+                    "Editing selection “{name}” ({}{scope_suffix}) — click or Space to toggle · hold click to preview",
+                    photo_count_label(count)
+                ),
+                capture_order_available,
+                action_label: Some("Done"),
+            });
         }
-        if self
-            .model
-            .loaded(self.selected)
-            .is_some_and(|c| c.pending_capture_order.is_some())
-        {
-            return Some((
-                "Capture-time order differs from filename order.".to_owned(),
-                Some("Order by capture time"),
-            ));
+        if let Some((person_name, _)) = &self.person_filter {
+            return Some(GridBannerState {
+                text: format!("Filtered by person: {person_name}"),
+                capture_order_available,
+                action_label: Some("Clear filter"),
+            });
+        }
+        if let Some(rec) = &self.recursive_images {
+            let suffix = if capture_order_available {
+                " · Capture-time order differs"
+            } else {
+                ""
+            };
+            let text = if let GridSelectionMode::Viewer { name } = &self.selection_mode {
+                let visible_count = self.visible_grid_images().len();
+                format!(
+                    "Showing {} in “{name}” across subdirectories{suffix}",
+                    photo_count_label(visible_count)
+                )
+            } else {
+                format!(
+                    "Showing {} across subdirectories{suffix}",
+                    photo_count_label(rec.paths.len())
+                )
+            };
+            return Some(GridBannerState {
+                text,
+                capture_order_available,
+                action_label: Some("Exit recursive view"),
+            });
+        }
+        if capture_order_available {
+            return Some(GridBannerState {
+                text: "Capture-time order differs from filename order.".to_owned(),
+                capture_order_available: true,
+                action_label: None,
+            });
         }
         None
     }
@@ -1545,14 +1806,14 @@ impl AppWindow {
 
     fn sync_grid_chrome(&mut self) -> Result<()> {
         let show_grid_chrome = self.show_grid_selections_bar();
-        let next_banner = self
-            .grid_banner_state()
-            .map(|(text, action)| (text, action.map(str::to_owned)));
+        let next_banner = self.grid_banner_state();
         if next_banner != self.last_banner_state {
-            if let Some((banner_text, action)) = &next_banner {
-                self.grid_banner_label.set_text(banner_text)?;
+            if let Some(banner) = &next_banner {
+                self.grid_banner_label.set_text(&banner.text)?;
                 self.grid_banner_label.set_visible(true)?;
-                if let Some(action_label) = action {
+                self.grid_banner_capture_order_btn
+                    .set_visible(banner.capture_order_available)?;
+                if let Some(action_label) = banner.action_label {
                     self.grid_banner_action_btn.set_text(action_label)?;
                     self.grid_banner_action_btn.set_visible(true)?;
                 } else {
@@ -1560,6 +1821,7 @@ impl AppWindow {
                 }
             } else {
                 self.grid_banner_label.set_visible(false)?;
+                self.grid_banner_capture_order_btn.set_visible(false)?;
                 self.grid_banner_action_btn.set_visible(false)?;
             }
             self.last_banner_state = next_banner;
@@ -1804,6 +2066,107 @@ impl AppWindow {
         self.drain_evicted_textures();
         self.dispatch_preview_subscriptions(subs_primary, &requests);
         self.dispatch_preview_subscriptions(subs_prefetch, &requests);
+    }
+
+    fn active_grid_hold_preview(&self) -> Option<&GridHoldPress> {
+        self.grid_hold_press.as_ref().filter(|p| p.preview_open)
+    }
+
+    fn cancel_grid_hold_preview(&mut self) -> bool {
+        self.grid_hold_gen = self.grid_hold_gen.wrapping_add(1);
+        let had = self.grid_hold_press.take();
+        if had.is_some() {
+            let _ = self.workspace_canvas.set_mouse_capture(false);
+        }
+        self.scheduler.clear_scope(QUICK_PREVIEW_SCOPE);
+        self.previews.clear_pinned_scope(QUICK_PREVIEW_SCOPE.0);
+        had.is_some_and(|p| p.preview_open)
+    }
+
+    fn sync_quick_preview_demand(&mut self, path: &Path, viewport: Size) {
+        let display_path = thumbnail_display_path_for(
+            path,
+            self.developed,
+            self.recipes.as_ref(),
+            &self.companions,
+        );
+        let identity =
+            render_identity_for_path(&display_path, self.developed, self.recipes.as_ref());
+        let variant = quick_preview_variant(viewport.width, viewport.height, self.scale_factor);
+
+        if matches!(
+            self.previews
+                .state_for_variant(&display_path, identity, RenderVariant::Full),
+            PreviewState::Loaded(_)
+        ) {
+            self.previews
+                .touch_for_variant(&display_path, identity, RenderVariant::Full);
+            self.previews.set_pinned_for_scope(
+                QUICK_PREVIEW_SCOPE.0,
+                [(display_path, identity, RenderVariant::Full)],
+            );
+            self.scheduler.clear_scope(QUICK_PREVIEW_SCOPE);
+            return;
+        }
+
+        if let PreviewState::Loaded(preview) =
+            self.previews
+                .state_for_variant(&display_path, identity, variant)
+        {
+            let satisfied_variant = preview.metadata.variant;
+            self.previews
+                .touch_for_variant(&display_path, identity, satisfied_variant);
+            self.previews.set_pinned_for_scope(
+                QUICK_PREVIEW_SCOPE.0,
+                [(display_path, identity, satisfied_variant)],
+            );
+            self.scheduler.clear_scope(QUICK_PREVIEW_SCOPE);
+            return;
+        }
+
+        self.previews.set_pinned_for_scope(
+            QUICK_PREVIEW_SCOPE.0,
+            [(display_path.clone(), identity, variant)],
+        );
+        if !self
+            .previews
+            .needs_work_for(&display_path, variant, identity)
+        {
+            self.scheduler.clear_scope(QUICK_PREVIEW_SCOPE);
+            return;
+        }
+
+        let mut requests = HashMap::new();
+        let subscribe = if let Some(req) = self.previews.begin_for(&display_path, variant, identity)
+        {
+            requests.insert((display_path.clone(), identity, variant), req);
+            true
+        } else {
+            false
+        };
+        let recipe = if self.developed {
+            self.recipes
+                .as_ref()
+                .and_then(|map| map.get(&display_path))
+                .map(|entry| Arc::new(entry.recipe.clone()))
+        } else {
+            None
+        };
+        let demand = JobDemand {
+            key: JobKey {
+                path: display_path,
+                variant,
+                render_identity: identity,
+                recipe,
+            },
+            priority: JobPriority::INTERACTIVE,
+            subscribe,
+        };
+        let subs = self
+            .scheduler
+            .replace_scope(QUICK_PREVIEW_SCOPE, vec![demand]);
+        self.drain_evicted_textures();
+        self.dispatch_preview_subscriptions(subs, &requests);
     }
 
     fn request_asset_faces(&self, path: PathBuf) {
@@ -2668,11 +3031,18 @@ impl AppWindow {
         let selected_inside = moved
             .iter()
             .any(|(from, _)| selected_path_before.starts_with(from));
-        let recursive_affected = self.recursive_images.is_some()
+        let recursive_active_or_loading =
+            self.recursive_images.is_some() || self.recursive_in_flight;
+        let recursive_affected = recursive_active_or_loading
             && !selected_inside
             && moved.iter().any(|(from, to)| {
                 from.starts_with(&selected_path_before) || to.starts_with(&selected_path_before)
             });
+        let recursive_needs_restart =
+            recursive_affected || (selected_inside && self.recursive_in_flight);
+        if selected_inside || recursive_affected {
+            self.cancel_grid_hold_preview();
+        }
 
         self.hidden_subtrees = controller::relocate_set(&self.hidden_subtrees, moved);
         self.selections_by_dir = controller::relocate_selections(&self.selections_by_dir, moved);
@@ -2699,9 +3069,52 @@ impl AppWindow {
         if let Some((_, paths)) = &mut self.person_filter {
             *paths = controller::relocate_set(paths, moved);
         }
-        if let Some(images) = &mut self.recursive_images {
-            for img in images.iter_mut() {
-                *img = controller::relocated_by(img, moved);
+        if let Some(rec) = &mut self.recursive_images {
+            let selected_path_after = controller::relocated_by(&selected_path_before, moved);
+            let old_paths: Vec<PathBuf> = rec
+                .paths
+                .iter()
+                .map(|img| controller::relocated_by(img, moved))
+                .collect();
+            rec.paths = old_paths
+                .iter()
+                .filter(|img| img.starts_with(&selected_path_after))
+                .cloned()
+                .collect();
+            if let Some(order) = &mut rec.pending_capture_order {
+                *order = order
+                    .iter()
+                    .map(|img| controller::relocated_by(img, moved))
+                    .filter(|img| img.starts_with(&selected_path_after))
+                    .collect();
+                if *order == rec.paths {
+                    rec.pending_capture_order = None;
+                }
+            }
+            rec.capture_times = std::mem::take(&mut rec.capture_times)
+                .into_iter()
+                .map(|(k, v)| (controller::relocated_by(&k, moved), v))
+                .filter(|(k, _)| k.starts_with(&selected_path_after))
+                .collect();
+            rec.coordinates = std::mem::take(&mut rec.coordinates)
+                .into_iter()
+                .map(|(k, v)| (controller::relocated_by(&k, moved), v))
+                .filter(|(k, _)| k.starts_with(&selected_path_after))
+                .collect();
+            rec.companions = std::mem::take(&mut rec.companions)
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        controller::relocated_by(&k, moved),
+                        controller::relocated_by(&v, moved),
+                    )
+                })
+                .filter(|(k, _)| k.starts_with(&selected_path_after))
+                .collect();
+            if rec.paths.len() != old_paths.len()
+                && let MainView::Dir(_, sel) = &mut self.main_view
+            {
+                *sel = remap_image_selection_to_paths(sel, &old_paths, &rec.paths);
             }
         }
         if let Some(target) = &mut self.grid_context_target {
@@ -2791,8 +3204,10 @@ impl AppWindow {
         if selected_inside {
             self.request_metadata_load(self.selected);
         }
-        if recursive_affected {
+        if recursive_needs_restart {
             self.start_recursive_grid();
+        } else {
+            self.maybe_request_selection_members();
         }
         self.map_state.active_card = None;
         let _ = self.map_popover.hide();
@@ -2884,6 +3299,9 @@ impl AppWindow {
                 open_dir: true,
             })
         });
+        self.cancel_grid_hold_preview();
+        self.clear_recursive_grid();
+        self.clear_selection_members_state();
         self.selection_mode = GridSelectionMode::Default;
         self.grid_scroll_y = 0.0;
         let mut unused_reloads = Vec::new();
@@ -3067,6 +3485,7 @@ impl AppWindow {
     }
 
     fn open_image_in_viewer(&mut self, path: PathBuf) -> Result<()> {
+        self.cancel_grid_hold_preview();
         let _ = self.tooltip_popover.hide();
         self.active_grid_tooltip = None;
         self.viewer_faces.clear();
@@ -3188,8 +3607,9 @@ impl AppWindow {
         sources: Vec<(PathBuf, Option<SystemTime>)>,
         scope_label: String,
     ) -> Result<bool> {
+        let dismissed = self.cancel_grid_hold_preview();
         if sources.is_empty() {
-            return Ok(false);
+            return Ok(dismissed);
         }
         let init = ExportDialogInit {
             owner: self.window.as_window(),
@@ -3205,7 +3625,7 @@ impl AppWindow {
             self.start_background_export(sources, scope_label, export_settings)?;
             return Ok(true);
         }
-        Ok(false)
+        Ok(dismissed)
     }
 
     fn start_background_export(
@@ -3304,6 +3724,7 @@ impl AppWindow {
         initial_category: Option<&'static str>,
         notice: Option<String>,
     ) -> Result<bool> {
+        let dismissed = self.cancel_grid_hold_preview();
         let init = SettingsDialogInit {
             owner: self.window.as_window(),
             settings: self.settings.clone(),
@@ -3427,10 +3848,11 @@ impl AppWindow {
             }
             return Ok(true);
         }
-        Ok(false)
+        Ok(dismissed)
     }
 
     async fn launch_cache_stats_dialog(&mut self) -> Result<bool> {
+        self.cancel_grid_hold_preview();
         let init = CacheStatsInit {
             owner: self.window.as_window(),
             cache_root: self.settings.cache_root.clone(),
@@ -3755,6 +4177,7 @@ impl AppWindow {
     }
 
     async fn launch_lightroom_dialog(&mut self) -> Result<bool> {
+        let dismissed = self.cancel_grid_hold_preview();
         let init = LightroomDialogInit {
             owner: self.window.as_window(),
             library_root: self.settings.root.clone(),
@@ -3775,7 +4198,7 @@ impl AppWindow {
             });
             return Ok(true);
         }
-        Ok(false)
+        Ok(dismissed)
     }
 
     fn sync_map_photos(&mut self) {
@@ -4554,6 +4977,7 @@ impl AppWindow {
             let dir = self.selected_dir_path();
             self.main_view = MainView::Dir(dir, ImageSelection::default());
         }
+        self.cancel_grid_hold_preview();
         self.directory_view_mode = DirectoryViewMode::Import;
         self.active_grid_tooltip = None;
         let _ = self.tooltip_popover.hide();
@@ -5269,7 +5693,9 @@ impl AppWindow {
         // Query all images in the loaded directory (or recursive view) so
         // switching Saved Selection chips within the same folder never drops tooltips.
         let paths: Vec<PathBuf> = if let Some(rec) = &self.recursive_images {
-            rec.clone()
+            rec.paths.clone()
+        } else if matches!(self.selection_mode, GridSelectionMode::Viewer { .. }) {
+            self.visible_grid_images()
         } else {
             self.model
                 .loaded(self.selected)
@@ -6906,7 +7332,10 @@ impl AppWindow {
             };
             let active_members = self.active_selection_members();
             let has_subfolders = self.recursive_images.is_none()
-                && matches!(self.selection_mode, GridSelectionMode::Default)
+                && matches!(
+                    self.selection_mode,
+                    GridSelectionMode::Default | GridSelectionMode::Editor { .. }
+                )
                 && self.person_filter.is_none()
                 && self.selected_dir_has_subfolders();
             let empty_message = if self.model.loaded(self.selected).is_none() {
@@ -6922,6 +7351,34 @@ impl AppWindow {
             };
             let empty_action_label =
                 has_subfolders.then_some("Show images from all subdirectories");
+
+            let hold_preview_data = if images.is_empty() {
+                None
+            } else {
+                self.active_grid_hold_preview().map(|press| {
+                    let display_path = thumbnail_display_path_for(
+                        &press.path,
+                        self.developed,
+                        self.recipes.as_ref(),
+                        &self.companions,
+                    );
+                    let identity = render_identity_for_path(
+                        &display_path,
+                        self.developed,
+                        self.recipes.as_ref(),
+                    );
+                    let preview_variant =
+                        quick_preview_variant(size.width, size.height, self.scale_factor);
+                    let is_selected_member = active_members.contains(&press.path);
+                    (
+                        press.path.clone(),
+                        display_path,
+                        identity,
+                        preview_variant,
+                        is_selected_member,
+                    )
+                })
+            };
 
             let mut params = GridPaintContext {
                 images: &images,
@@ -6941,10 +7398,25 @@ impl AppWindow {
                 empty_message,
                 empty_action_label,
                 empty_action_rect: None,
-                hover_tooltip: self
-                    .active_grid_tooltip
-                    .as_ref()
-                    .map(|(rect, lines)| (*rect, lines.as_slice())),
+                hover_tooltip: if hold_preview_data.is_some() {
+                    None
+                } else {
+                    self.active_grid_tooltip
+                        .as_ref()
+                        .map(|(rect, lines)| (*rect, lines.as_slice()))
+                },
+                hold_preview: hold_preview_data.as_ref().map(
+                    |(path, display_path, identity, preview_variant, is_selected_member)| {
+                        GridHoldPreview {
+                            path: path.as_path(),
+                            display_path: display_path.as_path(),
+                            identity: *identity,
+                            preview_variant: *preview_variant,
+                            previews: &self.previews,
+                            is_selected_member: *is_selected_member,
+                        }
+                    },
+                ),
             };
 
             let (metrics, visible_rows, device_lost) = {
@@ -6959,6 +7431,9 @@ impl AppWindow {
             self.grid_last_metrics = Some(metrics);
             self.sync_grid_scrollbar(metrics, size.height)?;
             self.sync_grid_demand(visible_rows, metrics);
+            if let Some((path, _, _, _, _)) = hold_preview_data {
+                self.sync_quick_preview_demand(&path, size);
+            }
             return Ok(());
         }
 
@@ -7615,6 +8090,10 @@ impl Component for AppWindow {
                 text: "",
                 visible: false,
             },
+            grid_banner_capture_order_btn: Button = (splitter.second()) => {
+                text: "Order by capture time",
+                visible: false,
+            },
             grid_banner_action_btn: Button = (splitter.second()) => {
                 text: "",
                 visible: false,
@@ -8150,6 +8629,7 @@ impl Component for AppWindow {
         let _ = sel_new_btn.set_style(ButtonStyle::Tool);
         let _ = sel_quick_btn.set_style(ButtonStyle::Tool);
         let _ = developed_btn.set_style(ButtonStyle::Compact);
+        let _ = grid_banner_capture_order_btn.set_style(ButtonStyle::Compact);
         let _ = grid_banner_action_btn.set_style(ButtonStyle::Compact);
         let _ = sel_all_btn.set_style(ButtonStyle::Compact);
         let _ = sel_chip_0.set_style(ButtonStyle::Compact);
@@ -8288,11 +8768,20 @@ impl Component for AppWindow {
             hovered_tile_index: None,
             hover_tooltip_gen: 0,
             active_grid_tooltip: None,
+            grid_hold_press: None,
+            grid_hold_gen: 0,
             last_banner_state: None,
             last_banner_layout: None,
             grid_context_target: None,
             grid_empty_action_rect: None,
             recursive_images: None,
+            recursive_gen: 0,
+            recursive_cancel: None,
+            recursive_in_flight: false,
+            selection_viewer_order: None,
+            selection_viewer_missing: HashSet::new(),
+            selection_members_gen: 0,
+            selection_members_cancel: None,
             canvas_image_cache: CanvasImageCache::new(512),
             show_face_overlays: false,
             viewer_faces: Vec::new(),
@@ -8420,6 +8909,7 @@ impl Component for AppWindow {
             import_sources_list,
             import_browse_btn,
             grid_banner_label,
+            grid_banner_capture_order_btn,
             grid_banner_action_btn,
             sel_all_btn,
             sel_chip_0,
@@ -8623,6 +9113,9 @@ impl Component for AppWindow {
                     TreeViewEvent::KeyDown(ev) => AppMessage::TreeKeyDown(ev),
                 },
                 self.grid_banner_label => {},
+                self.grid_banner_capture_order_btn => {
+                    ButtonEvent::Click => AppMessage::GridApplyCaptureOrder,
+                },
                 self.grid_banner_action_btn => {
                     ButtonEvent::Click => AppMessage::GridBannerAction,
                 },
@@ -8857,6 +9350,7 @@ impl Component for AppWindow {
                     CanvasEvent::MouseMove(ev) => AppMessage::CanvasMouseMove(ev),
                     CanvasEvent::MouseUp(ev) => AppMessage::CanvasMouseUp(ev),
                     CanvasEvent::MouseLeave => AppMessage::CanvasMouseLeave,
+                    CanvasEvent::FocusOut => AppMessage::CanvasFocusOut,
                     CanvasEvent::MouseWheel(ev) => AppMessage::CanvasMouseWheel(ev),
                     CanvasEvent::KeyDown(ev) => AppMessage::CanvasKeyDown(ev),
                     CanvasEvent::ContextMenu(pos) => AppMessage::CanvasContextMenu(pos),
@@ -8992,6 +9486,7 @@ impl Component for AppWindow {
             self.splitter,
             self.album_tree,
             self.grid_banner_label,
+            self.grid_banner_capture_order_btn,
             self.grid_banner_action_btn,
             self.sel_all_btn,
             self.sel_chip_0,
@@ -9006,10 +9501,10 @@ impl Component for AppWindow {
             self.activity_pause_btn,
             self.activity_cancel_btn,
             self.activity_canvas,
-            self.status_label,
-            self.job_queue_btn
+            self.status_label
         );
         let b: Result<bool> = update_children!(
+            self.job_queue_btn,
             self.people_back_btn,
             self.people_search_edit,
             self.people_sort_combo,
@@ -9252,10 +9747,182 @@ impl Component for AppWindow {
                 }
                 Ok(changed)
             }
-            AppMessage::RecursiveLoaded(images) => {
+            AppMessage::RecursiveLoaded {
+                generation,
+                node,
+                work_id,
+                cancelled,
+                result,
+            } => {
+                self.work.finish(work_id);
+                if generation != self.recursive_gen || node != self.selected {
+                    let status = self.status_text();
+                    self.status_label.set_text(status)?;
+                    return Ok(false);
+                }
+                let is_cancelled = cancelled
+                    || self
+                        .recursive_cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire));
+                if is_cancelled {
+                    self.recursive_in_flight = false;
+                    self.recursive_cancel = None;
+                    let status = self.status_text();
+                    self.status_label.set_text(status)?;
+                    return Ok(false);
+                }
+                let (images, missing) = match result {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.recursive_in_flight = false;
+                        self.recursive_cancel = None;
+                        self.status_label
+                            .set_text(format!("Could not scan subfolders: {err}"))?;
+                        return Ok(false);
+                    }
+                };
+                self.cancel_grid_hold_preview();
+                self.clear_selection_members_state();
+                self.hovered_tile_index = None;
+                self.active_grid_tooltip = None;
+                let _ = self.tooltip_popover.hide();
+                let old_visible = self.visible_grid_images();
+                self.companions.extend(images.companions.clone());
+                self.capture_times.extend(images.capture_times.clone());
+                self.photo_coordinates.extend(images.coordinates.clone());
                 self.recursive_images = Some(images);
+                let new_visible = self.visible_grid_images();
+                if let MainView::Dir(_, sel) = &mut self.main_view {
+                    *sel = remap_image_selection_to_paths(sel, &old_visible, &new_visible);
+                }
                 self.grid_scroll_y = 0.0;
                 self.refresh_story_usage_async();
+                if !missing.is_empty() {
+                    let loader = self.metadata_loader.clone();
+                    let broker = self.broker.clone();
+                    let dir_label = path_display_name(&self.selected_dir_path());
+                    let cancel = self
+                        .recursive_cancel
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    let enrich_work = self.work.start("Reading capture times…");
+                    spawn_blocking_msg(self.async_bridge.sender(), move || {
+                        let _task = broker.track_task(
+                            TrackedTaskKind::Metadata,
+                            format!("Capture times in {dir_label}"),
+                            TaskPriority::NearViewport,
+                            TrackedTaskStatus::Running,
+                            Some(Arc::clone(&cancel)),
+                        );
+                        let metadata = loader.load_directory(missing, Arc::clone(&cancel));
+                        let cancelled = cancel.load(Ordering::Acquire);
+                        AppMessage::RecursiveMetadataLoaded {
+                            generation,
+                            node,
+                            work_id: enrich_work,
+                            cancelled,
+                            metadata,
+                        }
+                    });
+                } else {
+                    self.recursive_in_flight = false;
+                    self.recursive_cancel = None;
+                }
+                if self.directory_view_mode == DirectoryViewMode::Map {
+                    self.sync_map_photos();
+                    self.schedule_map_render();
+                }
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::RecursiveMetadataLoaded {
+                generation,
+                node,
+                work_id,
+                cancelled,
+                metadata,
+            } => {
+                self.work.finish(work_id);
+                if generation != self.recursive_gen || node != self.selected {
+                    let status = self.status_text();
+                    self.status_label.set_text(status)?;
+                    return Ok(false);
+                }
+                self.recursive_in_flight = false;
+                let is_cancelled = cancelled
+                    || self
+                        .recursive_cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire));
+                self.recursive_cancel = None;
+                if is_cancelled {
+                    let status = self.status_text();
+                    self.status_label.set_text(status)?;
+                    return Ok(false);
+                }
+                for entry in &metadata {
+                    if let Some(time) = entry.capture_time.or(entry.fallback_time) {
+                        self.capture_times.insert(entry.path.clone(), time);
+                    }
+                    if let Some(coord) = entry.coordinate {
+                        self.photo_coordinates.insert(entry.path.clone(), coord);
+                    }
+                }
+                if let Some(rec) = &mut self.recursive_images {
+                    controller::apply_recursive_metadata_enrichment(rec, &metadata);
+                }
+                if self.directory_view_mode == DirectoryViewMode::Map {
+                    self.sync_map_photos();
+                    self.schedule_map_render();
+                }
+                self.update_header()?;
+                Ok(true)
+            }
+            AppMessage::SelectionMembersLoaded {
+                generation,
+                node,
+                dir,
+                selection_name,
+                cancelled,
+                resolution,
+            } => {
+                if generation != self.selection_members_gen || node != self.selected {
+                    return Ok(false);
+                }
+                let is_cancelled = cancelled
+                    || self
+                        .selection_members_cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire));
+                self.selection_members_cancel = None;
+                if is_cancelled {
+                    return Ok(false);
+                }
+                let Some(res) = resolution else {
+                    return Ok(false);
+                };
+                let old_visible = self.visible_grid_images();
+                self.companions.extend(res.companions);
+                for entry in &res.metadata {
+                    if let Some(time) = entry.capture_time.or(entry.fallback_time) {
+                        self.capture_times.insert(entry.path.clone(), time);
+                    }
+                    if let Some(coord) = entry.coordinate {
+                        self.photo_coordinates.insert(entry.path.clone(), coord);
+                    }
+                }
+                self.selection_viewer_missing = res.missing;
+                self.selection_viewer_order = Some((dir, selection_name, res.ordered_paths));
+                let new_visible = self.visible_grid_images();
+                if let MainView::Dir(_, sel) = &mut self.main_view {
+                    *sel = remap_image_selection_to_paths(sel, &old_visible, &new_visible);
+                }
+                self.refresh_story_usage_async();
+                if self.directory_view_mode == DirectoryViewMode::Map {
+                    self.sync_map_photos();
+                    self.schedule_map_render();
+                }
                 self.update_header()?;
                 Ok(true)
             }
@@ -9303,6 +9970,7 @@ impl Component for AppWindow {
                     let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
                 }
                 if self.directory_view_mode != DirectoryViewMode::Grid {
+                    self.cancel_grid_hold_preview();
                     self.scheduler.clear_scope(GRID_SCOPE);
                     self.scheduler.clear_scope(NEAR_GRID_SCOPE);
                     self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
@@ -9359,6 +10027,7 @@ impl Component for AppWindow {
                         members,
                         created_at,
                     });
+                self.cancel_grid_hold_preview();
                 self.selection_mode = GridSelectionMode::Editor { name };
                 self.persist_current_dir_selections();
                 self.sync_grid_chrome()?;
@@ -9393,6 +10062,21 @@ impl Component for AppWindow {
             AppMessage::ActivityCancelTasks => {
                 if self.tree_dir_index_loading {
                     self.invalidate_tree_dir_index();
+                }
+                if self.recursive_in_flight {
+                    self.recursive_gen = self.recursive_gen.wrapping_add(1);
+                    if let Some(prev) = self.recursive_cancel.take() {
+                        prev.store(true, Ordering::Release);
+                        self.broker.notify_pool(ResourceKind::DiskIo);
+                    }
+                    self.recursive_in_flight = false;
+                }
+                if self.selection_members_cancel.is_some() {
+                    self.selection_members_gen = self.selection_members_gen.wrapping_add(1);
+                    if let Some(prev) = self.selection_members_cancel.take() {
+                        prev.store(true, Ordering::Release);
+                        self.broker.notify_pool(ResourceKind::DiskIo);
+                    }
                 }
                 if self.ensure_thumbnails_scan.is_some() || self.ensure_thumbnails_job.is_some() {
                     self.cancel_ensure_thumbnails();
@@ -9509,8 +10193,10 @@ impl Component for AppWindow {
                     self.pending_target = None;
                     self.selected = node;
                     let path = self.model.node(node).path.to_path_buf();
+                    self.cancel_grid_hold_preview();
                     self.selection_mode = GridSelectionMode::Default;
-                    self.recursive_images = None;
+                    self.clear_recursive_grid();
+                    self.clear_selection_members_state();
                     self.grid_scroll_y = 0.0;
                     self.hovered_tile_index = None;
                     let _ = self.tooltip_popover.hide();
@@ -9996,35 +10682,72 @@ impl Component for AppWindow {
 
             // Grid banner & selections bar
             AppMessage::GridBannerAction => {
-                if self.recursive_images.is_some() {
-                    self.recursive_images = None;
-                    self.refresh_story_usage_async();
+                self.cancel_grid_hold_preview();
+                if let GridSelectionMode::Editor { name } = &self.selection_mode {
+                    self.selection_mode = GridSelectionMode::Viewer { name: name.clone() };
+                    self.maybe_request_selection_members();
                 } else if self.person_filter.is_some() {
                     self.person_filter = None;
-                } else if let GridSelectionMode::Editor { name } = &self.selection_mode {
-                    self.selection_mode = GridSelectionMode::Viewer { name: name.clone() };
-                } else {
-                    self.model.apply_pending_capture_order(self.selected);
+                } else if self.recursive_images.is_some() {
+                    let old_visible = self.visible_grid_images();
+                    self.hovered_tile_index = None;
+                    self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
+                    self.active_grid_tooltip = None;
+                    let _ = self.tooltip_popover.hide();
+                    self.clear_recursive_grid();
+                    if matches!(self.selection_mode, GridSelectionMode::Viewer { .. })
+                        && self.visible_grid_images().is_empty()
+                    {
+                        self.selection_mode = GridSelectionMode::Default;
+                    }
+                    let new_visible = self.visible_grid_images();
+                    if let MainView::Dir(_, sel) = &mut self.main_view {
+                        *sel = remap_image_selection_to_paths(sel, &old_visible, &new_visible);
+                    }
+                    self.grid_scroll_y = 0.0;
+                    self.maybe_request_selection_members();
+                    self.refresh_story_usage_async();
                 }
                 self.update_header()?;
                 Ok(true)
             }
+            AppMessage::GridApplyCaptureOrder => {
+                let dismissed = self.cancel_grid_hold_preview();
+                if self.apply_pending_capture_order() {
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                if dismissed {
+                    self.repaint_workspace_overlay(sender)?;
+                }
+                Ok(false)
+            }
             AppMessage::SelAllClicked => {
+                self.cancel_grid_hold_preview();
+                self.clear_selection_members_state();
                 self.selection_mode = GridSelectionMode::Default;
                 self.grid_scroll_y = 0.0;
+                self.refresh_story_usage_async();
                 self.update_header()?;
                 Ok(true)
             }
             AppMessage::SelChipClicked(index) => {
+                self.cancel_grid_hold_preview();
                 if let Some(sel) = self.current_dir_selections().get(index) {
                     let name = sel.name.clone();
                     self.selection_mode = GridSelectionMode::Viewer { name };
+                    if let MainView::Dir(_, img_sel) = &mut self.main_view {
+                        *img_sel = ImageSelection::default();
+                    }
                     self.grid_scroll_y = 0.0;
+                    self.maybe_request_selection_members();
+                    self.refresh_story_usage_async();
                     self.update_header()?;
                 }
                 Ok(true)
             }
             AppMessage::SelMoreClicked => {
+                let dismissed = self.cancel_grid_hold_preview();
                 let selections = self.current_dir_selections().to_vec();
                 self.sel_popover_list.clear()?;
                 for sel in &selections {
@@ -10055,16 +10778,22 @@ impl Component for AppWindow {
                     PopoverEdge::Bottom,
                     pop_size,
                 )?;
+                if dismissed {
+                    self.repaint_workspace_overlay(sender)?;
+                }
                 Ok(false)
             }
             AppMessage::SelEditToggled => {
+                self.cancel_grid_hold_preview();
                 let checked = self.sel_edit_btn.is_checked()?;
                 match &self.selection_mode {
                     GridSelectionMode::Viewer { name } if checked => {
                         self.selection_mode = GridSelectionMode::Editor { name: name.clone() };
+                        self.clear_selection_members_state();
                     }
                     GridSelectionMode::Editor { name } if !checked => {
                         self.selection_mode = GridSelectionMode::Viewer { name: name.clone() };
+                        self.maybe_request_selection_members();
                     }
                     _ => {}
                 }
@@ -10072,6 +10801,7 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::SelNewClicked => {
+                self.cancel_grid_hold_preview();
                 let existing = self.current_dir_selections().to_vec();
                 let suggested = auto_selection_name(&existing);
                 let init = SelectionCrudInit {
@@ -10111,16 +10841,24 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::SelPopoverFilter => {
+                self.cancel_grid_hold_preview();
                 if let Some(name) = self.selected_popover_selection_name() {
                     self.selection_mode = GridSelectionMode::Viewer { name };
+                    if let MainView::Dir(_, img_sel) = &mut self.main_view {
+                        *img_sel = ImageSelection::default();
+                    }
                     self.grid_scroll_y = 0.0;
                     let _ = self.sel_popover.hide();
+                    self.maybe_request_selection_members();
+                    self.refresh_story_usage_async();
                     self.update_header()?;
                 }
                 Ok(true)
             }
             AppMessage::SelPopoverEdit => {
+                self.cancel_grid_hold_preview();
                 if let Some(name) = self.selected_popover_selection_name() {
+                    self.clear_selection_members_state();
                     self.selection_mode = GridSelectionMode::Editor { name };
                     let _ = self.sel_popover.hide();
                     self.update_header()?;
@@ -10128,7 +10866,11 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::SelPopoverRename => {
+                let dismissed = self.cancel_grid_hold_preview();
                 let Some(current_name) = self.selected_popover_selection_name() else {
+                    if dismissed {
+                        self.repaint_workspace_overlay(sender)?;
+                    }
                     return Ok(false);
                 };
                 let _ = self.sel_popover.hide();
@@ -10154,9 +10896,14 @@ impl Component for AppWindow {
                         | GridSelectionMode::Editor { name: n }
                             if n == &old_name =>
                         {
-                            *n = new_name;
+                            *n = new_name.clone();
                         }
                         _ => {}
+                    }
+                    if let Some((_, n, _)) = &mut self.selection_viewer_order
+                        && n == &old_name
+                    {
+                        *n = new_name;
                     }
                     self.persist_current_dir_selections();
                     self.update_header()?;
@@ -10164,7 +10911,11 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::SelPopoverDelete => {
+                let dismissed = self.cancel_grid_hold_preview();
                 let Some(name) = self.selected_popover_selection_name() else {
+                    if dismissed {
+                        self.repaint_workspace_overlay(sender)?;
+                    }
                     return Ok(false);
                 };
                 let _ = self.sel_popover.hide();
@@ -10193,6 +10944,8 @@ impl Component for AppWindow {
                         GridSelectionMode::Viewer { name: n } | GridSelectionMode::Editor { name: n }
                             if n == &deleted
                     ) {
+                        self.cancel_grid_hold_preview();
+                        self.clear_selection_members_state();
                         self.selection_mode = GridSelectionMode::Default;
                     }
                     self.persist_current_dir_selections();
@@ -10201,6 +10954,7 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::GridScrollBarChanged => {
+                self.cancel_grid_hold_preview();
                 let pos = self.grid_scrollbar.pos()? as f64;
                 if self.directory_view_mode == DirectoryViewMode::Import {
                     self.import_state.scroll_y = pos;
@@ -10215,6 +10969,11 @@ impl Component for AppWindow {
             AppMessage::CanvasMouseDown(ev) => {
                 let _ = self.workspace_canvas.focus();
                 let _ = self.tooltip_popover.hide();
+                let dismissed_stale_preview = self.cancel_grid_hold_preview();
+                if dismissed_stale_preview {
+                    self.repaint_workspace_overlay(sender)?;
+                    return Ok(false);
+                }
                 if ev.button != MouseButton::Left {
                     return Ok(false);
                 }
@@ -10522,8 +11281,26 @@ impl Component for AppWindow {
 
                 if let GridSelectionMode::Editor { name } = self.selection_mode.clone() {
                     if let Some(path) = images.get(hit).cloned() {
-                        self.toggle_selection_member(&name, &path);
-                        self.update_header()?;
+                        if let MainView::Dir(_, sel) = &mut self.main_view {
+                            sel.focused = Some(hit);
+                        }
+                        self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
+                        self.active_grid_tooltip = None;
+                        self.grid_hold_gen = self.grid_hold_gen.wrapping_add(1);
+                        let generation = self.grid_hold_gen;
+                        self.grid_hold_press = Some(GridHoldPress {
+                            index: hit,
+                            path,
+                            selection_name: name,
+                            generation,
+                            preview_open: false,
+                        });
+                        let _ = self.workspace_canvas.set_mouse_capture(true);
+                        spawn_delayed_msg(
+                            self.async_bridge.sender(),
+                            HOLD_PREVIEW_DELAY,
+                            AppMessage::OpenGridHoldPreview { generation },
+                        );
                     }
                     return Ok(true);
                 }
@@ -10632,6 +11409,26 @@ impl Component for AppWindow {
                 if !self.is_grid_dir_view() {
                     return Ok(false);
                 }
+                if let Some(press) = &self.grid_hold_press {
+                    if press.preview_open {
+                        return Ok(false);
+                    }
+                    let images = self.visible_grid_images();
+                    let metrics = self.grid_last_metrics.unwrap_or_else(|| {
+                        GridMetrics::compute(
+                            self.grid_last_viewport,
+                            images.len(),
+                            DEFAULT_THUMBNAIL_WIDTH,
+                        )
+                    });
+                    let hit = metrics.hit_test(ev.pos, self.grid_scroll_y, images.len());
+                    if hit != Some(press.index) {
+                        self.cancel_grid_hold_preview();
+                        self.update_grid_hover(hit, metrics);
+                        self.repaint_workspace_overlay(sender)?;
+                    }
+                    return Ok(false);
+                }
                 let images = self.visible_grid_images();
                 let metrics = self.grid_last_metrics.unwrap_or_else(|| {
                     GridMetrics::compute(
@@ -10642,22 +11439,7 @@ impl Component for AppWindow {
                 });
                 let hit = metrics.hit_test(ev.pos, self.grid_scroll_y, images.len());
                 if hit != self.hovered_tile_index {
-                    self.hovered_tile_index = hit;
-                    self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
-                    self.active_grid_tooltip = None;
-                    let _ = self.tooltip_popover.hide();
-                    if let Some(index) = hit {
-                        let anchor = metrics.tile_rect(index, self.grid_scroll_y);
-                        spawn_delayed_msg(
-                            self.async_bridge.sender(),
-                            HOVER_TOOLTIP_DELAY,
-                            AppMessage::ShowHoverTooltip {
-                                generation: self.hover_tooltip_gen,
-                                index,
-                                anchor,
-                            },
-                        );
-                    }
+                    self.update_grid_hover(hit, metrics);
                     self.repaint_workspace_overlay(sender)?;
                     return Ok(false);
                 }
@@ -10778,14 +11560,75 @@ impl Component for AppWindow {
                     }
                     return Ok(true);
                 }
+                if ev.button == MouseButton::Left
+                    && let Some(press) = self.grid_hold_press.take()
+                {
+                    let _ = self.workspace_canvas.set_mouse_capture(false);
+                    self.grid_hold_gen = self.grid_hold_gen.wrapping_add(1);
+                    let images = if self.is_grid_dir_view() {
+                        self.visible_grid_images()
+                    } else {
+                        Vec::new()
+                    };
+                    let (release_hit, release_metrics) = if self.is_grid_dir_view() {
+                        let metrics = self.grid_last_metrics.unwrap_or_else(|| {
+                            GridMetrics::compute(
+                                self.grid_last_viewport,
+                                images.len(),
+                                DEFAULT_THUMBNAIL_WIDTH,
+                            )
+                        });
+                        (
+                            metrics.hit_test(ev.pos, self.grid_scroll_y, images.len()),
+                            Some(metrics),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(metrics) = release_metrics {
+                        self.update_grid_hover(release_hit, metrics);
+                    } else {
+                        self.hovered_tile_index = None;
+                    }
+                    if press.preview_open {
+                        self.scheduler.clear_scope(QUICK_PREVIEW_SCOPE);
+                        self.previews.clear_pinned_scope(QUICK_PREVIEW_SCOPE.0);
+                        self.repaint_workspace_overlay(sender)?;
+                        return Ok(false);
+                    }
+                    if self.is_grid_dir_view()
+                        && let GridSelectionMode::Editor { name } = self.selection_mode.clone()
+                        && name == press.selection_name
+                        && release_hit == Some(press.index)
+                        && images.get(press.index) == Some(&press.path)
+                    {
+                        self.toggle_selection_member(&name, &press.path);
+                        self.update_header()?;
+                        return Ok(true);
+                    }
+                    return Ok(true);
+                }
                 Ok(false)
             }
             AppMessage::CanvasMouseLeave => {
+                if self
+                    .grid_hold_press
+                    .as_ref()
+                    .is_some_and(|press| !press.preview_open)
+                {
+                    self.cancel_grid_hold_preview();
+                }
                 let had_hover = self.hovered_tile_index.take().is_some();
                 let had_tooltip = self.active_grid_tooltip.take().is_some();
                 self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
                 let _ = self.tooltip_popover.hide();
                 if had_hover || had_tooltip {
+                    self.repaint_workspace_overlay(sender)?;
+                }
+                Ok(false)
+            }
+            AppMessage::CanvasFocusOut => {
+                if self.cancel_grid_hold_preview() {
                     self.repaint_workspace_overlay(sender)?;
                 }
                 Ok(false)
@@ -10933,6 +11776,12 @@ impl Component for AppWindow {
                 }
                 if !self.is_grid_dir_view() {
                     return Ok(false);
+                }
+                if let Some(press) = &self.grid_hold_press {
+                    if press.preview_open {
+                        return Ok(false);
+                    }
+                    self.cancel_grid_hold_preview();
                 }
                 let images = self.visible_grid_images();
                 let metrics = self.grid_last_metrics.unwrap_or_else(|| {
@@ -11135,7 +11984,7 @@ impl Component for AppWindow {
                             self.sync_people_accessibility();
                             return Ok(true);
                         }
-                        KeyCode::Char(' ') if ev.modifiers.is_empty() => {
+                        KeyCode::Char(' ') if ev.modifiers.is_empty() && !ev.is_repeat => {
                             if let PeopleSubView::Triage(triage) = &mut self.people_state.subview {
                                 triage.context_mode = !triage.context_mode;
                             }
@@ -11202,6 +12051,9 @@ impl Component for AppWindow {
                     | KeyCode::End
                         if count > 0 =>
                     {
+                        if self.grid_hold_press.is_some() {
+                            return Ok(false);
+                        }
                         if let MainView::Dir(_, sel) = &mut self.main_view {
                             let cur = sel.focused.unwrap_or(0);
                             let next = match ev.code {
@@ -11224,7 +12076,33 @@ impl Component for AppWindow {
                         }
                         Ok(true)
                     }
+                    KeyCode::Char(' ') if ev.modifiers.is_empty() && !ev.is_repeat => {
+                        if let GridSelectionMode::Editor { name } = self.selection_mode.clone() {
+                            let target = match &self.grid_hold_press {
+                                Some(press) if press.preview_open => Some(press.path.clone()),
+                                // Ignore Space during the brief press-before-hold window so
+                                // releasing the mouse button cannot immediately double-toggle.
+                                Some(_) => return Ok(false),
+                                None => match &self.main_view {
+                                    MainView::Dir(_, sel) => sel
+                                        .focused
+                                        .or_else(|| sel.indices.iter().next().copied())
+                                        .and_then(|idx| images.get(idx).cloned()),
+                                    MainView::Image(_) => None,
+                                },
+                            };
+                            if let Some(path) = target {
+                                self.toggle_selection_member(&name, &path);
+                                self.update_header()?;
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
                     KeyCode::Enter => {
+                        if self.grid_hold_press.is_some() {
+                            return Ok(false);
+                        }
                         let target = match &self.main_view {
                             MainView::Dir(_, sel) => sel
                                 .focused
@@ -11248,8 +12126,13 @@ impl Component for AppWindow {
                         Ok(true)
                     }
                     KeyCode::Esc => {
+                        if self.cancel_grid_hold_preview() {
+                            self.repaint_workspace_overlay(sender)?;
+                            return Ok(false);
+                        }
                         if let GridSelectionMode::Editor { name } = &self.selection_mode {
                             self.selection_mode = GridSelectionMode::Viewer { name: name.clone() };
+                            self.maybe_request_selection_members();
                             self.update_header()?;
                             return Ok(true);
                         }
@@ -11265,7 +12148,11 @@ impl Component for AppWindow {
                 }
             }
             AppMessage::CanvasContextMenu(pos) => {
+                let dismissed = self.cancel_grid_hold_preview();
                 if !self.is_grid_dir_view() {
+                    if dismissed {
+                        self.repaint_workspace_overlay(sender)?;
+                    }
                     return Ok(false);
                 }
                 let images = self.visible_grid_images();
@@ -11277,6 +12164,9 @@ impl Component for AppWindow {
                     )
                 });
                 let Some(hit) = metrics.hit_test(pos, self.grid_scroll_y, images.len()) else {
+                    if dismissed {
+                        self.repaint_workspace_overlay(sender)?;
+                    }
                     return Ok(false);
                 };
                 if let MainView::Dir(_, sel) = &mut self.main_view
@@ -11383,6 +12273,7 @@ impl Component for AppWindow {
                 if seq != self.story_grid_add_seq || root != self.settings.root {
                     return Ok(false);
                 }
+                let dismissed = self.cancel_grid_hold_preview();
                 let target_story_id = if summaries.is_empty() {
                     Some(None)
                 } else {
@@ -11399,7 +12290,7 @@ impl Component for AppWindow {
                     }
                 };
                 if root != self.settings.root {
-                    return Ok(false);
+                    return Ok(dismissed);
                 }
                 if let Some(story_id_opt) = target_story_id {
                     if self.has_pending_story_saves_for_root(&root) {
@@ -11410,7 +12301,7 @@ impl Component for AppWindow {
                                 fallback_title,
                                 paths,
                             });
-                        return Ok(false);
+                        return Ok(dismissed);
                     }
                     let broker = self.broker.clone();
                     let work_id = self
@@ -11446,7 +12337,7 @@ impl Component for AppWindow {
                     });
                     return Ok(true);
                 }
-                Ok(false)
+                Ok(dismissed)
             }
             AppMessage::GridAddToStoryDeferred {
                 root,
@@ -11563,6 +12454,7 @@ impl Component for AppWindow {
             } => {
                 if generation != self.hover_tooltip_gen
                     || self.hovered_tile_index != Some(index)
+                    || self.grid_hold_press.is_some()
                     || !self.is_grid_dir_view()
                 {
                     return Ok(false);
@@ -11573,6 +12465,34 @@ impl Component for AppWindow {
                 };
                 let lines = self.format_tooltip_lines(&path);
                 self.active_grid_tooltip = Some((anchor, lines));
+                self.repaint_workspace_overlay(sender)?;
+                Ok(false)
+            }
+            AppMessage::OpenGridHoldPreview { generation } => {
+                if !self.is_grid_dir_view() || generation != self.grid_hold_gen {
+                    return Ok(false);
+                }
+                let Some(press) = self.grid_hold_press.as_mut() else {
+                    return Ok(false);
+                };
+                if press.generation != generation || press.preview_open {
+                    return Ok(false);
+                }
+                let still_editing_same = matches!(
+                    &self.selection_mode,
+                    GridSelectionMode::Editor { name } if name == &press.selection_name
+                );
+                if !still_editing_same {
+                    self.cancel_grid_hold_preview();
+                    return Ok(false);
+                }
+                press.preview_open = true;
+                let path = press.path.clone();
+                self.hover_tooltip_gen = self.hover_tooltip_gen.wrapping_add(1);
+                self.active_grid_tooltip = None;
+                let _ = self.tooltip_popover.hide();
+                let viewport = self.grid_last_viewport;
+                self.sync_quick_preview_demand(&path, viewport);
                 self.repaint_workspace_overlay(sender)?;
                 Ok(false)
             }
@@ -11645,6 +12565,10 @@ impl Component for AppWindow {
                         if target.select {
                             self.selected = target_node;
                             if target.open_dir {
+                                self.cancel_grid_hold_preview();
+                                self.clear_recursive_grid();
+                                self.clear_selection_members_state();
+                                self.selection_mode = GridSelectionMode::Default;
                                 self.main_view =
                                     MainView::Dir(target.path.clone(), ImageSelection::default());
                             }
@@ -11681,6 +12605,7 @@ impl Component for AppWindow {
                         self.request_directory_load(child);
                     }
                     if node == self.selected {
+                        self.cancel_grid_hold_preview();
                         self.request_metadata_load(node);
                         self.refresh_story_usage_async();
                     }
@@ -11746,6 +12671,7 @@ impl Component for AppWindow {
             }
             AppMessage::SelectionsLoaded(selections) => {
                 self.selections_by_dir = selections;
+                self.maybe_request_selection_members();
                 self.sync_grid_chrome()?;
                 if self.story_studio.is_some() {
                     self.sync_story_picker_selections()?;
@@ -12812,6 +13738,7 @@ impl Component for AppWindow {
                         if self.story_studio.is_some() {
                             let _ = self.close_story_studio(true);
                         }
+                        self.cancel_grid_hold_preview();
                         self.scheduler.clear_scope(STORY_PICKER_SCOPE);
                         self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         if self.directory_view_mode == DirectoryViewMode::Import {
@@ -12831,6 +13758,7 @@ impl Component for AppWindow {
                         if self.story_studio.is_some() {
                             let _ = self.close_story_studio(true);
                         }
+                        self.cancel_grid_hold_preview();
                         self.scheduler.clear_scope(STORY_PICKER_SCOPE);
                         self.scheduler.clear_scope(STORY_STRIP_SCOPE);
                         self.map_state.cancel_in_flight();
@@ -12848,6 +13776,7 @@ impl Component for AppWindow {
                         if self.story_studio.is_some() {
                             let _ = self.close_story_studio(true);
                         }
+                        self.cancel_grid_hold_preview();
                         self.scheduler.clear_scope(PEOPLE_SCOPE);
                         self.scheduler.clear_scope(GRID_SCOPE);
                         self.scheduler.clear_scope(NEAR_GRID_SCOPE);
@@ -12864,6 +13793,7 @@ impl Component for AppWindow {
                         true
                     }
                     TourStepKind::StoryStudio => {
+                        self.cancel_grid_hold_preview();
                         self.scheduler.clear_scope(PEOPLE_SCOPE);
                         self.scheduler.clear_scope(GRID_SCOPE);
                         self.scheduler.clear_scope(NEAR_GRID_SCOPE);
@@ -13050,6 +13980,7 @@ impl Component for AppWindow {
                             &new_parent,
                             &problem,
                         );
+                        self.cancel_grid_hold_preview();
                         let init = AlbumMoveConfirmInit {
                             owner: self.window.as_window(),
                             title: "Album Move Failed".to_owned(),
@@ -13094,6 +14025,7 @@ impl Component for AppWindow {
                             &self.settings.root.join(&new_name),
                             &problem,
                         );
+                        self.cancel_grid_hold_preview();
                         let init = AlbumMoveConfirmInit {
                             owner: self.window.as_window(),
                             title: "Album Rename Failed".to_owned(),
@@ -14056,6 +14988,7 @@ impl Component for AppWindow {
                             self.close_image_viewer()?;
                         }
                         self.map_state.cancel_in_flight();
+                        self.cancel_grid_hold_preview();
                         self.active_grid_tooltip = None;
                         let _ = self.tooltip_popover.hide();
                         let _ = self.map_popover.hide();
@@ -15860,19 +16793,56 @@ impl Component for AppWindow {
             0.0
         };
 
-        if has_banner {
+        if let Some(banner) = self.grid_banner_state() {
             let banner_layout_key = Some((
                 main_w.to_bits(),
                 banner_h.to_bits(),
                 self.scale_factor.to_bits(),
+                banner.capture_order_available,
+                banner.action_label,
             ));
             if self.last_banner_layout != banner_layout_key {
-                let mut banner_grid = layout! {
-                    Grid::from_str("auto,auto,1*", "1*").unwrap(),
-                    self.grid_banner_label => { column: 0, row: 0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
-                    self.grid_banner_action_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
-                };
-                banner_grid.set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
+                match (
+                    banner.capture_order_available,
+                    banner.action_label.is_some(),
+                ) {
+                    (true, true) => {
+                        let mut banner_grid = layout! {
+                            Grid::from_str("1*,auto,auto", "1*").unwrap(),
+                            self.grid_banner_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
+                            self.grid_banner_capture_order_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 8.0, 2.0) },
+                            self.grid_banner_action_btn => { column: 2, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
+                        };
+                        banner_grid
+                            .set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
+                    }
+                    (true, false) => {
+                        let mut banner_grid = layout! {
+                            Grid::from_str("1*,auto", "1*").unwrap(),
+                            self.grid_banner_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
+                            self.grid_banner_capture_order_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
+                        };
+                        banner_grid
+                            .set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
+                    }
+                    (false, true) => {
+                        let mut banner_grid = layout! {
+                            Grid::from_str("1*,auto", "1*").unwrap(),
+                            self.grid_banner_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 10.0, 2.0) },
+                            self.grid_banner_action_btn => { column: 1, row: 0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 10.0, 2.0) },
+                        };
+                        banner_grid
+                            .set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
+                    }
+                    (false, false) => {
+                        let mut banner_grid = layout! {
+                            Grid::from_str("1*", "1*").unwrap(),
+                            self.grid_banner_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 12.0, 2.0) },
+                        };
+                        banner_grid
+                            .set_rect(Rect::new(Point::zero(), Size::new(main_w, banner_h)))?;
+                    }
+                }
                 self.last_banner_layout = banner_layout_key;
             }
         } else {
@@ -16986,6 +17956,10 @@ mod stub_tests {
             })
             .await?;
             let mut stream = pin!(dlg.run());
+            assert!(
+                test_driver::find_widget(WidgetKind::CheckBox, "Use develop edits").is_some(),
+                "ExportDialog must label the develop checkbox 'Use develop edits'"
+            );
             let export_btn =
                 test_driver::find_widget(WidgetKind::Button, "Export").expect("Export button");
             assert!(test_driver::click_button(export_btn));
@@ -19432,6 +20406,784 @@ mod stub_tests {
                 Ok::<(), anyhow::Error>(())
             })
             .await?;
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_selection_editor_click_space_and_hold_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let img_a = root.path().join("a.png");
+        let img_b = root.path().join("b.png");
+        image::RgbaImage::from_pixel(640, 480, image::Rgba([60, 120, 200, 255]))
+            .save(&img_a)
+            .unwrap();
+        image::RgbaImage::from_pixel(480, 640, image::Rgba([200, 110, 70, 255]))
+            .save(&img_b)
+            .unwrap();
+        let config = test_config(root.path(), cache.path());
+
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-sel-hold-preview-test")
+            .build()
+            .unwrap();
+        app.block_on(async move {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+
+            let loaded =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "2 photos").is_some()
+                })
+                .await;
+            assert!(loaded, "grid must load and display 2 photos");
+
+            // Enter selection editing mode via Quick +.
+            let sel_quick =
+                test_driver::find_widget(WidgetKind::Button, "Quick +").expect("Quick + button");
+            assert!(test_driver::click_button(sel_quick));
+            let editor_banner = |expected: &str| {
+                test_driver::find_widgets_by_kind(WidgetKind::Label)
+                    .into_iter()
+                    .any(|id| {
+                        test_driver::widget_visible(id) == Some(true)
+                            && test_driver::widget_text(id).is_some_and(|t| t.contains(expected))
+                    })
+            };
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (0 photos)")
+                        && editor_banner("hold click to preview")
+                })
+                .await,
+                "Quick + must enter selection editor mode with updated banner hint"
+            );
+
+            let canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)[0];
+            let canvas_rect = test_driver::widget_rect(canvas).expect("workspace canvas rect");
+            let metrics = super::GridMetrics::compute(
+                canvas_rect.size,
+                2,
+                rekesz::controller::DEFAULT_THUMBNAIL_WIDTH,
+            );
+            let tile0_rect = metrics.tile_rect(0, 0.0);
+            let tile1_rect = metrics.tile_rect(1, 0.0);
+            let tile0_center = Point::new(
+                tile0_rect.origin.x + tile0_rect.size.width * 0.5,
+                tile0_rect.origin.y + tile0_rect.size.height * 0.5,
+            );
+            let tile1_center = Point::new(
+                tile1_rect.origin.x + tile1_rect.size.width * 0.5,
+                tile1_rect.origin.y + tile1_rect.size.height * 0.5,
+            );
+
+            // 1. Short click on tile 0 toggles membership on release.
+            assert!(test_driver::canvas_mouse_down(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                editor_banner("Editing selection “Selection 1” (0 photos)"),
+                "MouseDown alone must not toggle before release so press-and-hold can preview"
+            );
+            assert!(test_driver::canvas_mouse_up(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (1 photo)")
+                })
+                .await,
+                "short click on tile 0 must toggle selection to 1 photo"
+            );
+
+            // 2. Press on tile 1, drag off before HOLD_PREVIEW_DELAY, wait past the
+            //    delay, then drag back and release -> must neither open preview nor toggle.
+            let expected_variant = rekesz::controller::quick_preview_variant(
+                canvas_rect.size.width,
+                canvas_rect.size.height,
+                1.0,
+            );
+            let probe_broker = rekesz::scheduler::ResourceBroker::new(1, 1, 1);
+            let probe = rekesz::preview::PreviewRenderer::with_broker(
+                cache.path().to_path_buf(),
+                probe_broker,
+                4,
+            );
+            let identity = rekesz::rendering::RenderIdentity::default();
+            assert!(
+                !probe.has_disk_cache(&img_b, expected_variant, identity),
+                "preview variant should not exist before holding on tile 1"
+            );
+
+            assert!(test_driver::canvas_mouse_down(
+                canvas,
+                MouseEvent::new(tile1_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_mouse_move(
+                canvas,
+                MouseMoveEvent::new(Point::new(2.0, 2.0), Modifiers::empty()),
+            ));
+            // Wait strictly past HOLD_PREVIEW_DELAY (250ms) to verify timer was cancelled.
+            let drag_off_opened =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_millis(380), || {
+                    probe.has_disk_cache(&img_b, expected_variant, identity)
+                })
+                .await;
+            assert!(
+                !drag_off_opened,
+                "dragging off tile 1 before HOLD_PREVIEW_DELAY must cancel the hold preview timer"
+            );
+            assert!(test_driver::canvas_mouse_up(
+                canvas,
+                MouseEvent::new(tile1_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                editor_banner("Editing selection “Selection 1” (1 photo)"),
+                "dragging off a tile and later releasing must not toggle membership"
+            );
+
+            // 2b. Pressing Space or arrow keys during the <250ms press window must not
+            //     double-toggle or desync focus before release.
+            assert!(test_driver::canvas_mouse_down(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::empty(), false),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Right, Modifiers::empty(), false),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_mouse_up(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (0 photos)")
+                })
+                .await,
+                "Space during the press window must be ignored so release toggles exactly once"
+            );
+            // Re-toggle tile 0 back ON so tile 0 is selected before step 3.
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (1 photo)")
+                })
+                .await,
+                "Right arrow during press window must have been ignored so tile 0 remains focused"
+            );
+
+            // 3. Press and hold on tile 1 opens the large preview (rendering its
+            //    Preview variant) WITHOUT toggling membership on hold or release.
+
+            assert!(test_driver::canvas_mouse_down(
+                canvas,
+                MouseEvent::new(tile1_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            let preview_rendered =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(4), || {
+                    probe.has_disk_cache(&img_b, expected_variant, identity)
+                })
+                .await;
+            assert!(
+                preview_rendered,
+                "holding left mouse button on tile 1 must open hold preview and render its Preview variant"
+            );
+            assert!(
+                editor_banner("Editing selection “Selection 1” (1 photo)"),
+                "opening hold preview must not toggle tile 1 membership"
+            );
+
+            // Pressing Space while holding the preview toggles tile 1 live.
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (2 photos)")
+                })
+                .await,
+                "pressing Space while hold preview is open must toggle the previewed photo"
+            );
+
+            // Releasing the mouse button closes the preview without toggling again.
+            assert!(test_driver::canvas_mouse_up(
+                canvas,
+                MouseEvent::new(tile1_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                editor_banner("Editing selection “Selection 1” (2 photos)"),
+                "releasing after hold preview must dismiss without toggling selection"
+            );
+
+            // 4. Esc while hold preview is open dismisses only the preview and stays in editor mode.
+            assert!(test_driver::canvas_mouse_down(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            let preview_a_rendered =
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(4), || {
+                    probe.has_disk_cache(&img_a, expected_variant, identity)
+                })
+                .await;
+            assert!(preview_a_rendered, "holding on tile 0 must open hold preview");
+
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Esc, Modifiers::empty(), false),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                editor_banner("Editing selection “Selection 1” (2 photos)"),
+                "first Esc while hold preview is open must dismiss preview while staying in editor mode"
+            );
+            // Release after Esc dismissal must be a no-op (no accidental toggle).
+            assert!(test_driver::canvas_mouse_up(
+                canvas,
+                MouseEvent::new(tile0_center, MouseButton::Left, Modifiers::empty(), 1),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(
+                editor_banner("Editing selection “Selection 1” (2 photos)"),
+                "mouse release after Esc-dismissed hold preview must not toggle selection"
+            );
+
+            // 5. Space in selection editor grid toggles the focused tile (tile 0).
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    editor_banner("Editing selection “Selection 1” (1 photo)")
+                })
+                .await,
+                "pressing Space in selection editor must toggle the focused tile"
+            );
+
+            // Second Esc (with no hold preview open) exits selection editor mode.
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Esc, Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    !editor_banner("Editing selection “Selection 1”")
+                })
+                .await,
+                "Esc with no hold preview open must exit selection editor mode"
+            );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_recursive_view_and_selection_editor_order_by_capture_time() {
+        let older =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let newer =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let setup_recursive_tree =
+            |root: &std::path::Path| -> (std::path::PathBuf, std::path::PathBuf) {
+                let sub1 = root.join("Sub1");
+                let sub2 = root.join("Sub2");
+                std::fs::create_dir_all(&sub1).unwrap();
+                std::fs::create_dir_all(&sub2).unwrap();
+                let a_path = sub1.join("a.png");
+                let b_path = sub2.join("b.png");
+                write_tiny_png(&a_path);
+                write_tiny_png(&b_path);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&a_path)
+                    .unwrap()
+                    .set_modified(older)
+                    .unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&b_path)
+                    .unwrap()
+                    .set_modified(newer)
+                    .unwrap();
+                std::fs::write(
+                sub1.join("a.xmp"),
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2022-05-01T12:00:00"/></rdf:RDF></x:xmpmeta>"#,
+            )
+            .unwrap();
+                std::fs::write(
+                sub2.join("b.xmp"),
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2020-05-01T12:00:00"/></rdf:RDF></x:xmpmeta>"#,
+            )
+            .unwrap();
+                (a_path, b_path)
+            };
+
+        // Part A: General recursive view surfaces and applies "Order by capture time".
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let (_a_path, _b_path) = setup_recursive_tree(root.path());
+            let config = test_config(root.path(), cache.path());
+            test_driver::reset();
+            let app = App::builder()
+                .name("rekesz-recursive-order-general")
+                .build()
+                .unwrap();
+            app.block_on(async move {
+                let mut root_comp = Root::<AppWindow>::init(config).await?;
+                let mut stream = pin!(root_comp.run());
+                let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                        test_driver::tree_nodes(tree)
+                            .iter()
+                            .any(|n| n.text == "Sub1")
+                    })
+                    .await,
+                    "subfolders must load in tree"
+                );
+                pump_briefly::<AppWindow>(&mut stream).await;
+
+                // Click the canvas CTA "Show images from all subdirectories".
+                let canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)[0];
+                let rect = test_driver::widget_rect(canvas).expect("workspace canvas rect");
+                let cta_pt = Point::new(rect.size.width * 0.5, rect.size.height * 0.5 + 16.0);
+                assert!(test_driver::canvas_mouse_down(
+                    canvas,
+                    MouseEvent::new(cta_pt, MouseButton::Left, Modifiers::empty(), 1),
+                ));
+
+                // Both "Order by capture time" and "Exit recursive view" must appear
+                // with non-overlapping banner geometry.
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(4), || {
+                        test_driver::find_widget(WidgetKind::Button, "Order by capture time")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                            && test_driver::find_widget(WidgetKind::Button, "Exit recursive view")
+                                .and_then(test_driver::widget_visible)
+                                == Some(true)
+                    })
+                    .await,
+                    "recursive view must show both 'Order by capture time' and 'Exit recursive view'"
+                );
+                let order_btn_r = test_driver::widget_rect(
+                    test_driver::find_widget(WidgetKind::Button, "Order by capture time").unwrap(),
+                )
+                .unwrap();
+                let exit_btn_r = test_driver::widget_rect(
+                    test_driver::find_widget(WidgetKind::Button, "Exit recursive view").unwrap(),
+                )
+                .unwrap();
+                let banner_lbl_r = test_driver::find_widgets_by_kind(WidgetKind::Label)
+                    .into_iter()
+                    .find(|&id| {
+                        test_driver::widget_text(id)
+                            .is_some_and(|t| t.contains("across subdirectories"))
+                    })
+                    .and_then(test_driver::widget_rect)
+                    .unwrap();
+                assert!(
+                    banner_lbl_r.origin.x + banner_lbl_r.size.width <= order_btn_r.origin.x + 1.0,
+                    "banner label must not overlap 'Order by capture time' button"
+                );
+                assert!(
+                    order_btn_r.origin.x + order_btn_r.size.width <= exit_btn_r.origin.x + 1.0,
+                    "'Order by capture time' must not overlap 'Exit recursive view'"
+                );
+
+                // Focus tile 0 (a.png) before reordering and verify remap keeps focus on a.png!
+                let window_id = test_driver::find_widgets_by_kind(WidgetKind::Window)[0];
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Home, Modifiers::empty(), false),
+                ));
+                pump_briefly::<AppWindow>(&mut stream).await;
+
+                // Click "Order by capture time" -> reorders to [b.png, a.png], hides button,
+                // and remaps focus to index 1 (still a.png).
+                let order_btn =
+                    test_driver::find_widget(WidgetKind::Button, "Order by capture time").unwrap();
+                assert!(test_driver::click_button(order_btn));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_visible(order_btn) == Some(false)
+                            && test_driver::find_widget(WidgetKind::Button, "Exit recursive view")
+                                .and_then(test_driver::widget_visible)
+                                == Some(true)
+                    })
+                    .await,
+                    "applying capture-time order must hide the reorder button while keeping recursive view active"
+                );
+
+                // Pressing Enter without Home opens the remapped focused photo (a.png).
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Enter, Modifiers::empty(), false),
+                ));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_text(window_id).as_deref() == Some("Rekesz — a.png")
+                    })
+                    .await,
+                    "capture-time reorder must remap focused selection so a.png stays focused"
+                );
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Esc, Modifiers::empty(), false),
+                ));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::find_widget(WidgetKind::Button, "Exit recursive view")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                    })
+                    .await
+                );
+
+                // Verify tile 0 is now b.png (earlier EXIF DateTimeOriginal).
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Home, Modifiers::empty(), false),
+                ));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Enter, Modifiers::empty(), false),
+                ));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_text(window_id).as_deref() == Some("Rekesz — b.png")
+                    })
+                    .await,
+                    "reordered recursive view must place b.png first"
+                );
+                Ok::<(), anyhow::Error>(())
+            })
+            .unwrap();
+        }
+
+        // Part B: Recursive view in selection edit mode keeps "Order by capture time"
+        // available alongside "Done" and applies the reorder in-place.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let (_a_path, b_path) = setup_recursive_tree(root.path());
+            let config = test_config(root.path(), cache.path());
+            test_driver::reset();
+            let app = App::builder()
+                .name("rekesz-recursive-order-selection-edit")
+                .build()
+                .unwrap();
+            app.block_on(async move {
+                let mut root_comp = Root::<AppWindow>::init(config).await?;
+                let mut stream = pin!(root_comp.run());
+                let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                        test_driver::tree_nodes(tree)
+                            .iter()
+                            .any(|n| n.text == "Sub1")
+                    })
+                    .await
+                );
+                pump_briefly::<AppWindow>(&mut stream).await;
+
+                // Enter recursive view via CTA click.
+                let canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)[0];
+                let rect = test_driver::widget_rect(canvas).expect("workspace canvas rect");
+                let cta_pt = Point::new(rect.size.width * 0.5, rect.size.height * 0.5 + 16.0);
+                assert!(test_driver::canvas_mouse_down(
+                    canvas,
+                    MouseEvent::new(cta_pt, MouseButton::Left, Modifiers::empty(), 1),
+                ));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(4), || {
+                        test_driver::find_widget(WidgetKind::Button, "Order by capture time")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                    })
+                    .await
+                );
+
+                // Enter selection editing mode via Quick +.
+                let sel_quick =
+                    test_driver::find_widget(WidgetKind::Button, "Quick +").expect("Quick +");
+                assert!(test_driver::click_button(sel_quick));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::find_widget(WidgetKind::Button, "Order by capture time")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                            && test_driver::find_widget(WidgetKind::Button, "Done")
+                                .and_then(test_driver::widget_visible)
+                                == Some(true)
+                    })
+                    .await,
+                    "selection edit mode inside recursive view must show both 'Order by capture time' and 'Done'"
+                );
+
+                // Click "Order by capture time" while still in selection edit mode.
+                let order_btn =
+                    test_driver::find_widget(WidgetKind::Button, "Order by capture time").unwrap();
+                assert!(test_driver::click_button(order_btn));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_visible(order_btn) == Some(false)
+                            && test_driver::find_widget(WidgetKind::Button, "Done")
+                                .and_then(test_driver::widget_visible)
+                                == Some(true)
+                    })
+                    .await,
+                    "reordering inside selection edit mode must keep selection edit mode active"
+                );
+
+                // Focus tile 0 (Home) and press Space -> must select b.png (now first).
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Home, Modifiers::empty(), false),
+                ));
+                pump_briefly::<AppWindow>(&mut stream).await;
+                assert!(test_driver::canvas_key_down(
+                    canvas,
+                    KeyEvent::new(KeyCode::Char(' '), Modifiers::empty(), false),
+                ));
+                let saved_b =
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                        rekesz::catalog::selections::load_album_selections(root.path())
+                            .ok()
+                            .and_then(|map| map.get(root.path()).cloned())
+                            .is_some_and(|list| {
+                                list.first()
+                                    .is_some_and(|sel| sel.members == vec![b_path.clone()])
+                            })
+                    })
+                    .await;
+                assert!(
+                    saved_b,
+                    "after capture-time reorder in selection edit mode, tile 0 must be b.png"
+                );
+
+                // Click Done -> exits selection editor into Selection Viewer over recursive view
+                // (showing filtered count "1 photo in “Selection 1”") and restores "Exit recursive view".
+                let done_btn = test_driver::find_widget(WidgetKind::Button, "Done").unwrap();
+                assert!(test_driver::click_button(done_btn));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::find_widget(WidgetKind::Button, "Exit recursive view")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                            && test_driver::find_widgets_by_kind(WidgetKind::Label)
+                                .into_iter()
+                                .any(|id| {
+                                    test_driver::widget_text(id).is_some_and(|t| {
+                                        t.contains("Showing 1 photo in “Selection 1”")
+                                    })
+                                })
+                    })
+                    .await,
+                    "exiting selection edit mode must show filtered recursive viewer banner"
+                );
+
+                // Clicking "Exit recursive view" while viewing a non-empty selection
+                // keeps showing that selection's subfolder photos directly (without
+                // needing recursive view), while clicking "All" returns to the empty parent.
+                let exit_btn =
+                    test_driver::find_widget(WidgetKind::Button, "Exit recursive view").unwrap();
+                assert!(test_driver::click_button(exit_btn));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_visible(exit_btn) == Some(false)
+                            && test_driver::find_widget(WidgetKind::Label, "1 photo").is_some()
+                    })
+                    .await,
+                    "exiting recursive view while viewing a selection must keep showing its photos"
+                );
+                let all_btn =
+                    test_driver::find_widget(WidgetKind::ToggleButton, "All").expect("All");
+                assert!(test_driver::click_button(all_btn));
+                assert!(
+                    pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                        test_driver::widget_checked(all_btn) == Some(true)
+                            && test_driver::find_widget(WidgetKind::Label, "0 photos").is_some()
+                    })
+                    .await,
+                    "clicking All on empty parent folder must return to 0 direct photos"
+                );
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn winio_stub_parent_node_selection_shows_subdirectory_members_without_recursive_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let year = root.path().join("2026");
+        let jan = year.join("Jan");
+        let aug = year.join("Aug");
+        let nov = year.join("Nov");
+        std::fs::create_dir_all(&jan).unwrap();
+        std::fs::create_dir_all(&aug).unwrap();
+        std::fs::create_dir_all(&nov).unwrap();
+
+        let early = jan.join("early.png");
+        let late = aug.join("late.png");
+        let unselected = nov.join("unselected.png");
+        let deleted = year.join("Feb").join("deleted.png");
+        write_tiny_png(&early);
+        write_tiny_png(&late);
+        write_tiny_png(&unselected);
+        std::fs::write(
+            jan.join("early.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2026-01-10T09:00:00"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            aug.join("late.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2026-08-20T18:30:00"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        // Persist a saved selection on the parent node `2026` containing subfolder photos
+        // (stored out of chronological order plus one dangling deleted path).
+        rekesz::catalog::selections::save_album_selections(
+            root.path(),
+            &year,
+            &[rekesz::catalog::selections::AlbumSelection {
+                name: "Best of 2026".to_owned(),
+                members: vec![late.clone(), early.clone(), deleted],
+                created_at: "2026-09-01T00:00:00Z".to_owned(),
+            }],
+        )
+        .unwrap();
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-parent-selection-viewer-test")
+            .build()
+            .unwrap();
+        app.block_on(async move {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::tree_nodes(tree)
+                        .iter()
+                        .any(|n| n.text == "2026")
+                })
+                .await,
+                "2026 parent node must appear in album tree"
+            );
+
+            // Select parent node `2026`: in All mode it must NOT auto-load subfolders.
+            let year_id = test_driver::tree_nodes(tree)
+                .into_iter()
+                .find(|n| n.text == "2026")
+                .unwrap()
+                .id;
+            assert!(test_driver::tree_select(tree, Some(year_id)));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "0 photos").is_some()
+                        && test_driver::find_widget(WidgetKind::ToggleButton, "Best of 2026 (3)")
+                            .and_then(test_driver::widget_visible)
+                            == Some(true)
+                })
+                .await,
+                "2026 parent node must show 0 direct photos in All mode and display its saved selection chip"
+            );
+
+            // Clicking the saved selection chip must immediately display its live
+            // subdirectory photos (pruning the dangling path and ordering by capture time),
+            // without entering full recursive view.
+            let sel_chip =
+                test_driver::find_widget(WidgetKind::ToggleButton, "Best of 2026 (3)").unwrap();
+            assert!(test_driver::click_button(sel_chip));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(4), || {
+                    test_driver::find_widget(WidgetKind::Label, "2 photos").is_some()
+                        && test_driver::find_widget(WidgetKind::Button, "Exit recursive view")
+                            .and_then(test_driver::widget_visible)
+                            != Some(true)
+                })
+                .await,
+                "selecting a saved selection on a parent node must show its 2 live subfolder photos without opening recursive view"
+            );
+
+            // Verify chronological order: tile 0 must be early.png, tile 1 must be late.png.
+            let canvas = test_driver::find_widgets_by_kind(WidgetKind::Canvas)[0];
+            let window_id = test_driver::find_widgets_by_kind(WidgetKind::Window)[0];
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Home, Modifiers::empty(), false),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Enter, Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_text(window_id).as_deref() == Some("Rekesz — early.png")
+                })
+                .await,
+                "tile 0 in parent selection viewer must be early.png (capture-time ordered)"
+            );
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Right, Modifiers::empty(), false),
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::widget_text(window_id).as_deref() == Some("Rekesz — late.png")
+                })
+                .await,
+                "tile 1 in parent selection viewer must be late.png"
+            );
+            assert!(test_driver::canvas_key_down(
+                canvas,
+                KeyEvent::new(KeyCode::Esc, Modifiers::empty(), false),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            // Clicking All returns cleanly to 0 direct photos on 2026.
+            let all_btn = test_driver::find_widget(WidgetKind::ToggleButton, "All").unwrap();
+            assert!(test_driver::click_button(all_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(WidgetKind::Label, "0 photos").is_some()
+                })
+                .await,
+                "returning to All on 2026 must restore 0 direct photos"
+            );
 
             Ok::<(), anyhow::Error>(())
         })

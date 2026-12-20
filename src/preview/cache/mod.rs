@@ -127,6 +127,40 @@ impl PreviewCache {
             .unwrap_or(PreviewState::Unloaded)
     }
 
+    /// Returns any loaded full-frame display image (`Thumbnail`, `Preview`, or
+    /// `Full` — never cropped `FaceCrop` / `FaceContext`) for `(path, identity)`,
+    /// preferring the largest loaded output dimensions when multiple display
+    /// widths coexist (e.g. across a DPI scale-factor change).
+    pub fn loaded_full_frame_for(
+        &self,
+        path: &std::path::Path,
+        identity: RenderIdentity,
+    ) -> Option<Arc<DecodedPreview>> {
+        self.entries
+            .iter()
+            .filter_map(
+                |((candidate, candidate_identity, variant), state)| match state {
+                    PreviewState::Loaded(preview)
+                        if candidate == path
+                            && *candidate_identity == identity
+                            && matches!(
+                                variant,
+                                RenderVariant::Thumbnail { .. }
+                                    | RenderVariant::Preview { .. }
+                                    | RenderVariant::Full
+                            ) =>
+                    {
+                        Some(Arc::clone(preview))
+                    }
+                    _ => None,
+                },
+            )
+            .max_by_key(|preview| {
+                let (w, h) = preview.metadata.output_dimensions;
+                u64::from(w).saturating_mul(u64::from(h))
+            })
+    }
+
     pub fn state_for_variant(
         &self,
         path: &std::path::Path,
