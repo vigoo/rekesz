@@ -10,6 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 pub mod album_move;
+pub mod develop_history;
 pub mod people;
 pub mod recognition;
 pub(crate) mod recognition_policy;
@@ -20,7 +21,7 @@ pub mod stories;
 
 pub const CATALOG_DIR: &str = ".rekesz";
 const CATALOG_FILE: &str = "catalog.sqlite3";
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const CONTENT_IDENTITY_BUFFER_BYTES: usize = 64 * 1024;
 const SQLITE_APPLICATION_ID: i64 = 0x5049_4353;
 pub const RENDERER_MODEL_VERSION: u32 = 18;
@@ -459,7 +460,9 @@ pub fn load_recipes(root: &Path) -> Result<HashMap<PathBuf, RecipeEntry>> {
         if computed != digest {
             bail!("recipe digest mismatch for {}", relative_path.display());
         }
-        recipes.insert(root.join(relative_path), RecipeEntry { recipe, digest });
+        if !recipe.is_empty() {
+            recipes.insert(root.join(relative_path), RecipeEntry { recipe, digest });
+        }
     }
     Ok(recipes)
 }
@@ -517,7 +520,9 @@ pub fn load_recipes_for_asset_ids(
             if computed != digest {
                 bail!("recipe digest mismatch for {}", relative_path.display());
             }
-            recipes.insert(root.join(relative_path), RecipeEntry { recipe, digest });
+            if !recipe.is_empty() {
+                recipes.insert(root.join(relative_path), RecipeEntry { recipe, digest });
+            }
         }
     }
     let _ = tx.rollback();
@@ -1053,7 +1058,7 @@ fn write_lightroom_import(
     begin_people_summary_bulk(&transaction)?;
     #[cfg(test)]
     notify_lightroom_transaction_begun();
-    transaction.execute("DELETE FROM develop_recipes", [])?;
+    transaction.execute("DELETE FROM develop_recipes WHERE source = 'lightroom'", [])?;
     for (relative_key, recipe) in planned {
         let relative_path = decode_relative_path(relative_key)?;
         transaction.execute(
@@ -1070,14 +1075,20 @@ fn write_lightroom_import(
         recipe.validate()?;
         let digest = recipe.digest()?;
         transaction.execute(
-            "INSERT INTO develop_recipes(asset_id, recipe_json, recipe_digest, imported_at) \
-             VALUES (?1, ?2, ?3, datetime('now'))",
+            "INSERT INTO develop_recipes(asset_id, recipe_json, recipe_digest, imported_at, source) \
+             VALUES (?1, ?2, ?3, datetime('now'), 'lightroom') \
+             ON CONFLICT(asset_id) DO UPDATE SET \
+                 recipe_json = excluded.recipe_json, \
+                 recipe_digest = excluded.recipe_digest, \
+                 imported_at = excluded.imported_at \
+             WHERE develop_recipes.source = 'lightroom'",
             params![asset_id, json, digest.as_slice()],
         )?;
     }
     people::write_people_import(&transaction, people)?;
     transaction.execute(
         "DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM develop_recipes) \
+         AND id NOT IN (SELECT asset_id FROM develop_history) \
          AND id NOT IN (SELECT asset_id FROM faces) \
          AND id NOT IN (SELECT asset_id FROM face_analysis_state) \
          AND id NOT IN (SELECT asset_id FROM story_asset_refs) \
@@ -1236,6 +1247,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             2 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -1246,6 +1258,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             3 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -1255,6 +1268,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             4 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -1263,6 +1277,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             5 => {
                 backup_catalog_before_migration(connection, version)?;
@@ -1270,21 +1285,29 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             6 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v6_to_v7(connection)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             7 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v7_to_v8(connection)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
             }
             8 => {
                 backup_catalog_before_migration(connection, version)?;
                 migrate_v8_to_v9(connection)?;
+                migrate_v9_to_v10(connection)?;
+            }
+            9 => {
+                backup_catalog_before_migration(connection, version)?;
+                migrate_v9_to_v10(connection)?;
             }
             _ => {
                 bail!("unsupported Rekesz catalog schema {version}; expected {SCHEMA_VERSION}")
@@ -1324,8 +1347,12 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
              asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
              recipe_json TEXT NOT NULL,
              recipe_digest BLOB NOT NULL,
-             imported_at TEXT NOT NULL
+             imported_at TEXT NOT NULL,
+             source TEXT NOT NULL DEFAULT 'lightroom' CHECK(source IN ('lightroom', 'rekesz')),
+             updated_at TEXT,
+             active_step INTEGER
          );
+         {develop_history_schema}
          CREATE INDEX IF NOT EXISTS assets_scope_key ON assets(scope_key);
          {asset_inventory_schema}
          CREATE TABLE IF NOT EXISTS hidden_subtrees(
@@ -1344,7 +1371,8 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         people_summary_schema = people_summary_schema(),
         asset_inventory_schema = asset_inventory_schema(),
         selections_schema = selections_schema(),
-        stories_schema = stories::stories_schema()
+        stories_schema = stories::stories_schema(),
+        develop_history_schema = develop_history::develop_history_schema()
     ))?;
     album_move::ensure_album_move_journal(connection)?;
     validate_schema(connection)
@@ -1977,6 +2005,7 @@ pub fn sync_asset_inventory_with_progress(
     transaction.execute(
         "DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM analysis_asset_inventory)
           AND id NOT IN (SELECT asset_id FROM develop_recipes)
+          AND id NOT IN (SELECT asset_id FROM develop_history)
           AND id NOT IN (SELECT asset_id FROM faces)
           AND id NOT IN (SELECT asset_id FROM story_asset_refs)
           AND id NOT IN (SELECT cover_asset_id FROM stories WHERE cover_asset_id IS NOT NULL)",
@@ -2481,6 +2510,61 @@ fn migrate_v8_to_v9(connection: &mut Connection) -> Result<()> {
         bail!("Rekesz catalog metadata changed during v9 migration");
     }
     transaction.pragma_update(None, "user_version", 9)?;
+    ensure_foreign_keys_valid(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn migrate_v9_to_v10(connection: &mut Connection) -> Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let user_version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if user_version == 10 {
+        transaction.commit()?;
+        return Ok(());
+    }
+    let metadata_version: i64 = transaction.query_row(
+        "SELECT schema_version FROM catalog_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if user_version != 9 || metadata_version != 9 {
+        bail!(
+            "Rekesz catalog version markers disagree: PRAGMA is {user_version} but metadata is {metadata_version}"
+        );
+    }
+    for (column, ddl) in [
+        (
+            "source",
+            "ALTER TABLE develop_recipes ADD COLUMN source TEXT NOT NULL DEFAULT 'lightroom' CHECK(source IN ('lightroom', 'rekesz'))",
+        ),
+        (
+            "updated_at",
+            "ALTER TABLE develop_recipes ADD COLUMN updated_at TEXT",
+        ),
+        (
+            "active_step",
+            "ALTER TABLE develop_recipes ADD COLUMN active_step INTEGER",
+        ),
+    ] {
+        let present: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('develop_recipes') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !present {
+            transaction.execute(ddl, [])?;
+        }
+    }
+    transaction.execute_batch(develop_history::develop_history_schema())?;
+    let updated = transaction.execute(
+        "UPDATE catalog_meta SET schema_version=10 WHERE id=1 AND schema_version=9",
+        [],
+    )?;
+    if updated != 1 {
+        bail!("Rekesz catalog metadata changed during v10 migration");
+    }
+    transaction.pragma_update(None, "user_version", 10)?;
     ensure_foreign_keys_valid(&transaction)?;
     transaction.commit()?;
     Ok(())

@@ -9,6 +9,7 @@ use operations::{
     LensDistortion, Monochrome, ParametricCurve, Presence, Vignette,
 };
 
+pub mod auto;
 mod operations;
 
 pub mod actions {
@@ -35,7 +36,37 @@ pub mod warnings {
     pub const APPROXIMATED: u64 = 1 << 0;
 }
 
-pub(super) use operations::{DetailNoiseParams, ParametricLut, resolve_display_crop_box};
+pub(crate) use operations::resolve_display_crop_box;
+pub(super) use operations::{DetailNoiseParams, ParametricLut};
+
+/// Evaluates Lightroom's 4-zone parametric tone curve (`[Highlights, Lights,
+/// Darks, Shadows]`) at normalized perceptual input `x` in `[0, 1]`.
+pub fn evaluate_parametric_curve(controls: [f32; 4], x: f32) -> f32 {
+    let Some(lut) = ParametricLut::from_controls(controls) else {
+        return x.clamp(0.0, 1.0);
+    };
+    lut.sample(x)
+}
+
+/// Evaluates a piecewise-linear point tone curve at normalized input `x`.
+pub fn evaluate_point_curve(points: &[[f32; 2]], x: f32) -> f32 {
+    sample_curve(points, x).clamp(0.0, 1.0)
+}
+
+/// Returns the display-space pixel dimensions `(width, height)` that `crop`
+/// produces on a display-oriented source of `(disp_w, disp_h)`.
+pub fn resolved_crop_dimensions(
+    crop: crate::catalog::Crop,
+    disp_w: u32,
+    disp_h: u32,
+    orientation_applied: Option<u8>,
+) -> Option<(u32, u32)> {
+    let resolved = resolve_display_crop_box(crop, disp_w, disp_h, orientation_applied)?;
+    Some((
+        (resolved.width().round() as u32).max(1),
+        (resolved.height().round() as u32).max(1),
+    ))
+}
 
 pub(super) fn apply(
     source: &DynamicImage,
@@ -45,7 +76,7 @@ pub(super) fn apply(
     apply_with_orientation(source, recipe, None, cancelled)
 }
 
-pub(super) fn apply_with_orientation(
+pub fn apply_with_orientation(
     source: &DynamicImage,
     recipe: &DevelopRecipe,
     orientation_applied: Option<u8>,

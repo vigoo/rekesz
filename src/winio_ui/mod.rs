@@ -10,6 +10,7 @@ pub mod app_window;
 pub mod async_bridge;
 pub mod canvas_cache;
 pub mod develop_inspector;
+pub mod develop_view;
 pub mod dialogs;
 pub mod image_viewer;
 pub mod import_view;

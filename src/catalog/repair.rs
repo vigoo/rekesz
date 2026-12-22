@@ -106,24 +106,29 @@ pub fn repair_lightroom_defaults(
     if apply {
         super::initialize_schema(&mut rekesz)?;
     } else {
-        super::validate_owned_catalog(&rekesz)?;
+        super::validate_schema(&rekesz)?;
     }
 
-    // Every stored row must be a Lightroom import artifact. A NULL
-    // imported_at would mean some other writer exists; refuse to guess.
-    // (Unreachable on schema v7, which declares the column NOT NULL; this is
-    // defense-in-depth against future schema drift.)
+    // Every stored row must be a Lightroom import artifact with no native
+    // develop history. Refuse to guess if native Rekesz edits exist.
     let total_rows: i64 =
         rekesz.query_row("SELECT COUNT(*) FROM develop_recipes", [], |row| row.get(0))?;
     let imported_stamped: i64 = rekesz.query_row(
-        "SELECT COUNT(*) FROM develop_recipes WHERE imported_at IS NOT NULL",
+        "SELECT COUNT(*) FROM develop_recipes WHERE source = 'lightroom' AND imported_at IS NOT NULL",
         [],
         |row| row.get(0),
     )?;
     if imported_stamped != total_rows {
         bail!(
-            "{total_rows} stored recipes but only {imported_stamped} carry imported_at; \
+            "{total_rows} stored recipes but only {imported_stamped} are unmodified Lightroom imports; \
              a non-import recipe writer exists, refusing to repair"
+        );
+    }
+    let history_rows: i64 =
+        rekesz.query_row("SELECT COUNT(*) FROM develop_history", [], |row| row.get(0))?;
+    if history_rows > 0 {
+        bail!(
+            "catalog has {history_rows} native develop history entries; refusing to run Lightroom defaults repair"
         );
     }
     // Pre-flight: every stored row must parse, validate, and carry a matching
@@ -248,6 +253,7 @@ pub fn repair_lightroom_defaults(
     }
     let orphaned_assets_removed = transaction.execute(
         "DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM develop_recipes) \
+         AND id NOT IN (SELECT asset_id FROM develop_history) \
          AND id NOT IN (SELECT asset_id FROM faces) \
          AND id NOT IN (SELECT asset_id FROM face_analysis_state) \
          AND id NOT IN (SELECT asset_id FROM story_asset_refs) \
@@ -260,13 +266,13 @@ pub fn repair_lightroom_defaults(
     // Post-apply verification: digests must validate, every updated row must
     // hold exactly the derived content, and the population must match the
     // decision exactly.
-    let reloaded = super::load_recipes(&root)?;
+    let _reloaded = super::load_recipes(&root)?;
+    let remaining_rows: i64 =
+        rekesz.query_row("SELECT COUNT(*) FROM develop_recipes", [], |row| row.get(0))?;
     let expected_rows = total_rows - report.deleted as i64;
-    if reloaded.len() as i64 != expected_rows {
+    if remaining_rows != expected_rows {
         bail!(
-            "post-repair recipe count {} does not match {} - {} deleted",
-            reloaded.len(),
-            total_rows,
+            "post-repair recipe count {remaining_rows} does not match {total_rows} - {} deleted",
             report.deleted
         );
     }

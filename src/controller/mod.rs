@@ -39,6 +39,12 @@ pub const ENSURE_THUMBNAILS_SCOPE: DemandScopeId = DemandScopeId(14);
 /// key in `PreviewCache` while visible, and is cleared immediately on mouse
 /// release, `Esc`, or any view/selection-mode transition.
 pub const QUICK_PREVIEW_SCOPE: DemandScopeId = DemandScopeId(15);
+/// Demand scope for the active photo (and baseline comparison) in Develop mode.
+/// Runs at `JobPriority::INTERACTIVE`; cleared on mode exit.
+pub const DEVELOP_IMAGE_SCOPE: DemandScopeId = DemandScopeId(16);
+/// Demand scope for visible/nearby thumbnails in the Develop mode bottom filmstrip.
+/// Runs at `JobPriority::VISIBLE`; cleared on mode exit.
+pub const DEVELOP_STRIP_SCOPE: DemandScopeId = DemandScopeId(17);
 
 pub const ACTIVITY_DOCK_HEIGHT: f32 = 27.0;
 pub const ACTIVITY_DRAWER_BOTTOM_OFFSET: f32 = 30.0;

@@ -65,7 +65,7 @@ impl ParametricLut {
         &self.entries
     }
 
-    fn sample(&self, p: f32) -> f32 {
+    pub(crate) fn sample(&self, p: f32) -> f32 {
         if !p.is_finite() {
             return 0.0;
         }

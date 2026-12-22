@@ -24,6 +24,7 @@ use rekesz::{
     album_move::{self, MoveOutcome, MoveProblem},
     catalog::{
         self,
+        develop_history::{self, DevelopHistoryState},
         people::{
             self as catalog_people, AssetFaceOverlay, DecisionAction, DecisionBatch,
             DecisionCommand, FaceReviewPage, PeopleSort, PersonPage,
@@ -33,19 +34,21 @@ use rekesz::{
     config::{self, AppSettings, Config, OnlineMapPermission},
     controller::{
         self, BatchVerificationOutcome, CacheCapacityAssessment, DEFAULT_THUMBNAIL_WIDTH,
-        DirectoryViewMode, ENSURE_THUMBNAILS_BATCH_SIZE, ENSURE_THUMBNAILS_SCOPE,
-        EnsureThumbnailTarget, EnsureThumbnailsPlan, GRID_SCOPE, GridSelectionMode, HIDDEN_NODE,
-        HOLD_PREVIEW_DELAY, IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE,
-        ImageSelection, ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE,
-        PeopleDecision, PeopleFaceKey, PreviewAction, PreviewViewport, QUICK_PREVIEW_SCOPE,
-        RecursiveImages, STORY_PICKER_SCOPE, STORY_STRIP_SCOPE, SelectionMembersResolution,
-        StoriesIndexState, StoryStudioState, StudioViewMode, ThumbnailTooltipData,
-        TriageQueueSource, WorkProgress, ZoomLevel, auto_selection_name, format_bytes,
-        format_tooltip_capture_time, format_tooltip_format, format_tooltip_resolution,
-        has_develop_recipe, path_display_name, photo_count_label, quick_preview_variant,
-        remap_image_selection_to_paths, resolve_selection_members_metadata,
-        selection_has_subdirectory_members, selection_viewer_images, thumbnail_count_label,
-        thumbnail_display_path_for, zoom_map_camera,
+        DEVELOP_IMAGE_SCOPE, DEVELOP_PANEL_WIDTH, DEVELOP_STRIP_SCOPE, DevelopModeState,
+        DevelopParam, DevelopTool, DirectoryViewMode, DisplayCropDraft,
+        ENSURE_THUMBNAILS_BATCH_SIZE, ENSURE_THUMBNAILS_SCOPE, EnsureThumbnailTarget,
+        EnsureThumbnailsPlan, GRID_SCOPE, GridSelectionMode, HIDDEN_NODE, HOLD_PREVIEW_DELAY,
+        IDLE_PREFETCH_SCOPE, IMAGE_PREFETCH_SCOPE, IMAGE_SCOPE, IMPORT_SCOPE, ImageSelection,
+        ImageViewState, ImportListing, MainView, NEAR_GRID_SCOPE, PEOPLE_SCOPE, PeopleDecision,
+        PeopleFaceKey, PreviewAction, PreviewViewport, QUICK_PREVIEW_SCOPE, RecursiveImages,
+        STORY_PICKER_SCOPE, STORY_STRIP_SCOPE, SelectionMembersResolution, StoriesIndexState,
+        StoryStudioState, StudioViewMode, ThumbnailTooltipData, TriageQueueSource, WorkProgress,
+        ZoomLevel, auto_selection_name, format_bytes, format_tooltip_capture_time,
+        format_tooltip_format, format_tooltip_resolution, has_develop_recipe, path_display_name,
+        photo_count_label, quick_preview_variant, remap_image_selection_to_paths,
+        resolve_selection_members_metadata, selection_has_subdirectory_members,
+        selection_viewer_images, thumbnail_count_label, thumbnail_display_path_for,
+        zoom_map_camera,
     },
     discovery::{
         DirectoryContents, DirectoryModel, DirectoryScan, DirectoryScanPriority, DirectoryScanner,
@@ -58,12 +61,16 @@ use rekesz::{
     },
     map::{self, Camera, OnlineMapAccess, renderer::RenderedMap},
     metadata::{GeoCoordinate, ImageOrderingMetadata, MetadataLoader},
-    preview::{DecodedImage, PreviewCache, PreviewRenderer, PreviewState},
-    rendering::{RenderIdentity, RenderVariant},
+    preview::{DecodedImage, DecodedPreview, PreviewCache, PreviewRenderer, PreviewState},
+    rendering::{
+        RenderIdentity, RenderMode, RenderVariant,
+        develop::{self as rendering_develop, auto as develop_auto},
+        pipeline::RenderInvocation,
+    },
     scheduler::{
         ForegroundActivity, JobCompletion, JobDemand, JobKey, JobPriority, MaintenanceAdmission,
         RenderScheduler, ResourceBroker, ResourceKind, Subscription, TaskGuard, TaskPriority,
-        TrackedTaskKind, TrackedTaskStatus,
+        TrackedTaskKind, TrackedTaskStatus, shared_compute_pool,
     },
     sources::{
         PathSource, SourceBacking, SourceEntry, SourceKind, SourceRegistry,
@@ -83,6 +90,13 @@ use super::{
     async_bridge::{UiAsyncBridge, spawn_blocking_msg, spawn_delayed_msg},
     canvas_cache::CanvasImageCache,
     develop_inspector::paint_develop_inspector,
+    develop_view::{
+        DEVELOP_STRIP_THUMB_WIDTH_PX, DevelopPanelAction, DevelopPanelLayout,
+        DevelopPanelPaintParams, DevelopWorkspaceLayout, DevelopWorkspacePaintParams,
+        actual_size_dimensions, develop_header_label, ensure_strip_index_visible,
+        paint_develop_panel, paint_develop_workspace, rect_contains, slider_value_from_x,
+        visible_strip_indices,
+    },
     dialogs::{
         album_move::{
             AlbumMoveConfirmDialog, AlbumMoveConfirmInit, AlbumMovePickerDialog,
@@ -265,6 +279,25 @@ fn collect_subdirectories(root: &Path, cancelled: &AtomicBool) -> Vec<PathBuf> {
     }
     dirs.sort();
     dirs
+}
+
+enum DevelopPersistOpKind {
+    Record {
+        label: String,
+        recipe: Box<catalog::DevelopRecipe>,
+    },
+    Undo,
+    Redo,
+    Reset,
+    JumpStep(i64),
+    DiscardHistory,
+}
+
+struct DevelopPersistOp {
+    seq: u64,
+    root: PathBuf,
+    path: PathBuf,
+    kind: DevelopPersistOpKind,
 }
 
 /// Shared lookup table read synchronously by `TreeView`'s `can_drag` / `can_drop`
@@ -548,6 +581,25 @@ pub struct AppWindow {
     stories_index: StoriesIndexState,
     story_studio: Option<StoryStudioState>,
     stories_canvas: StoriesCanvasState,
+    // Develop Mode state
+    develop_state: DevelopModeState,
+    develop_workspace_layout: DevelopWorkspaceLayout,
+    develop_panel_layout: DevelopPanelLayout,
+    develop_baseline_preview: Option<(PathBuf, Arc<DecodedPreview>)>,
+    develop_active_preview: Option<(PathBuf, u64, Arc<DecodedPreview>)>,
+    develop_preview_error: Option<String>,
+    develop_render_cancel: Option<Arc<AtomicBool>>,
+    develop_auto_cancel: Option<Arc<AtomicBool>>,
+    develop_editing_param: Option<DevelopParam>,
+    develop_num_edit_snapshot: Option<catalog::DevelopRecipe>,
+    develop_last_label_click: Option<(DevelopParam, Instant)>,
+    develop_crop_drag_last: Option<Point>,
+    develop_curve_dragging: bool,
+    develop_mouse_comparing: bool,
+    develop_persist_seq: u64,
+    develop_last_persisted_seq_by_path: HashMap<PathBuf, u64>,
+    develop_persist_in_flight: bool,
+    develop_persist_queue: VecDeque<DevelopPersistOp>,
     story_layout_popover_state: StoryLayoutPopoverState,
     story_picker: StoryPickerCanvasState,
     story_picker_dirs: Vec<PathBuf>,
@@ -770,6 +822,7 @@ pub struct AppWindow {
     workspace_canvas: Child<Canvas>,
     grid_scrollbar: Child<ScrollBar>,
     develop_inspector_canvas: Child<Canvas>,
+    develop_num_edit: Child<Edit>,
     splitter: Child<Splitter>,
 
     // Collapsible in-flow Activity Drawer (strictly above footer)
@@ -961,13 +1014,13 @@ pub enum AppMessage {
         request: RequestId,
         metadata: Vec<ImageOrderingMetadata>,
     },
-    RecipesLoaded(HashMap<PathBuf, catalog::RecipeEntry>),
+    RecipesLoaded(std::result::Result<HashMap<PathBuf, catalog::RecipeEntry>, String>),
     SelectionsLoaded {
         root: PathBuf,
         seq: u64,
-        selections: BTreeMap<PathBuf, Vec<AlbumSelection>>,
+        selections: std::result::Result<BTreeMap<PathBuf, Vec<AlbumSelection>>, String>,
     },
-    HiddenSubtreesLoaded(HashSet<PathBuf>),
+    HiddenSubtreesLoaded(std::result::Result<HashSet<PathBuf>, String>),
     ThumbnailRendered {
         path: PathBuf,
         identity: RenderIdentity,
@@ -1151,6 +1204,35 @@ pub enum AppMessage {
         seq: u64,
         root: PathBuf,
         result: std::result::Result<Box<DraftStoryFinishedPayload>, String>,
+    },
+    DevelopPanelMouseDown(MouseEvent),
+    DevelopPanelMouseMove(MouseMoveEvent),
+    DevelopPanelMouseUp,
+    DevelopPanelMouseWheel(MouseWheelEvent),
+    DevelopPanelKeyDown(KeyEvent),
+    DevelopNumEditChanged,
+    DevelopHistoryLoaded {
+        path: PathBuf,
+        result: std::result::Result<DevelopHistoryState, String>,
+    },
+    DevelopLiveRendered {
+        path: PathBuf,
+        generation: u64,
+        result: std::result::Result<Arc<DecodedPreview>, String>,
+    },
+    DevelopStepPersisted {
+        seq: u64,
+        path: PathBuf,
+        entry: Option<catalog::RecipeEntry>,
+        history: Option<DevelopHistoryState>,
+        error: Option<String>,
+    },
+    DevelopAutoFinished {
+        path: PathBuf,
+        generation: u64,
+        label: &'static str,
+        next_recipe: Option<catalog::DevelopRecipe>,
+        status_hint: String,
     },
     GridAddToStoryFinished {
         work_id: u64,
@@ -1597,6 +1679,7 @@ impl AppWindow {
             DirectoryViewMode::Map => Some(1),
             DirectoryViewMode::People => Some(2),
             DirectoryViewMode::Stories => Some(3),
+            DirectoryViewMode::Develop => Some(4),
             DirectoryViewMode::Import => None,
         };
         if let Some(idx) = active {
@@ -1742,6 +1825,7 @@ impl AppWindow {
             })?;
         } else {
             let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+            let in_develop = self.directory_view_mode == DirectoryViewMode::Develop;
             let breadcrumb = if in_import {
                 if let Some(src) = self
                     .import_state
@@ -1757,6 +1841,16 @@ impl AppWindow {
                     format!("Stories  ›  {}", studio.story.title)
                 } else {
                     "Stories".to_owned()
+                }
+            } else if in_develop {
+                if let Some(path) = self.develop_state.active_path() {
+                    develop_header_label(
+                        path,
+                        self.develop_state.active_index,
+                        self.develop_state.filmstrip.len(),
+                    )
+                } else {
+                    "Develop".to_owned()
                 }
             } else {
                 selected_path
@@ -1799,7 +1893,14 @@ impl AppWindow {
 
             self.viewer_back_btn.set_visible(false)?;
             self.viewer_faces_btn.set_visible(false)?;
-            self.viewer_zoom_btn.set_visible(false)?;
+            self.viewer_zoom_btn.set_visible(in_develop)?;
+            if in_develop {
+                self.viewer_zoom_btn
+                    .set_text(match self.develop_state.zoom {
+                        ZoomLevel::FitWindow => "Zoom 1:1",
+                        ZoomLevel::ActualSize => "Zoom Fit",
+                    })?;
+            }
             for btn in &mut self.mode_switcher[..] {
                 btn.set_visible(true)?;
             }
@@ -1807,7 +1908,8 @@ impl AppWindow {
                 self.is_grid_dir_view() && !self.visible_grid_images().is_empty();
             self.sel_new_btn.set_visible(show_sel_actions)?;
             self.sel_quick_btn.set_visible(show_sel_actions)?;
-            self.developed_btn.set_visible(!in_import && !in_stories)?;
+            self.developed_btn
+                .set_visible(!in_import && !in_stories && !in_develop)?;
             self.developed_btn.set_text(if self.developed {
                 "Developed"
             } else {
@@ -1820,6 +1922,13 @@ impl AppWindow {
             (DirectoryViewMode::Import, _) => "Rekesz — Import".to_owned(),
             (DirectoryViewMode::Map, _) => "Rekesz — Map".to_owned(),
             (DirectoryViewMode::People, _) => "Rekesz — People".to_owned(),
+            (DirectoryViewMode::Develop, _) => {
+                if let Some(path) = self.develop_state.active_path() {
+                    format!("Rekesz — Develop: {}", path_display_name(path))
+                } else {
+                    "Rekesz — Develop".to_owned()
+                }
+            }
             (DirectoryViewMode::Stories, _) => {
                 if let Some(studio) = &self.story_studio {
                     format!("Rekesz — Story: {}", studio.story.title)
@@ -3224,6 +3333,15 @@ impl AppWindow {
             MainView::Dir(path, _) => *path = controller::relocated_by(path, moved),
             MainView::Image(state) => state.path = controller::relocated_by(&state.path, moved),
         }
+        for path in &mut self.develop_state.filmstrip {
+            *path = controller::relocated_by(path, moved);
+        }
+        if let Some((path, _)) = &mut self.develop_baseline_preview {
+            *path = controller::relocated_by(path, moved);
+        }
+        if let Some((path, _, _)) = &mut self.develop_active_preview {
+            *path = controller::relocated_by(path, moved);
+        }
 
         let mut to_reload = Vec::new();
         for (from_abs, to_abs) in moved {
@@ -4084,9 +4202,40 @@ impl AppWindow {
                 let _ = self.top_up_ensure_thumbnails_window();
             }
             if root_or_pair_changed {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    let _ = self.commit_develop_num_edit()?;
+                    self.exit_develop_mode();
+                    self.directory_view_mode = DirectoryViewMode::Grid;
+                    self.sync_people_chrome()?;
+                    self.sync_import_chrome()?;
+                    self.sync_stories_chrome()?;
+                }
                 self.reload_library_tree(None)?;
             }
             if root_changed {
+                if let Err(err) = catalog::prepare_existing_catalog(&self.settings.root) {
+                    let msg = format!(
+                        "Catalog migration failed for {}: {err:#}",
+                        self.settings.root.display()
+                    );
+                    rekesz::trace::slow_event(&msg);
+                    let _ = self.status_label.set_text(msg);
+                }
+                self.recipes = None;
+                self.develop_last_persisted_seq_by_path.clear();
+                let recipes_root = self.settings.root.clone();
+                let broker_recipes = self.broker.clone();
+                spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let cancel = AtomicBool::new(false);
+                    let _permit = broker_recipes.acquire(
+                        ResourceKind::DiskIo,
+                        TaskPriority::Visible,
+                        &cancel,
+                    );
+                    let recipes =
+                        catalog::load_recipes(&recipes_root).map_err(|err| format!("{err:#}"));
+                    AppMessage::RecipesLoaded(recipes)
+                });
                 self.selections_by_dir.clear();
                 self.selections_loaded = false;
                 self.selections_load_seq = self.selections_load_seq.wrapping_add(1);
@@ -4101,7 +4250,7 @@ impl AppWindow {
                         cancel.as_ref(),
                     );
                     let selections = catalog::selections::load_album_selections(&selections_root)
-                        .unwrap_or_default();
+                        .map_err(|err| format!("{err:#}"));
                     AppMessage::SelectionsLoaded {
                         root: selections_root,
                         seq,
@@ -4467,7 +4616,8 @@ impl AppWindow {
             ))?;
             let recipes_root = self.settings.root.clone();
             spawn_blocking_msg(self.async_bridge.sender(), move || {
-                let recipes = catalog::load_recipes(&recipes_root).unwrap_or_default();
+                let recipes =
+                    catalog::load_recipes(&recipes_root).map_err(|err| format!("{err:#}"));
                 AppMessage::RecipesLoaded(recipes)
             });
             return Ok(true);
@@ -5239,6 +5389,10 @@ impl AppWindow {
     }
 
     fn enter_import_mode(&mut self) -> Result<()> {
+        if self.directory_view_mode == DirectoryViewMode::Develop {
+            let _ = self.commit_develop_num_edit()?;
+            self.exit_develop_mode();
+        }
         if self.story_studio.is_some() && !self.close_story_studio(false)? {
             self.sync_stories_chrome()?;
             self.update_header()?;
@@ -5644,6 +5798,7 @@ impl AppWindow {
     fn sync_import_chrome(&mut self) -> Result<()> {
         let in_import = self.directory_view_mode == DirectoryViewMode::Import;
         let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_develop = self.directory_view_mode == DirectoryViewMode::Develop;
         let in_story_studio = in_stories && self.story_studio.is_some();
         let scanner = in_import && self.import_state.is_scanner_active();
         let photo_src = in_import && !scanner;
@@ -5651,8 +5806,14 @@ impl AppWindow {
         // Full-window Import hides library sidebar and Develop Inspector so it
         // never overlaps the right-side Destination panel. Story Studio uses
         // `splitter.first()` for the Multi-Directory Story Picker Drawer.
-        self.develop_inspector_canvas
-            .set_visible(!in_import && !in_stories && self.show_develop_inspector)?;
+        // Develop mode always shows the interactive Develop right panel.
+        self.develop_inspector_canvas.set_visible(
+            in_develop || (!in_import && !in_stories && self.show_develop_inspector),
+        )?;
+        if !in_develop {
+            self.develop_editing_param = None;
+            self.develop_num_edit.set_visible(false)?;
+        }
         self.album_tree
             .set_visible(!in_import && !in_story_studio)?;
         self.tree_filter_edit
@@ -7829,6 +7990,8 @@ impl AppWindow {
 
         if in_stories {
             self.develop_inspector_canvas.set_visible(false)?;
+        } else if self.directory_view_mode == DirectoryViewMode::Develop {
+            self.develop_inspector_canvas.set_visible(true)?;
         } else if !in_import {
             self.develop_inspector_canvas
                 .set_visible(self.show_develop_inspector)?;
@@ -7836,9 +7999,1028 @@ impl AppWindow {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------
+    // Develop Mode lifecycle, rendering, history & auto tools
+    // -----------------------------------------------------------------------
+
+    fn enter_develop_mode(&mut self, preferred_active: Option<PathBuf>) -> Result<()> {
+        let images = self.visible_grid_images();
+        let active = preferred_active.or_else(|| match &self.main_view {
+            MainView::Image(state) => Some(state.path.clone()),
+            MainView::Dir(_, sel) => sel
+                .focused
+                .or_else(|| sel.indices.iter().next().copied())
+                .and_then(|idx| images.get(idx).cloned()),
+        });
+        let initial_recipe = active
+            .as_ref()
+            .and_then(|p| self.recipes.as_ref().and_then(|m| m.get(p)))
+            .map(|e| e.recipe.clone())
+            .unwrap_or_default();
+
+        self.cancel_grid_hold_preview();
+        self.scheduler.clear_scope(GRID_SCOPE);
+        self.scheduler.clear_scope(NEAR_GRID_SCOPE);
+        self.scheduler.clear_scope(IDLE_PREFETCH_SCOPE);
+        self.scheduler
+            .clear_scope(controller::FOCUSED_PREFETCH_SCOPE);
+        self.scheduler.clear_scope(controller::TRIAGE_SCOPE);
+        self.scheduler.clear_scope(PEOPLE_SCOPE);
+        self.scheduler.clear_scope(controller::MAP_CARD_SCOPE);
+        self.map_state.cancel_in_flight();
+        let _ = self.tooltip_popover.hide();
+        let _ = self.map_popover.hide();
+        let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+
+        self.directory_view_mode = DirectoryViewMode::Develop;
+        if matches!(self.main_view, MainView::Image(_)) {
+            let dir = self.selected_dir_path();
+            self.main_view = MainView::Dir(dir, ImageSelection::default());
+        }
+        self.develop_state.enter(
+            images,
+            active.as_deref(),
+            initial_recipe,
+            DevelopHistoryState::default(),
+        );
+        self.develop_editing_param = None;
+        self.develop_num_edit_snapshot = None;
+        self.develop_num_edit.set_visible(false)?;
+        self.develop_baseline_preview = None;
+        self.develop_active_preview = None;
+        self.develop_preview_error = None;
+        self.develop_crop_drag_last = None;
+        self.develop_curve_dragging = false;
+        self.develop_mouse_comparing = false;
+
+        self.load_active_develop_photo();
+        self.update_header()?;
+        self.sync_people_chrome()?;
+        self.sync_import_chrome()?;
+        self.sync_stories_chrome()?;
+        Ok(())
+    }
+
+    fn exit_develop_mode(&mut self) {
+        self.cancel_develop_in_flight();
+        self.develop_editing_param = None;
+        self.develop_num_edit_snapshot = None;
+        let _ = self.develop_num_edit.set_visible(false);
+        self.develop_baseline_preview = None;
+        self.develop_active_preview = None;
+        self.develop_preview_error = None;
+        self.develop_crop_drag_last = None;
+        self.develop_curve_dragging = false;
+        self.develop_mouse_comparing = false;
+        self.scheduler.clear_scope(DEVELOP_IMAGE_SCOPE);
+        self.scheduler.clear_scope(DEVELOP_STRIP_SCOPE);
+    }
+
+    fn cancel_develop_in_flight(&mut self) {
+        if let Some(cancel) = self.develop_render_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.develop_auto_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn develop_orientation_applied(&self) -> Option<u8> {
+        self.develop_baseline_preview.as_ref().and_then(|(_, p)| {
+            p.metadata
+                .photographic
+                .and_then(|ph| ph.orientation_applied)
+        })
+    }
+
+    fn develop_image_geom(&self) -> Option<(u32, u32, Option<u8>)> {
+        let (_, preview) = self.develop_baseline_preview.as_ref()?;
+        let (w, h) = preview.metadata.display_source_dimensions();
+        if w == 0 || h == 0 {
+            let (ow, oh) = preview.metadata.output_dimensions;
+            return Some((ow, oh, self.develop_orientation_applied()));
+        }
+        Some((w, h, self.develop_orientation_applied()))
+    }
+
+    fn sync_crop_draft_after_param(&mut self, param: DevelopParam) {
+        if param == DevelopParam::StraightenAngle
+            && self.develop_state.tool == DevelopTool::Crop
+            && let Some((w, h, orient)) = self.develop_image_geom()
+        {
+            self.develop_state.crop_draft = DisplayCropDraft::from_stored_crop(
+                self.develop_state.draft_recipe.crop,
+                w,
+                h,
+                orient,
+            );
+        }
+    }
+
+    fn develop_baseline_variant(&self) -> RenderVariant {
+        match self.develop_state.zoom {
+            ZoomLevel::ActualSize => RenderVariant::Full,
+            ZoomLevel::FitWindow => RenderVariant::Preview {
+                max_width: 1600,
+                max_height: 1200,
+            },
+        }
+    }
+
+    fn load_active_develop_photo(&mut self) {
+        self.cancel_develop_in_flight();
+        self.develop_editing_param = None;
+        self.develop_num_edit_snapshot = None;
+        let _ = self.develop_num_edit.set_visible(false);
+        self.develop_baseline_preview = None;
+        self.develop_active_preview = None;
+        self.develop_preview_error = None;
+        self.develop_crop_drag_last = None;
+        self.develop_curve_dragging = false;
+        self.develop_mouse_comparing = false;
+
+        let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) else {
+            self.scheduler.clear_scope(DEVELOP_IMAGE_SCOPE);
+            self.scheduler.clear_scope(DEVELOP_STRIP_SCOPE);
+            return;
+        };
+
+        let recipe = self
+            .recipes
+            .as_ref()
+            .and_then(|m| m.get(&path))
+            .map(|e| e.recipe.clone())
+            .unwrap_or_default();
+        self.develop_state
+            .load_active_photo(recipe, DevelopHistoryState::default());
+
+        let strip_w = self
+            .develop_workspace_layout
+            .strip_rect
+            .size
+            .width
+            .max(320.0);
+        self.develop_state.strip_scroll_x = ensure_strip_index_visible(
+            self.develop_state.strip_scroll_x,
+            self.develop_state.active_index,
+            self.develop_state.filmstrip.len(),
+            strip_w,
+        );
+
+        let root = self.settings.root.clone();
+        let broker = self.broker.clone();
+        let hist_path = path.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let _task = broker.track_task(
+                TrackedTaskKind::Develop,
+                format!("Develop history {}", path_display_name(&hist_path)),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                None,
+            );
+            let _permit = broker.acquire(ResourceKind::DiskIo, TaskPriority::Interactive, &cancel);
+            let result = develop_history::load_develop_history(&root, &hist_path)
+                .map_err(|e| format!("{e:#}"));
+            AppMessage::DevelopHistoryLoaded {
+                path: hist_path,
+                result,
+            }
+        });
+
+        self.schedule_develop_baseline_and_strip();
+    }
+
+    fn schedule_develop_baseline_and_strip(&mut self) {
+        if self.directory_view_mode != DirectoryViewMode::Develop {
+            return;
+        }
+        if let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) {
+            let variant = self.develop_baseline_variant();
+            let baseline_id = RenderIdentity::default();
+            match self.previews.state_for_variant(&path, baseline_id, variant) {
+                PreviewState::Loaded(preview) => {
+                    let changed =
+                        self.develop_baseline_preview
+                            .as_ref()
+                            .is_none_or(|(p, existing)| {
+                                p != &path || existing.image.id() != preview.image.id()
+                            });
+                    if changed {
+                        self.develop_baseline_preview = Some((path.clone(), preview));
+                        self.develop_preview_error = None;
+                        self.schedule_develop_live_render();
+                    }
+                    self.scheduler.clear_scope(DEVELOP_IMAGE_SCOPE);
+                }
+                PreviewState::Error(err) => {
+                    self.develop_preview_error = Some(err.to_string());
+                    self.scheduler.clear_scope(DEVELOP_IMAGE_SCOPE);
+                }
+                _ => {
+                    let mut requests = HashMap::new();
+                    let mut demands = Vec::new();
+                    if self.previews.needs_work_for(&path, variant, baseline_id) {
+                        let subscribe = if let Some(req) =
+                            self.previews.begin_for(&path, variant, baseline_id)
+                        {
+                            requests.insert((path.clone(), baseline_id, variant), req);
+                            true
+                        } else {
+                            false
+                        };
+                        demands.push(JobDemand {
+                            key: JobKey {
+                                path: path.clone(),
+                                variant,
+                                render_identity: baseline_id,
+                                recipe: None,
+                            },
+                            priority: JobPriority::INTERACTIVE,
+                            subscribe,
+                        });
+                    }
+                    let subs = self.scheduler.replace_scope(DEVELOP_IMAGE_SCOPE, demands);
+                    self.drain_evicted_textures();
+                    self.dispatch_preview_subscriptions(subs, &requests);
+                }
+            }
+        } else {
+            self.scheduler.clear_scope(DEVELOP_IMAGE_SCOPE);
+        }
+
+        let strip_w = self
+            .develop_workspace_layout
+            .strip_rect
+            .size
+            .width
+            .max(480.0);
+        let range = visible_strip_indices(
+            self.develop_state.filmstrip.len(),
+            self.develop_state.strip_scroll_x,
+            strip_w,
+            4,
+        );
+        let variant = RenderVariant::Thumbnail {
+            width: DEVELOP_STRIP_THUMB_WIDTH_PX,
+        };
+        let mut requests = HashMap::new();
+        let mut demands = Vec::new();
+        for (rank, idx) in range.enumerate() {
+            let path = self.develop_state.filmstrip[idx].clone();
+            let identity = render_identity_for_path(&path, true, self.recipes.as_ref());
+            if !self.thumbnails.needs_work_for(&path, variant, identity) {
+                continue;
+            }
+            let subscribe = if let Some(req) = self.thumbnails.begin_for(&path, variant, identity) {
+                requests.insert((path.clone(), identity, variant), req);
+                true
+            } else {
+                false
+            };
+            let recipe = self
+                .recipes
+                .as_ref()
+                .and_then(|map| map.get(&path))
+                .map(|entry| Arc::new(entry.recipe.clone()));
+            demands.push(JobDemand {
+                key: JobKey {
+                    path,
+                    variant,
+                    render_identity: identity,
+                    recipe,
+                },
+                priority: JobPriority::visible(-(rank as i32)),
+                subscribe,
+            });
+        }
+        let subs = self.scheduler.replace_scope(DEVELOP_STRIP_SCOPE, demands);
+        self.drain_evicted_textures();
+        self.dispatch_subscriptions(subs, &requests);
+    }
+
+    fn schedule_develop_live_render(&mut self) {
+        let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some((base_path, baseline)) = self.develop_baseline_preview.as_ref() else {
+            return;
+        };
+        if base_path != &path {
+            return;
+        }
+        if let Some(cancel) = self.develop_render_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.develop_state.preview_generation =
+            self.develop_state.preview_generation.wrapping_add(1);
+        let generation = self.develop_state.preview_generation;
+        let recipe = self.develop_state.draft_recipe.clone();
+
+        if recipe.is_empty() {
+            self.develop_active_preview = Some((path, generation, Arc::clone(baseline)));
+            self.develop_preview_error = None;
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.develop_render_cancel = Some(Arc::clone(&cancel));
+        let baseline_arc = Arc::clone(baseline);
+        let orientation = baseline_arc.metadata.orientation_applied.or_else(|| {
+            baseline_arc
+                .metadata
+                .photographic
+                .and_then(|p| p.orientation_applied)
+        });
+        let broker = self.broker.clone();
+        let tx = self.async_bridge.sender();
+
+        if rekesz::formats::is_raw(&path) {
+            let Ok(recipe_digest) = recipe.digest() else {
+                return;
+            };
+            let renderer = self.render_pipeline.clone();
+            let variant = self.develop_baseline_variant();
+            let render_identity = RenderIdentity {
+                mode: RenderMode::Developed,
+                recipe_digest,
+                renderer_model: catalog::RENDERER_MODEL_VERSION,
+            };
+            spawn_blocking_msg(tx, move || {
+                let _task = broker.track_task(
+                    TrackedTaskKind::Develop,
+                    format!("Develop RAW preview {}", path_display_name(&path)),
+                    TaskPriority::Interactive,
+                    TrackedTaskStatus::Running,
+                    Some(Arc::clone(&cancel)),
+                );
+                let state = renderer.render_with_recipe(
+                    RenderInvocation {
+                        path: path.clone(),
+                        variant,
+                        render_identity,
+                        recipe: Some(&recipe),
+                        priority: TaskPriority::Interactive,
+                        durable_cache_write: false,
+                    },
+                    &cancel,
+                );
+                let result = match state {
+                    PreviewState::Loaded(preview) => Ok(preview),
+                    PreviewState::Error(err) => Err(err.to_string()),
+                    _ => Err("cancelled".to_owned()),
+                };
+                AppMessage::DevelopLiveRendered {
+                    path,
+                    generation,
+                    result,
+                }
+            });
+            return;
+        }
+
+        spawn_blocking_msg(tx, move || {
+            let _task = broker.track_task(
+                TrackedTaskKind::Develop,
+                format!("Develop preview {}", path_display_name(&path)),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            // Acquire ResourceBroker permit BEFORE entering shared_compute_pool()
+            let _permit = broker.acquire(ResourceKind::Cpu, TaskPriority::Interactive, &cancel);
+            if cancel.load(Ordering::Acquire) {
+                return AppMessage::DevelopLiveRendered {
+                    path,
+                    generation,
+                    result: Err("cancelled".to_owned()),
+                };
+            }
+            let rendered = shared_compute_pool().install(|| {
+                rendering_develop::apply_with_orientation(
+                    baseline_arc.image.as_dynamic_image(),
+                    &recipe,
+                    orientation,
+                    &cancel,
+                )
+            });
+            let result = rendered
+                .map(|(img, _applied, _fidelity)| {
+                    let mut meta = baseline_arc.metadata.clone();
+                    meta.output_dimensions = (img.width(), img.height());
+                    Arc::new(DecodedPreview {
+                        image: Arc::new(DecodedImage::new(img)),
+                        metadata: meta,
+                    })
+                })
+                .map_err(|e| e.to_string());
+            AppMessage::DevelopLiveRendered {
+                path,
+                generation,
+                result,
+            }
+        });
+    }
+
+    fn enqueue_develop_persist(&mut self, path: PathBuf, kind: DevelopPersistOpKind) {
+        self.develop_persist_seq = self.develop_persist_seq.wrapping_add(1);
+        let seq = self.develop_persist_seq;
+        self.develop_persist_queue.push_back(DevelopPersistOp {
+            seq,
+            root: self.settings.root.clone(),
+            path,
+            kind,
+        });
+        self.pump_develop_persist_queue();
+    }
+
+    fn pump_develop_persist_queue(&mut self) {
+        if self.develop_persist_in_flight {
+            return;
+        }
+        let Some(op) = self.develop_persist_queue.pop_front() else {
+            return;
+        };
+        self.develop_persist_in_flight = true;
+        let broker = self.broker.clone();
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let cancel = AtomicBool::new(false);
+            let task_label = match &op.kind {
+                DevelopPersistOpKind::Record { label, .. } => format!("Save develop edit: {label}"),
+                DevelopPersistOpKind::Undo => "Undo develop step".to_owned(),
+                DevelopPersistOpKind::Redo => "Redo develop step".to_owned(),
+                DevelopPersistOpKind::Reset => "Reset develop edits".to_owned(),
+                DevelopPersistOpKind::JumpStep(step) => format!("Jump to develop step {step}"),
+                DevelopPersistOpKind::DiscardHistory => "Discard develop history".to_owned(),
+            };
+            let _task = broker.track_task(
+                TrackedTaskKind::Develop,
+                task_label,
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                None,
+            );
+            let _permit = broker.acquire(ResourceKind::DiskIo, TaskPriority::Interactive, &cancel);
+            let (entry, history, error) = match op.kind {
+                DevelopPersistOpKind::Record { label, recipe } => {
+                    match develop_history::record_develop_step(&op.root, &op.path, &label, &recipe)
+                    {
+                        Ok((entry, history)) => (entry, Some(history), None),
+                        Err(err) => (
+                            None,
+                            None,
+                            Some(format!("Could not save develop edit: {err:#}")),
+                        ),
+                    }
+                }
+                DevelopPersistOpKind::Undo => {
+                    match develop_history::undo_develop_step(&op.root, &op.path) {
+                        Ok(Some((entry, history))) => (entry, Some(history), None),
+                        Ok(None) => (None, None, None),
+                        Err(err) => (None, None, Some(format!("Undo failed: {err:#}"))),
+                    }
+                }
+                DevelopPersistOpKind::Redo => {
+                    match develop_history::redo_develop_step(&op.root, &op.path) {
+                        Ok(Some((entry, history))) => (entry, Some(history), None),
+                        Ok(None) => (None, None, None),
+                        Err(err) => (None, None, Some(format!("Redo failed: {err:#}"))),
+                    }
+                }
+                DevelopPersistOpKind::Reset => {
+                    match develop_history::reset_develop_recipe(&op.root, &op.path) {
+                        Ok(history) => (None, Some(history), None),
+                        Err(err) => (None, None, Some(format!("Reset failed: {err:#}"))),
+                    }
+                }
+                DevelopPersistOpKind::JumpStep(target_step) => {
+                    match develop_history::step_develop_history(&op.root, &op.path, target_step) {
+                        Ok((entry, history)) => (entry, Some(history), None),
+                        Err(err) => (None, None, Some(format!("History jump failed: {err:#}"))),
+                    }
+                }
+                DevelopPersistOpKind::DiscardHistory => {
+                    match develop_history::discard_develop_history(&op.root, &op.path) {
+                        Ok(entry) => (
+                            entry,
+                            Some(develop_history::DevelopHistoryState::default()),
+                            None,
+                        ),
+                        Err(err) => (
+                            None,
+                            None,
+                            Some(format!("Could not discard history: {err:#}")),
+                        ),
+                    }
+                }
+            };
+            AppMessage::DevelopStepPersisted {
+                seq: op.seq,
+                path: op.path,
+                entry,
+                history,
+                error,
+            }
+        });
+    }
+
+    fn commit_develop_step(&mut self, label: String) {
+        let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let recipe = self.develop_state.draft_recipe.clone();
+        if let Err(err) = recipe.validate() {
+            self.develop_state.status_hint = Some(format!("Invalid edit: {err}"));
+            return;
+        }
+
+        if let Ok(digest) = recipe.digest() {
+            let map = self.recipes.get_or_insert_with(HashMap::new);
+            if recipe.is_empty() {
+                map.remove(&path);
+            } else {
+                map.insert(
+                    path.clone(),
+                    catalog::RecipeEntry {
+                        recipe: recipe.clone(),
+                        digest,
+                    },
+                );
+            }
+        }
+
+        self.enqueue_develop_persist(
+            path,
+            DevelopPersistOpKind::Record {
+                label,
+                recipe: Box::new(recipe),
+            },
+        );
+        self.schedule_develop_baseline_and_strip();
+    }
+
+    fn open_develop_num_edit(&mut self, param: DevelopParam) -> Result<()> {
+        let orient = self.develop_orientation_applied();
+        let text =
+            param.format_edit_string_with_orientation(&self.develop_state.draft_recipe, orient);
+        self.develop_num_edit_snapshot = Some(self.develop_state.draft_recipe.clone());
+        self.develop_editing_param = Some(param);
+        self.develop_num_edit.set_text(text)?;
+        self.develop_num_edit.set_visible(true)?;
+        Ok(())
+    }
+
+    fn commit_develop_num_edit(&mut self) -> Result<bool> {
+        let Some(param) = self.develop_editing_param.take() else {
+            return Ok(false);
+        };
+        let snapshot = self.develop_num_edit_snapshot.take();
+        let text = self.develop_num_edit.text().unwrap_or_default();
+        self.develop_num_edit.set_visible(false)?;
+        let orient = self.develop_orientation_applied();
+        if let Some(parsed) = param.parse_input(&self.develop_state.draft_recipe, &text) {
+            let geom = self.develop_image_geom();
+            param.set(&mut self.develop_state.draft_recipe, parsed, geom);
+            self.sync_crop_draft_after_param(param);
+            let label =
+                param.history_label_with_orientation(&self.develop_state.draft_recipe, orient);
+            self.schedule_develop_live_render();
+            self.commit_develop_step(label);
+            return Ok(true);
+        } else if let Some(prev) = snapshot {
+            self.develop_state.draft_recipe = prev;
+            self.sync_crop_draft_after_param(param);
+            self.schedule_develop_live_render();
+        }
+        Ok(true)
+    }
+
+    fn cancel_develop_num_edit(&mut self) -> Result<bool> {
+        let Some(param) = self.develop_editing_param.take() else {
+            return Ok(false);
+        };
+        self.develop_num_edit.set_visible(false)?;
+        if let Some(prev) = self.develop_num_edit_snapshot.take() {
+            self.develop_state.draft_recipe = prev;
+            self.sync_crop_draft_after_param(param);
+            self.schedule_develop_live_render();
+        }
+        Ok(true)
+    }
+
+    fn run_develop_auto_action(&mut self, kind: DevelopPanelAction) {
+        let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some((base_path, baseline)) = self.develop_baseline_preview.as_ref() else {
+            self.develop_state.status_hint = Some("Waiting for image to load…".to_owned());
+            return;
+        };
+        if base_path != &path {
+            return;
+        }
+        if let Some(cancel) = self.develop_auto_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.develop_auto_cancel = Some(Arc::clone(&cancel));
+        let generation = self.develop_state.preview_generation;
+        let baseline_arc = Arc::clone(baseline);
+        let orientation = baseline_arc
+            .metadata
+            .photographic
+            .and_then(|p| p.orientation_applied);
+        let base_recipe = self.develop_state.draft_recipe.clone();
+        let broker = self.broker.clone();
+
+        self.develop_state.status_hint = Some(match kind {
+            DevelopPanelAction::AutoTone => "Analyzing tone…".to_owned(),
+            DevelopPanelAction::AutoStraighten => "Detecting horizon…".to_owned(),
+            DevelopPanelAction::AutoCropBorders => "Detecting white borders…".to_owned(),
+            _ => return,
+        });
+
+        spawn_blocking_msg(self.async_bridge.sender(), move || {
+            let task_label = match kind {
+                DevelopPanelAction::AutoTone => "Auto Tone",
+                DevelopPanelAction::AutoStraighten => "Auto Straighten",
+                DevelopPanelAction::AutoCropBorders => "Auto Crop",
+                _ => "Auto Develop",
+            };
+            let _task = broker.track_task(
+                TrackedTaskKind::Develop,
+                format!("{task_label} {}", path_display_name(&path)),
+                TaskPriority::Interactive,
+                TrackedTaskStatus::Running,
+                Some(Arc::clone(&cancel)),
+            );
+            let _permit = broker.acquire(ResourceKind::Cpu, TaskPriority::Interactive, &cancel);
+            if cancel.load(Ordering::Acquire) {
+                return AppMessage::DevelopAutoFinished {
+                    path,
+                    generation,
+                    label: task_label,
+                    next_recipe: None,
+                    status_hint: String::new(),
+                };
+            }
+            let img = baseline_arc.image.as_dynamic_image();
+            let (next_recipe, status_hint) = shared_compute_pool().install(|| match kind {
+                DevelopPanelAction::AutoTone => match develop_auto::auto_tone(img, &cancel) {
+                    Ok(tone) => {
+                        let mut next = base_recipe;
+                        tone.apply_to_recipe(&mut next);
+                        (Some(next), "Auto Tone applied".to_owned())
+                    }
+                    Err(e) => (None, format!("Auto Tone failed: {e}")),
+                },
+                DevelopPanelAction::AutoStraighten => {
+                    match develop_auto::auto_straighten(img, orientation, &cancel) {
+                        Ok(Some(res)) => {
+                            let mut next = base_recipe;
+                            next.crop = Some(res.crop);
+                            (
+                                Some(next),
+                                format!("Auto straightened ({:+.2}°)", res.angle_degrees),
+                            )
+                        }
+                        Ok(None) => (None, "No clear horizon or vertical detected".to_owned()),
+                        Err(e) => (None, format!("Auto Straighten failed: {e}")),
+                    }
+                }
+                DevelopPanelAction::AutoCropBorders => {
+                    match develop_auto::auto_crop_borders(img, orientation, &cancel) {
+                        Ok(Some(crop)) => {
+                            let mut next = base_recipe;
+                            next.crop = Some(crop);
+                            (Some(next), "Auto cropped white borders".to_owned())
+                        }
+                        Ok(None) => (None, "No white borders detected".to_owned()),
+                        Err(e) => (None, format!("Auto Crop failed: {e}")),
+                    }
+                }
+                _ => (None, String::new()),
+            });
+            AppMessage::DevelopAutoFinished {
+                path,
+                generation,
+                label: task_label,
+                next_recipe,
+                status_hint,
+            }
+        });
+    }
+
+    fn apply_develop_crop_draft(&mut self) {
+        if let Some((w, h, orient)) = self.develop_image_geom() {
+            let stored = self.develop_state.crop_draft.to_stored_crop(w, h, orient);
+            self.develop_state.draft_recipe.crop = stored;
+            self.develop_state.tool = DevelopTool::Adjust;
+            self.develop_crop_drag_last = None;
+            self.schedule_develop_live_render();
+            self.commit_develop_step("Crop".to_owned());
+        } else {
+            self.develop_state.tool = DevelopTool::Adjust;
+        }
+    }
+
+    fn handle_develop_panel_action(&mut self, action: DevelopPanelAction) -> Result<bool> {
+        let _ = self.commit_develop_num_edit()?;
+        match action {
+            DevelopPanelAction::AutoTone
+            | DevelopPanelAction::AutoStraighten
+            | DevelopPanelAction::AutoCropBorders => {
+                self.run_develop_auto_action(action);
+                Ok(true)
+            }
+            DevelopPanelAction::ToggleCropTool => {
+                if self.develop_state.tool == DevelopTool::Crop {
+                    self.apply_develop_crop_draft();
+                } else {
+                    self.develop_state.tool = DevelopTool::Crop;
+                    self.develop_state.zoom = ZoomLevel::FitWindow;
+                    self.develop_state.pan = (0.0, 0.0);
+                    let (w, h, orient) = self.develop_image_geom().unwrap_or((1000, 1000, None));
+                    self.develop_state.crop_draft = DisplayCropDraft::from_stored_crop(
+                        self.develop_state.draft_recipe.crop,
+                        w,
+                        h,
+                        orient,
+                    );
+                }
+                self.update_header()?;
+                Ok(true)
+            }
+            DevelopPanelAction::Undo => {
+                self.trigger_develop_undo();
+                Ok(true)
+            }
+            DevelopPanelAction::Redo => {
+                self.trigger_develop_redo();
+                Ok(true)
+            }
+            DevelopPanelAction::ResetAll => {
+                self.trigger_develop_reset();
+                Ok(true)
+            }
+            DevelopPanelAction::ToggleSection(sec) => {
+                self.develop_state.toggle_section(sec);
+                Ok(true)
+            }
+            DevelopPanelAction::ResetCrop => {
+                if self.develop_state.draft_recipe.crop.take().is_some() {
+                    self.develop_state.crop_draft = DisplayCropDraft::default();
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step("Reset Crop".to_owned());
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::SetCropAspect(preset) => {
+                self.develop_state.crop_aspect = preset;
+                if self.develop_state.tool == DevelopTool::Crop
+                    && let Some((w, h, _)) = self.develop_image_geom()
+                    && let Some(ratio) = preset.ratio(w as f32, h as f32)
+                {
+                    self.develop_state.crop_draft.apply_drag(
+                        rekesz::controller::CropHandle::BottomRight,
+                        0.0,
+                        0.0,
+                        Some(ratio),
+                        w as f32,
+                        h as f32,
+                    );
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::ToggleMonochrome => {
+                self.develop_state.toggle_monochrome();
+                let lbl = if self.develop_state.draft_recipe.monochrome.is_some() {
+                    "Black & White On"
+                } else {
+                    "Black & White Off"
+                };
+                self.schedule_develop_live_render();
+                self.commit_develop_step(lbl.to_owned());
+                Ok(true)
+            }
+            DevelopPanelAction::ResetWhiteBalance => {
+                if self.develop_state.reset_white_balance() {
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step("Reset White Balance".to_owned());
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::ClearUpright => {
+                if self.develop_state.clear_upright_homography() {
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step("Clear Upright".to_owned());
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::ClearHealSpots => {
+                if self.develop_state.clear_heal_spots() {
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step("Clear Spots".to_owned());
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::SetCurveChannel(ch) => {
+                self.develop_state.curve_channel = ch;
+                Ok(true)
+            }
+            DevelopPanelAction::ResetToneCurve => {
+                if self.develop_state.reset_active_tone_curve() {
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step("Reset Tone Curve".to_owned());
+                }
+                Ok(true)
+            }
+            DevelopPanelAction::SelectHistoryStep(target_step) => {
+                self.trigger_develop_jump_step(target_step);
+                Ok(true)
+            }
+            DevelopPanelAction::DiscardHistory => Ok(false),
+        }
+    }
+
+    async fn confirm_and_discard_develop_history(&mut self) -> Result<bool> {
+        let _ = self.commit_develop_num_edit()?;
+        let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) else {
+            return Ok(false);
+        };
+        let step_count = self.develop_state.history.steps.len();
+        if step_count == 0 {
+            return Ok(false);
+        }
+        let step_word = if step_count == 1 { "step" } else { "steps" };
+        let body = if self.develop_state.draft_recipe.is_empty() {
+            format!(
+                "Discard all {step_count} recorded edit {step_word} for this photo? This cannot be undone."
+            )
+        } else {
+            format!(
+                "Discard all {step_count} recorded edit {step_word} for this photo? Your current develop adjustments will be kept, but you won’t be able to undo earlier steps."
+            )
+        };
+        let init = AlbumMoveConfirmInit {
+            owner: self.window.as_window(),
+            title: "Discard Edit History".to_owned(),
+            body,
+            confirm_label: "Discard".to_owned(),
+            show_cancel: true,
+        };
+        if AlbumMoveConfirmDialog::run_until_event(init).await? == ConfirmResult::Confirmed {
+            self.develop_state.status_hint = Some("Edit history discarded".to_owned());
+            self.enqueue_develop_persist(path, DevelopPersistOpKind::DiscardHistory);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn handle_develop_key_down(&mut self, ev: KeyEvent) -> Result<bool> {
+        if ev.code == KeyCode::Esc {
+            if self.cancel_develop_num_edit()? {
+                return Ok(true);
+            }
+            if self.develop_state.tool == DevelopTool::Crop {
+                self.develop_state.tool = DevelopTool::Adjust;
+                self.develop_crop_drag_last = None;
+                return Ok(true);
+            }
+            self.exit_develop_mode();
+            self.directory_view_mode = DirectoryViewMode::Grid;
+            self.update_header()?;
+            self.sync_people_chrome()?;
+            self.sync_import_chrome()?;
+            self.sync_stories_chrome()?;
+            return Ok(true);
+        }
+        if ev.code == KeyCode::Enter {
+            if self.commit_develop_num_edit()? {
+                return Ok(true);
+            }
+            if self.develop_state.tool == DevelopTool::Crop {
+                self.apply_develop_crop_draft();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if ev.code == KeyCode::Char('Z') && ev.modifiers.contains_primary() {
+            let _ = self.commit_develop_num_edit()?;
+            if ev.modifiers.contains(Modifiers::SHIFT) {
+                self.trigger_develop_redo();
+            } else {
+                self.trigger_develop_undo();
+            }
+            return Ok(true);
+        }
+        if !ev.modifiers.is_empty() {
+            return Ok(false);
+        }
+        match ev.code {
+            KeyCode::Left => {
+                let _ = self.commit_develop_num_edit()?;
+                if self.develop_state.step_filmstrip(-1).is_some() {
+                    self.load_active_develop_photo();
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            KeyCode::Right => {
+                let _ = self.commit_develop_num_edit()?;
+                if self.develop_state.step_filmstrip(1).is_some() {
+                    self.load_active_develop_photo();
+                    self.update_header()?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            KeyCode::Char('Z') => {
+                if self.develop_state.tool == DevelopTool::Crop {
+                    return Ok(false);
+                }
+                self.develop_state.toggle_zoom();
+                self.schedule_develop_baseline_and_strip();
+                self.update_header()?;
+                Ok(true)
+            }
+            KeyCode::Char('C') => {
+                self.handle_develop_panel_action(DevelopPanelAction::ToggleCropTool)
+            }
+            KeyCode::Char('\\') => {
+                self.develop_mouse_comparing = false;
+                self.develop_state.comparing_original = !self.develop_state.comparing_original;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn trigger_develop_undo(&mut self) {
+        if let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) {
+            self.enqueue_develop_persist(path, DevelopPersistOpKind::Undo);
+        }
+    }
+
+    fn trigger_develop_redo(&mut self) {
+        if let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) {
+            self.enqueue_develop_persist(path, DevelopPersistOpKind::Redo);
+        }
+    }
+
+    fn trigger_develop_reset(&mut self) {
+        if let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) {
+            self.enqueue_develop_persist(path, DevelopPersistOpKind::Reset);
+        }
+    }
+
+    fn trigger_develop_jump_step(&mut self, target_step: i64) {
+        if let Some(path) = self.develop_state.active_path().map(Path::to_path_buf) {
+            self.enqueue_develop_persist(path, DevelopPersistOpKind::JumpStep(target_step));
+        }
+    }
+
     fn paint_workspace_canvas(&mut self, sender: &ComponentSender<Self>) -> Result<()> {
         let size = self.workspace_canvas.size()?;
         self.grid_last_viewport = size;
+
+        if self.directory_view_mode == DirectoryViewMode::Develop {
+            self.grid_scrollbar.set_visible(false)?;
+            let active_path = self.develop_state.active_path();
+            let active_preview = self
+                .develop_active_preview
+                .as_ref()
+                .filter(|(p, _, _)| active_path == Some(p.as_path()))
+                .map(|(_, _, prev)| prev.as_ref());
+            let baseline_preview = self
+                .develop_baseline_preview
+                .as_ref()
+                .filter(|(p, _)| active_path == Some(p.as_path()))
+                .map(|(_, prev)| prev.as_ref());
+            let mut params = DevelopWorkspacePaintParams {
+                state: &self.develop_state,
+                active_preview,
+                baseline_preview,
+                preview_error: self.develop_preview_error.as_deref(),
+                strip_cache: &self.thumbnails,
+                recipes: self.recipes.as_ref(),
+                image_cache: &mut self.canvas_image_cache,
+                palette: self.palette,
+                scale_factor: self.scale_factor,
+            };
+            let (layout, device_lost) = {
+                let mut ctx = self.workspace_canvas.context()?;
+                paint_develop_workspace(&mut ctx, size, &mut params)?
+            };
+            self.develop_workspace_layout = layout;
+            if device_lost {
+                self.canvas_image_cache.clear();
+                sender.post(AppMessage::Redraw);
+            }
+            self.schedule_develop_baseline_and_strip();
+            return Ok(());
+        }
 
         if self.is_grid_dir_view() {
             let images = self.visible_grid_images();
@@ -8566,7 +9748,11 @@ impl Component for AppWindow {
                 text: "Stories",
                 checked: false,
             },
-            mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people, mode_stories]),
+            mode_develop: ToggleButton = (&window) => {
+                text: "Develop",
+                checked: false,
+            },
+            mode_switcher: RadioGroup<ToggleButton> = ([mode_grid, mode_map, mode_people, mode_stories, mode_develop]),
             sel_new_btn: Button = (&window) => {
                 text: "+",
                 visible: true,
@@ -8954,6 +10140,10 @@ impl Component for AppWindow {
             develop_inspector_canvas: Canvas = (splitter.second()) => {
                 visible: false,
             },
+            develop_num_edit: Edit = (splitter.second()) => {
+                text: "",
+                visible: false,
+            },
 
             // Activity popup canvas created BEFORE its header controls so Qt
             // Z-order stacks the native header label and buttons cleanly on top.
@@ -9097,7 +10287,8 @@ impl Component for AppWindow {
         let _ = mode_switcher[0].set_style(ButtonStyle::SegmentLeft);
         let _ = mode_switcher[1].set_style(ButtonStyle::SegmentMiddle);
         let _ = mode_switcher[2].set_style(ButtonStyle::SegmentMiddle);
-        let _ = mode_switcher[3].set_style(ButtonStyle::SegmentRight);
+        let _ = mode_switcher[3].set_style(ButtonStyle::SegmentMiddle);
+        let _ = mode_switcher[4].set_style(ButtonStyle::SegmentRight);
         for mode in StudioViewMode::ALL {
             let _ = story_view_combo.push(mode.label());
         }
@@ -9353,6 +10544,24 @@ impl Component for AppWindow {
             stories_index: StoriesIndexState::default(),
             story_studio: None,
             stories_canvas: StoriesCanvasState::default(),
+            develop_state: DevelopModeState::default(),
+            develop_workspace_layout: DevelopWorkspaceLayout::default(),
+            develop_panel_layout: DevelopPanelLayout::default(),
+            develop_baseline_preview: None,
+            develop_active_preview: None,
+            develop_preview_error: None,
+            develop_render_cancel: None,
+            develop_auto_cancel: None,
+            develop_editing_param: None,
+            develop_num_edit_snapshot: None,
+            develop_last_label_click: None,
+            develop_crop_drag_last: None,
+            develop_curve_dragging: false,
+            develop_mouse_comparing: false,
+            develop_persist_seq: 0,
+            develop_last_persisted_seq_by_path: HashMap::new(),
+            develop_persist_in_flight: false,
+            develop_persist_queue: VecDeque::new(),
             story_layout_popover_state: StoryLayoutPopoverState::default(),
             story_picker: StoryPickerCanvasState::default(),
             story_picker_dirs: Vec::new(),
@@ -9550,6 +10759,7 @@ impl Component for AppWindow {
             workspace_canvas,
             grid_scrollbar,
             develop_inspector_canvas,
+            develop_num_edit,
             splitter,
             activity_title_label,
             activity_pause_btn,
@@ -9571,15 +10781,30 @@ impl Component for AppWindow {
         app.rebuild_tree()?;
         app.request_directory_load(root_node);
 
+        // Prepare/migrate any existing owned catalog before spawning read-only
+        // catalog loaders so pre-v10 catalogs upgrade cleanly instead of failing
+        // schema validation.
+        let startup_catalog_error = catalog::prepare_existing_catalog(&app.settings.root)
+            .err()
+            .map(|err| {
+                let msg = format!(
+                    "Catalog migration failed for {}: {err:#}",
+                    app.settings.root.display()
+                );
+                rekesz::trace::slow_event(&msg);
+                msg
+            });
+
         // Load catalog metadata asynchronously without blocking UI startup.
         let hidden_root = app.settings.root.clone();
         spawn_blocking_msg(app.async_bridge.sender(), move || {
-            let hidden = catalog::load_hidden_subtrees(&hidden_root).unwrap_or_default();
+            let hidden =
+                catalog::load_hidden_subtrees(&hidden_root).map_err(|err| format!("{err:#}"));
             AppMessage::HiddenSubtreesLoaded(hidden)
         });
         let recipes_root = app.settings.root.clone();
         spawn_blocking_msg(app.async_bridge.sender(), move || {
-            let recipes = catalog::load_recipes(&recipes_root).unwrap_or_default();
+            let recipes = catalog::load_recipes(&recipes_root).map_err(|err| format!("{err:#}"));
             AppMessage::RecipesLoaded(recipes)
         });
         let selections_root = app.settings.root.clone();
@@ -9592,8 +10817,8 @@ impl Component for AppWindow {
                 TaskPriority::Visible,
                 selections_cancel.as_ref(),
             );
-            let selections =
-                catalog::selections::load_album_selections(&selections_root).unwrap_or_default();
+            let selections = catalog::selections::load_album_selections(&selections_root)
+                .map_err(|err| format!("{err:#}"));
             AppMessage::SelectionsLoaded {
                 root: selections_root,
                 seq: selections_seq,
@@ -9606,6 +10831,9 @@ impl Component for AppWindow {
         });
 
         app.update_header()?;
+        if let Some(msg) = startup_catalog_error {
+            let _ = app.status_label.set_text(msg);
+        }
         #[cfg(feature = "screenshot-tour")]
         if let Some(runner) = &app.tour_runner {
             let delay = if runner.capture_dir.is_some() {
@@ -9936,7 +11164,17 @@ impl Component for AppWindow {
                 self.grid_scrollbar => {
                     ScrollBarEvent::Change => AppMessage::GridScrollBarChanged,
                 },
-                self.develop_inspector_canvas => {},
+                self.develop_inspector_canvas => {
+                    CanvasEvent::MouseDown(ev) => AppMessage::DevelopPanelMouseDown(ev),
+                    CanvasEvent::MouseMove(ev) => AppMessage::DevelopPanelMouseMove(ev),
+                    CanvasEvent::MouseUp(_) => AppMessage::DevelopPanelMouseUp,
+                    CanvasEvent::FocusOut => AppMessage::DevelopPanelMouseUp,
+                    CanvasEvent::MouseWheel(ev) => AppMessage::DevelopPanelMouseWheel(ev),
+                    CanvasEvent::KeyDown(ev) => AppMessage::DevelopPanelKeyDown(ev),
+                },
+                self.develop_num_edit => {
+                    EditEvent::Change => AppMessage::DevelopNumEditChanged,
+                },
                 self.activity_title_label => {},
                 self.activity_pause_btn => {
                     ToggleButtonEvent::Click => AppMessage::ActivityPauseToggled,
@@ -10151,6 +11389,7 @@ impl Component for AppWindow {
             self.import_sort_combo
         );
         let d: Result<bool> = update_children!(
+            self.develop_num_edit,
             self.import_dest_heading,
             self.import_dest_status,
             self.import_dest_btn,
@@ -10299,12 +11538,14 @@ impl Component for AppWindow {
                 }
                 RekeszMenuEvent::ToggleDevelopInspector => {
                     self.show_develop_inspector = !self.show_develop_inspector;
+                    let in_develop = self.directory_view_mode == DirectoryViewMode::Develop;
                     let allow_inspector = !matches!(
                         self.directory_view_mode,
                         DirectoryViewMode::Import | DirectoryViewMode::Stories
                     );
-                    self.develop_inspector_canvas
-                        .set_visible(self.show_develop_inspector && allow_inspector)?;
+                    self.develop_inspector_canvas.set_visible(
+                        in_develop || (self.show_develop_inspector && allow_inspector),
+                    )?;
                     self.menu_bar
                         .emit(RekeszMenuMessage::SetDevelopInspectorChecked(
                             self.show_develop_inspector,
@@ -10333,6 +11574,15 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::ViewerToggleZoom => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    if self.develop_state.tool == DevelopTool::Crop {
+                        return Ok(false);
+                    }
+                    self.develop_state.toggle_zoom();
+                    self.schedule_develop_baseline_and_strip();
+                    self.update_header()?;
+                    return Ok(true);
+                }
                 let changed = self.toggle_viewer_zoom()?;
                 if changed {
                     self.update_header()?;
@@ -10526,10 +11776,17 @@ impl Component for AppWindow {
                     1 => DirectoryViewMode::Map,
                     2 => DirectoryViewMode::People,
                     3 => DirectoryViewMode::Stories,
+                    4 => DirectoryViewMode::Develop,
                     _ => DirectoryViewMode::Grid,
                 };
                 if next_mode == self.directory_view_mode {
                     return Ok(false);
+                }
+                if self.directory_view_mode == DirectoryViewMode::Develop
+                    && next_mode != DirectoryViewMode::Develop
+                {
+                    let _ = self.commit_develop_num_edit()?;
+                    self.exit_develop_mode();
                 }
                 if self.directory_view_mode == DirectoryViewMode::Stories
                     && next_mode != DirectoryViewMode::Stories
@@ -10544,6 +11801,10 @@ impl Component for AppWindow {
                     self.story_create_in_flight = false;
                     self.scheduler.clear_scope(STORY_PICKER_SCOPE);
                     self.scheduler.clear_scope(STORY_STRIP_SCOPE);
+                }
+                if next_mode == DirectoryViewMode::Develop {
+                    self.enter_develop_mode(None)?;
+                    return Ok(true);
                 }
                 self.directory_view_mode = next_mode;
                 if matches!(self.main_view, MainView::Image(_)) {
@@ -10789,6 +12050,14 @@ impl Component for AppWindow {
                     .and_then(|id| self.tree_lookup.borrow().tree_to_node.get(&id).copied())
                     .filter(|n| *n != HIDDEN_NODE);
                 if let Some(node) = node {
+                    if self.directory_view_mode == DirectoryViewMode::Develop {
+                        let _ = self.commit_develop_num_edit()?;
+                        self.exit_develop_mode();
+                        self.directory_view_mode = DirectoryViewMode::Grid;
+                        self.sync_people_chrome()?;
+                        self.sync_import_chrome()?;
+                        self.sync_stories_chrome()?;
+                    }
                     self.pending_target = None;
                     self.selected = node;
                     let path = self.model.node(node).path.to_path_buf();
@@ -11641,6 +12910,52 @@ impl Component for AppWindow {
                     return Ok(false);
                 }
 
+                // Develop Mode canvas interactions (bottom filmstrip, crop handles, 1:1 pan, hold-to-compare)
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    let _ = self.commit_develop_num_edit()?;
+                    if let Some(strip_idx) = self.develop_workspace_layout.hit_strip(ev.pos) {
+                        if self.develop_state.select_index(strip_idx).is_some() {
+                            self.load_active_develop_photo();
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
+                    if rect_contains(self.develop_workspace_layout.photo_viewport, ev.pos) {
+                        if self.develop_state.tool == DevelopTool::Crop {
+                            if let Some(handle) =
+                                self.develop_workspace_layout.hit_crop_handle(ev.pos)
+                            {
+                                self.develop_state.active_crop_handle = Some(handle);
+                                self.develop_crop_drag_last = Some(ev.pos);
+                                let _ = self.workspace_canvas.set_mouse_capture(true);
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                        if ev.click_count >= 2 {
+                            self.develop_state.comparing_original = false;
+                            self.develop_state.toggle_zoom();
+                            self.schedule_develop_baseline_and_strip();
+                            self.update_header()?;
+                            return Ok(true);
+                        }
+                        if self.develop_state.zoom == ZoomLevel::ActualSize {
+                            self.develop_state.pan_drag_last =
+                                Some((ev.pos.x as f32, ev.pos.y as f32));
+                            let _ = self.workspace_canvas.set_mouse_capture(true);
+                            let _ = self.workspace_canvas.set_cursor(CursorShape::ClosedHand);
+                            return Ok(false);
+                        }
+                        // Fit mode: hold primary mouse button to show original undeveloped image
+                        self.develop_mouse_comparing = true;
+                        self.develop_state.comparing_original = true;
+                        let _ = self.workspace_canvas.set_mouse_capture(true);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+
                 // Single-image viewer interaction
                 if self.directory_view_mode == DirectoryViewMode::Grid
                     && let MainView::Image(state) = &self.main_view
@@ -11988,6 +13303,69 @@ impl Component for AppWindow {
                 Ok(true)
             }
             AppMessage::CanvasMouseMove(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    if let Some(handle) = self.develop_state.active_crop_handle
+                        && let Some(prev) = self.develop_crop_drag_last.replace(ev.pos)
+                        && let Some(img_rect) = self.develop_workspace_layout.image_rect
+                        && img_rect.size.width > 1.0
+                        && img_rect.size.height > 1.0
+                    {
+                        let dx = ((ev.pos.x - prev.x) / img_rect.size.width) as f32;
+                        let dy = ((ev.pos.y - prev.y) / img_rect.size.height) as f32;
+                        let (w, h, _) = self.develop_image_geom().unwrap_or((1000, 1000, None));
+                        let ratio = self.develop_state.crop_aspect.ratio(w as f32, h as f32);
+                        self.develop_state
+                            .crop_draft
+                            .apply_drag(handle, dx, dy, ratio, w as f32, h as f32);
+                        return Ok(true);
+                    }
+                    if let Some((px, py)) = self.develop_state.pan_drag_last
+                        && self.develop_state.zoom == ZoomLevel::ActualSize
+                    {
+                        let dx = ev.pos.x as f32 - px;
+                        let dy = ev.pos.y as f32 - py;
+                        self.develop_state.pan_drag_last = Some((ev.pos.x as f32, ev.pos.y as f32));
+                        let uncropped = self.develop_state.comparing_original
+                            || self.develop_state.tool == DevelopTool::Crop;
+                        let preview_ref = if uncropped {
+                            self.develop_baseline_preview
+                                .as_ref()
+                                .map(|(_, p)| p.as_ref())
+                                .or_else(|| {
+                                    self.develop_active_preview
+                                        .as_ref()
+                                        .map(|(_, _, p)| p.as_ref())
+                                })
+                        } else {
+                            self.develop_active_preview
+                                .as_ref()
+                                .map(|(_, _, p)| p.as_ref())
+                                .or_else(|| {
+                                    self.develop_baseline_preview
+                                        .as_ref()
+                                        .map(|(_, p)| p.as_ref())
+                                })
+                        };
+                        if let Some(prev) = preview_ref {
+                            let (ow, oh) = actual_size_dimensions(
+                                prev,
+                                &self.develop_state.draft_recipe,
+                                uncropped,
+                            );
+                            let sf = self.scale_factor.max(1.0) as f32;
+                            let lw = (ow as f32 / sf).round() as u32;
+                            let lh = (oh as f32 / sf).round() as u32;
+                            let vp = self.develop_workspace_layout.photo_viewport.size;
+                            self.develop_state.pan = ImageViewState::clamped_pan(
+                                (self.develop_state.pan.0 + dx, self.develop_state.pan.1 + dy),
+                                (lw, lh),
+                                (vp.width as f32, vp.height as f32),
+                            );
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 if let Some((start_pos, start_pan, moved)) = self.viewer_pan_drag {
                     let dx = (ev.pos.x - start_pos.x) as f32;
                     let dy = (ev.pos.y - start_pos.y) as f32;
@@ -12114,6 +13492,28 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasMouseUp(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    if ev.button != MouseButton::Left {
+                        return Ok(false);
+                    }
+                    let mut changed = false;
+                    if self.develop_state.active_crop_handle.take().is_some() {
+                        self.develop_crop_drag_last = None;
+                        let _ = self.workspace_canvas.set_mouse_capture(false);
+                        changed = true;
+                    }
+                    if self.develop_state.pan_drag_last.take().is_some() {
+                        let _ = self.workspace_canvas.set_mouse_capture(false);
+                        let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+                    }
+                    if self.develop_mouse_comparing {
+                        self.develop_mouse_comparing = false;
+                        self.develop_state.comparing_original = false;
+                        let _ = self.workspace_canvas.set_mouse_capture(false);
+                        changed = true;
+                    }
+                    return Ok(changed);
+                }
                 if self.directory_view_mode == DirectoryViewMode::Stories
                     && ev.button == MouseButton::Left
                     && let Some(drag) = self.stories_canvas.drag.take()
@@ -12279,6 +13679,14 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasMouseLeave => {
+                if self.directory_view_mode == DirectoryViewMode::Develop
+                    && self.develop_mouse_comparing
+                {
+                    self.develop_mouse_comparing = false;
+                    self.develop_state.comparing_original = false;
+                    let _ = self.workspace_canvas.set_mouse_capture(false);
+                    return Ok(true);
+                }
                 if self
                     .grid_hold_press
                     .as_ref()
@@ -12296,12 +13704,50 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasFocusOut => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    let mut changed = false;
+                    if self.develop_state.active_crop_handle.take().is_some() {
+                        self.develop_crop_drag_last = None;
+                        changed = true;
+                    }
+                    if self.develop_state.pan_drag_last.take().is_some() {
+                        let _ = self.workspace_canvas.set_cursor(CursorShape::Default);
+                    }
+                    if self.develop_mouse_comparing {
+                        self.develop_mouse_comparing = false;
+                        self.develop_state.comparing_original = false;
+                        changed = true;
+                    }
+                    let _ = self.workspace_canvas.set_mouse_capture(false);
+                    return Ok(changed);
+                }
                 if self.cancel_grid_hold_preview() {
                     self.repaint_workspace_overlay(sender)?;
                 }
                 Ok(false)
             }
             AppMessage::CanvasMouseWheel(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    let delta = if ev.delta.x.abs() > ev.delta.y.abs() {
+                        -ev.delta.x
+                    } else {
+                        -ev.delta.y
+                    };
+                    if rect_contains(self.develop_workspace_layout.strip_rect, ev.pos) {
+                        let max_scroll = (self.develop_workspace_layout.strip_content_width
+                            - self.develop_workspace_layout.strip_rect.size.width)
+                            .max(0.0);
+                        let next = (f64::from(self.develop_state.strip_scroll_x)
+                            + delta * SCROLL_WHEEL_STEP)
+                            .clamp(0.0, max_scroll) as f32;
+                        if (next - self.develop_state.strip_scroll_x).abs() > 0.5 {
+                            self.develop_state.strip_scroll_x = next;
+                            self.schedule_develop_baseline_and_strip();
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
                 if self.directory_view_mode == DirectoryViewMode::Stories {
                     let delta_px = match ev.mode {
                         WheelDeltaMode::Pixels => -ev.delta.y * GRID_WHEEL_PIXEL_SCALE,
@@ -12476,6 +13922,18 @@ impl Component for AppWindow {
                 Ok(false)
             }
             AppMessage::CanvasKeyDown(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    return self.handle_develop_key_down(ev);
+                }
+                if ev.code == KeyCode::Char('D')
+                    && ev.modifiers.is_empty()
+                    && self.directory_view_mode == DirectoryViewMode::Grid
+                    && matches!(self.main_view, MainView::Dir(_, _))
+                    && !self.visible_grid_images().is_empty()
+                {
+                    self.enter_develop_mode(None)?;
+                    return Ok(true);
+                }
                 if ev.code == KeyCode::Char('I')
                     && ev.modifiers.is_empty()
                     && !matches!(
@@ -13320,8 +14778,20 @@ impl Component for AppWindow {
                 }
                 Ok(true)
             }
-            AppMessage::RecipesLoaded(recipes) => {
+            AppMessage::RecipesLoaded(result) => {
+                let recipes = match result {
+                    Ok(recipes) => recipes,
+                    Err(err) => {
+                        let msg = format!("Could not load develop recipes: {err}");
+                        rekesz::trace::slow_event(&msg);
+                        let _ = self.status_label.set_text(msg);
+                        return Ok(false);
+                    }
+                };
                 self.recipes = Some(recipes);
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    self.load_active_develop_photo();
+                }
                 if let (Some(studio), Some(server)) =
                     (&self.story_studio, &self.story_preview_server)
                 {
@@ -13347,6 +14817,15 @@ impl Component for AppWindow {
                 if root != self.settings.root || seq != self.selections_load_seq {
                     return Ok(false);
                 }
+                let selections = match selections {
+                    Ok(selections) => selections,
+                    Err(err) => {
+                        let msg = format!("Could not load album selections: {err}");
+                        rekesz::trace::slow_event(&msg);
+                        let _ = self.status_label.set_text(msg);
+                        return Ok(false);
+                    }
+                };
                 self.selections_loaded = true;
                 self.selections_by_dir = selections;
                 self.maybe_request_selection_members();
@@ -13358,7 +14837,16 @@ impl Component for AppWindow {
                 }
                 Ok(true)
             }
-            AppMessage::HiddenSubtreesLoaded(hidden) => {
+            AppMessage::HiddenSubtreesLoaded(result) => {
+                let hidden = match result {
+                    Ok(hidden) => hidden,
+                    Err(err) => {
+                        let msg = format!("Could not load hidden folders: {err}");
+                        rekesz::trace::slow_event(&msg);
+                        let _ = self.status_label.set_text(msg);
+                        return Ok(false);
+                    }
+                };
                 if hidden != self.hidden_subtrees {
                     self.hidden_subtrees = hidden;
                     self.rebuild_tree()?;
@@ -13397,6 +14885,24 @@ impl Component for AppWindow {
             } => {
                 match completion {
                     JobCompletion::Finished(state) => {
+                        if self.directory_view_mode == DirectoryViewMode::Develop
+                            && self.develop_state.active_path() == Some(path.as_path())
+                            && identity == RenderIdentity::default()
+                            && variant == self.develop_baseline_variant()
+                        {
+                            match &state {
+                                PreviewState::Loaded(preview) => {
+                                    self.develop_baseline_preview =
+                                        Some((path.clone(), Arc::clone(preview)));
+                                    self.develop_preview_error = None;
+                                    self.schedule_develop_live_render();
+                                }
+                                PreviewState::Error(err) => {
+                                    self.develop_preview_error = Some(err.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
                         self.previews
                             .finish_for(&path, identity, variant, request, state);
                     }
@@ -15676,6 +17182,294 @@ impl Component for AppWindow {
                 }
                 Ok(true)
             }
+            AppMessage::DevelopPanelMouseDown(ev) => {
+                if self.directory_view_mode != DirectoryViewMode::Develop
+                    || ev.button != MouseButton::Left
+                {
+                    return Ok(false);
+                }
+                // 1. Check buttons (Auto, Crop, Undo, Redo, Reset, sections, history, etc.)
+                if let Some(action) = self.develop_panel_layout.hit_button(ev.pos) {
+                    if action == DevelopPanelAction::DiscardHistory {
+                        return self.confirm_and_discard_develop_history().await;
+                    }
+                    return self.handle_develop_panel_action(action);
+                }
+                // 2. Check numeric readout click -> open inline Edit box
+                if let Some(row) = self.develop_panel_layout.hit_slider_value(ev.pos).cloned() {
+                    if self.develop_editing_param != Some(row.param) {
+                        let _ = self.commit_develop_num_edit()?;
+                        self.open_develop_num_edit(row.param)?;
+                    }
+                    return Ok(true);
+                }
+                let _ = self.commit_develop_num_edit()?;
+                // 3. Double-click slider label -> reset single parameter to default
+                if let Some(row) = self.develop_panel_layout.hit_slider_label(ev.pos).cloned() {
+                    let now = Instant::now();
+                    let is_double = ev.click_count >= 2
+                        || self.develop_last_label_click.is_some_and(|(p, t)| {
+                            p == row.param && now.duration_since(t) < Duration::from_millis(400)
+                        });
+                    self.develop_last_label_click = Some((row.param, now));
+                    if is_double {
+                        let spec = row.param.spec(&self.develop_state.draft_recipe);
+                        let geom = self.develop_image_geom();
+                        let orient = self.develop_orientation_applied();
+                        row.param
+                            .set(&mut self.develop_state.draft_recipe, spec.default, geom);
+                        self.sync_crop_draft_after_param(row.param);
+                        let lbl = row.param.history_label_with_orientation(
+                            &self.develop_state.draft_recipe,
+                            orient,
+                        );
+                        self.schedule_develop_live_render();
+                        self.commit_develop_step(lbl);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                // 4. Slider track click/drag -> live interactive preview
+                if let Some(row) = self.develop_panel_layout.hit_slider_track(ev.pos).cloned() {
+                    let val = slider_value_from_x(&row, ev.pos.x, &self.develop_state.draft_recipe);
+                    let geom = self.develop_image_geom();
+                    row.param
+                        .set(&mut self.develop_state.draft_recipe, val, geom);
+                    self.sync_crop_draft_after_param(row.param);
+                    self.develop_state.dragging_param = Some(row.param);
+                    let _ = self.develop_inspector_canvas.set_mouse_capture(true);
+                    self.schedule_develop_live_render();
+                    return Ok(true);
+                }
+                // 5. Tone curve graph click/drag (must be below fixed header)
+                if ev.pos.y >= self.develop_panel_layout.header_height
+                    && let Some(rect) = self.develop_panel_layout.curve_graph_rect
+                    && rect_contains(rect, ev.pos)
+                {
+                    let nx = ((ev.pos.x - rect.origin.x) / rect.size.width.max(1.0)) as f32;
+                    let ny = (1.0 - (ev.pos.y - rect.origin.y) / rect.size.height.max(1.0)) as f32;
+                    self.develop_state.upsert_tone_curve_point(nx, ny);
+                    self.develop_curve_dragging = true;
+                    let _ = self.develop_inspector_canvas.set_mouse_capture(true);
+                    self.schedule_develop_live_render();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopPanelMouseMove(ev) => {
+                if self.directory_view_mode != DirectoryViewMode::Develop {
+                    return Ok(false);
+                }
+                if let Some(param) = self.develop_state.dragging_param
+                    && let Some(row) = self.develop_panel_layout.slider_row(param).cloned()
+                {
+                    let val = slider_value_from_x(&row, ev.pos.x, &self.develop_state.draft_recipe);
+                    let geom = self.develop_image_geom();
+                    param.set(&mut self.develop_state.draft_recipe, val, geom);
+                    self.sync_crop_draft_after_param(param);
+                    self.schedule_develop_live_render();
+                    return Ok(true);
+                }
+                if self.develop_curve_dragging
+                    && let Some(rect) = self.develop_panel_layout.curve_graph_rect
+                {
+                    let nx = ((ev.pos.x - rect.origin.x) / rect.size.width.max(1.0)) as f32;
+                    let ny = (1.0 - (ev.pos.y - rect.origin.y) / rect.size.height.max(1.0)) as f32;
+                    self.develop_state.upsert_tone_curve_point(nx, ny);
+                    self.schedule_develop_live_render();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopPanelMouseUp => {
+                if self.directory_view_mode != DirectoryViewMode::Develop {
+                    return Ok(false);
+                }
+                if let Some(param) = self.develop_state.dragging_param.take() {
+                    let _ = self.develop_inspector_canvas.set_mouse_capture(false);
+                    let orient = self.develop_orientation_applied();
+                    let label = param
+                        .history_label_with_orientation(&self.develop_state.draft_recipe, orient);
+                    self.commit_develop_step(label);
+                    return Ok(true);
+                }
+                if self.develop_curve_dragging {
+                    self.develop_curve_dragging = false;
+                    let _ = self.develop_inspector_canvas.set_mouse_capture(false);
+                    self.commit_develop_step("Tone Curve".to_owned());
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopPanelMouseWheel(ev) => {
+                if self.directory_view_mode != DirectoryViewMode::Develop {
+                    return Ok(false);
+                }
+                let insp_h = self
+                    .develop_inspector_canvas
+                    .size()
+                    .map(|s| s.height)
+                    .unwrap_or(400.0);
+                let body_h = (insp_h - 74.0).max(1.0);
+                let max_scroll = (self.develop_panel_layout.total_height - body_h).max(0.0);
+                let next = (f64::from(self.develop_state.panel_scroll_y)
+                    - ev.delta.y * SCROLL_WHEEL_STEP)
+                    .clamp(0.0, max_scroll) as f32;
+                if (next - self.develop_state.panel_scroll_y).abs() > 0.5 {
+                    self.develop_state.panel_scroll_y = next;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopPanelKeyDown(ev) => {
+                if self.directory_view_mode == DirectoryViewMode::Develop {
+                    return self.handle_develop_key_down(ev);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopNumEditChanged => {
+                if let Some(param) = self.develop_editing_param {
+                    let text = self.develop_num_edit.text().unwrap_or_default();
+                    if let Some(parsed) = param.parse_input(&self.develop_state.draft_recipe, &text)
+                    {
+                        let geom = self.develop_image_geom();
+                        param.set(&mut self.develop_state.draft_recipe, parsed, geom);
+                        self.sync_crop_draft_after_param(param);
+                        self.schedule_develop_live_render();
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopHistoryLoaded { path, result } => {
+                if self.directory_view_mode == DirectoryViewMode::Develop
+                    && self.develop_state.active_path() == Some(path.as_path())
+                {
+                    match result {
+                        Ok(history) => {
+                            self.develop_state.history = history;
+                        }
+                        Err(err) => {
+                            self.develop_state.status_hint = Some(err);
+                        }
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopLiveRendered {
+                path,
+                generation,
+                result,
+            } => {
+                if self.directory_view_mode != DirectoryViewMode::Develop
+                    || self.develop_state.active_path() != Some(path.as_path())
+                    || generation != self.develop_state.preview_generation
+                {
+                    return Ok(false);
+                }
+                match result {
+                    Ok(preview) => {
+                        self.develop_active_preview = Some((path, generation, preview));
+                        self.develop_preview_error = None;
+                        Ok(true)
+                    }
+                    Err(err) if err == "cancelled" || err.contains("cancelled") => Ok(false),
+                    Err(err) => {
+                        self.develop_preview_error = Some(err);
+                        Ok(true)
+                    }
+                }
+            }
+            AppMessage::DevelopStepPersisted {
+                seq,
+                path,
+                entry,
+                history,
+                error,
+            } => {
+                self.develop_persist_in_flight = false;
+                self.pump_develop_persist_queue();
+                if let Some(err) = error {
+                    if self.directory_view_mode == DirectoryViewMode::Develop
+                        && self.develop_state.active_path() == Some(path.as_path())
+                    {
+                        self.develop_state.status_hint = Some(err);
+                    }
+                    return Ok(true);
+                }
+                let Some(history) = history else {
+                    return Ok(false);
+                };
+                let prev_seq = self
+                    .develop_last_persisted_seq_by_path
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(0);
+                if seq < prev_seq {
+                    return Ok(false);
+                }
+                self.develop_last_persisted_seq_by_path
+                    .insert(path.clone(), seq);
+                let map = self.recipes.get_or_insert_with(HashMap::new);
+                if let Some(e) = &entry {
+                    map.insert(path.clone(), e.clone());
+                } else {
+                    map.remove(&path);
+                }
+                if self.directory_view_mode == DirectoryViewMode::Develop
+                    && self.develop_state.active_path() == Some(path.as_path())
+                {
+                    self.develop_state.history = history;
+                    let mid_interaction = self.develop_state.dragging_param.is_some()
+                        || self.develop_curve_dragging
+                        || self.develop_editing_param.is_some();
+                    if seq == self.develop_persist_seq && !mid_interaction {
+                        self.develop_state.draft_recipe =
+                            entry.as_ref().map(|e| e.recipe.clone()).unwrap_or_default();
+                        self.schedule_develop_live_render();
+                    }
+                    self.schedule_develop_baseline_and_strip();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            AppMessage::DevelopAutoFinished {
+                path,
+                generation,
+                label,
+                next_recipe,
+                status_hint,
+            } => {
+                if self.directory_view_mode != DirectoryViewMode::Develop
+                    || self.develop_state.active_path() != Some(path.as_path())
+                    || generation != self.develop_state.preview_generation
+                {
+                    return Ok(false);
+                }
+                if !status_hint.is_empty() {
+                    self.develop_state.status_hint = Some(status_hint);
+                }
+                if let Some(recipe) = next_recipe {
+                    self.develop_editing_param = None;
+                    self.develop_num_edit_snapshot = None;
+                    let _ = self.develop_num_edit.set_visible(false);
+                    self.develop_state.draft_recipe = recipe;
+                    if self.develop_state.tool == DevelopTool::Crop
+                        && let Some((w, h, orient)) = self.develop_image_geom()
+                    {
+                        self.develop_state.crop_draft = DisplayCropDraft::from_stored_crop(
+                            self.develop_state.draft_recipe.crop,
+                            w,
+                            h,
+                            orient,
+                        );
+                    }
+                    self.schedule_develop_live_render();
+                    self.commit_develop_step(label.to_owned());
+                }
+                Ok(true)
+            }
             AppMessage::StoryLayoutPopKeyDown(ev) => {
                 if ev.code == KeyCode::Esc {
                     self.hide_story_layout_popover(true);
@@ -17455,6 +19249,15 @@ impl Component for AppWindow {
                     .finish();
             }
 
+            if self.viewer_zoom_btn.is_visible()? {
+                right_actions
+                    .push(&mut self.viewer_zoom_btn)
+                    .width(76.0)
+                    .height(24.0)
+                    .valign(VAlign::Center)
+                    .margin(ui::margin_ltrb(0.0, 0.0, 8.0, 0.0))
+                    .finish();
+            }
             right_actions
                 .push(&mut mode_row)
                 .valign(VAlign::Center)
@@ -17618,17 +19421,22 @@ impl Component for AppWindow {
         ))?;
 
         let in_stories = self.directory_view_mode == DirectoryViewMode::Stories;
+        let in_develop = self.directory_view_mode == DirectoryViewMode::Develop;
         let in_story_studio = in_stories && self.story_studio.is_some();
 
         // C4 invariant: Develop Inspector lives strictly inside `splitter.second()`
         // below the full-width HeaderBar, and never appears in Import or Stories mode.
-        let inspector_w =
-            if !in_import && !in_stories && self.show_develop_inspector && right_size.width > 420.0
-            {
-                DEVELOP_INSPECTOR_WIDTH
-            } else {
-                0.0
-            };
+        let inspector_w = if in_develop && right_size.width > 460.0 {
+            f64::from(DEVELOP_PANEL_WIDTH)
+        } else if !in_import
+            && !in_stories
+            && self.show_develop_inspector
+            && right_size.width > 420.0
+        {
+            DEVELOP_INSPECTOR_WIDTH
+        } else {
+            0.0
+        };
         let import_inspector_w = if in_import && right_size.width > 520.0 {
             IMPORT_INSPECTOR_WIDTH
         } else {
@@ -18301,26 +20109,69 @@ impl Component for AppWindow {
         }
 
         if inspector_w > 0.0 {
+            self.develop_inspector_canvas.set_visible(true)?;
             self.develop_inspector_canvas
                 .set_loc(Point::new(main_w, 0.0))?;
             self.develop_inspector_canvas
                 .set_size(Size::new(inspector_w, right_size.height))?;
-            let active_path = self.active_inspector_path();
-            let active_name = active_path.as_deref().map(path_display_name);
-            let active_recipe = active_path
-                .as_ref()
-                .and_then(|p| self.recipes.as_ref().and_then(|m| m.get(p)))
-                .map(|entry| entry.recipe.clone());
             let insp_size = self.develop_inspector_canvas.size()?;
-            let mut ctx = self.develop_inspector_canvas.context()?;
-            paint_develop_inspector(
-                &mut ctx,
-                insp_size,
-                active_name.as_deref(),
-                active_recipe.as_ref(),
-                self.developed,
-                self.palette,
-            )?;
+            if in_develop {
+                let active_name = self.develop_state.active_path().map(path_display_name);
+                let panel_params = DevelopPanelPaintParams {
+                    state: &self.develop_state,
+                    filename: active_name.as_deref(),
+                    orientation_applied: self.develop_orientation_applied(),
+                    editing_param: self.develop_editing_param,
+                    palette: self.palette,
+                };
+                let layout = {
+                    let mut ctx = self.develop_inspector_canvas.context()?;
+                    paint_develop_panel(&mut ctx, insp_size, &panel_params)?
+                };
+                self.develop_panel_layout = layout;
+                if let Some(edit_param) = self.develop_editing_param {
+                    let header_h = self.develop_panel_layout.header_height;
+                    if let Some(row) = self.develop_panel_layout.slider_row(edit_param)
+                        && row.value_rect.origin.y - 2.0 >= header_h
+                        && row.value_rect.origin.y + row.value_rect.size.height + 2.0
+                            <= insp_size.height
+                    {
+                        self.develop_num_edit.set_visible(true)?;
+                        self.develop_num_edit.set_loc(Point::new(
+                            main_w + row.value_rect.origin.x,
+                            row.value_rect.origin.y - 2.0,
+                        ))?;
+                        self.develop_num_edit.set_size(Size::new(
+                            row.value_rect.size.width + 4.0,
+                            row.value_rect.size.height + 4.0,
+                        ))?;
+                        App::raise_widget(&*self.develop_num_edit);
+                    } else {
+                        self.develop_num_edit.set_visible(false)?;
+                    }
+                } else {
+                    self.develop_num_edit.set_visible(false)?;
+                }
+            } else {
+                let active_path = self.active_inspector_path();
+                let active_name = active_path.as_deref().map(path_display_name);
+                let active_recipe = active_path
+                    .as_ref()
+                    .and_then(|p| self.recipes.as_ref().and_then(|m| m.get(p)))
+                    .map(|entry| entry.recipe.clone());
+                let mut ctx = self.develop_inspector_canvas.context()?;
+                paint_develop_inspector(
+                    &mut ctx,
+                    insp_size,
+                    active_name.as_deref(),
+                    active_recipe.as_ref(),
+                    self.developed,
+                    self.palette,
+                )?;
+            }
+        } else {
+            self.develop_inspector_canvas.set_visible(false)?;
+            self.develop_num_edit.set_visible(false)?;
         }
 
         self.paint_workspace_canvas(sender)?;
@@ -23100,6 +24951,239 @@ mod stub_tests {
             assert!(win.import_state.photos.is_empty());
             assert!(win.import_state.day_groups.is_empty());
 
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn develop_mode_end_to_end_filmstrip_sliders_numeric_undo_reset_and_compare() {
+        use super::*;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let p1 = root.path().join("a_first.png");
+        let p2 = root.path().join("b_second.png");
+        let img = image::RgbaImage::from_pixel(64, 48, image::Rgba([80, 110, 140, 255]));
+        img.save(&p1).unwrap();
+        img.save(&p2).unwrap();
+
+        let key = |code: KeyCode| KeyEvent {
+            code,
+            modifiers: Modifiers::empty(),
+            is_repeat: false,
+        };
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-develop-mode-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut win = Child::<AppWindow>::init(config).await?;
+            let root_node = win.model.root();
+            win.model.invalidate(root_node);
+            let (req, _) = win.model.begin_load(root_node).expect("begin_load root");
+            assert!(win.model.finish_load(
+                root_node,
+                req,
+                Ok(rekesz::discovery::DirectoryScan {
+                    directories: Vec::new(),
+                    images: vec![p1.clone(), p2.clone()],
+                    companions: HashMap::new(),
+                }),
+            ));
+
+            // Enter Develop mode via header mode switcher (index 4)
+            assert!(win.emit(AppMessage::ModeSelected(Some(4))).await?);
+            assert_eq!(win.directory_view_mode, DirectoryViewMode::Develop);
+            assert_eq!(win.develop_state.filmstrip, vec![p1.clone(), p2.clone()]);
+            assert_eq!(win.develop_state.active_index, 0);
+            assert_eq!(win.develop_state.active_path(), Some(p1.as_path()));
+            assert!(win.develop_inspector_canvas.is_visible()?);
+
+            // Step filmstrip forward and back with Left / Right keys
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Right)))
+                    .await?
+            );
+            assert_eq!(win.develop_state.active_index, 1);
+            assert_eq!(win.develop_state.active_path(), Some(p2.as_path()));
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Left)))
+                    .await?
+            );
+            assert_eq!(win.develop_state.active_index, 0);
+
+            // Hold-to-compare Original on photo canvas
+            win.develop_workspace_layout.photo_viewport =
+                Rect::new(Point::zero(), Size::new(800.0, 500.0));
+            win.develop_workspace_layout.strip_rect =
+                Rect::new(Point::new(0.0, 500.0), Size::new(800.0, 96.0));
+            assert!(
+                win.emit(AppMessage::CanvasMouseDown(MouseEvent {
+                    pos: Point::new(200.0, 200.0),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: Modifiers::empty(),
+                }))
+                .await?
+            );
+            assert!(win.develop_state.comparing_original);
+            assert!(
+                win.emit(AppMessage::CanvasMouseUp(MouseEvent {
+                    pos: Point::new(200.0, 200.0),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: Modifiers::empty(),
+                }))
+                .await?
+            );
+            assert!(!win.develop_state.comparing_original);
+
+            // Keyboard `\` toggle persists across MouseLeave
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Char('\\'))))
+                    .await?
+            );
+            assert!(win.develop_state.comparing_original);
+            let _ = win.emit(AppMessage::CanvasMouseLeave).await?;
+            assert!(win.develop_state.comparing_original);
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Char('\\'))))
+                    .await?
+            );
+            assert!(!win.develop_state.comparing_original);
+
+            // Zoom Fit <-> 1:1 toggle
+            assert_eq!(win.develop_state.zoom, ZoomLevel::FitWindow);
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Char('Z'))))
+                    .await?
+            );
+            assert_eq!(win.develop_state.zoom, ZoomLevel::ActualSize);
+            assert!(win.emit(AppMessage::ViewerToggleZoom).await?);
+            assert_eq!(win.develop_state.zoom, ZoomLevel::FitWindow);
+
+            // Numeric edit live-preview + Esc reverts cleanly
+            win.open_develop_num_edit(DevelopParam::Exposure)?;
+            win.develop_num_edit.set_text("1.50")?;
+            assert!(win.emit(AppMessage::DevelopNumEditChanged).await?);
+            assert_eq!(win.develop_state.draft_recipe.exposure_ev, Some(1.5));
+            assert!(
+                win.emit(AppMessage::DevelopPanelKeyDown(key(KeyCode::Esc)))
+                    .await?
+            );
+            assert_eq!(win.develop_state.draft_recipe.exposure_ev, None);
+            assert!(!win.develop_num_edit.is_visible()?);
+
+            // Numeric edit commit records into recipes immediately
+            win.open_develop_num_edit(DevelopParam::Contrast)?;
+            win.develop_num_edit.set_text("25")?;
+            assert!(win.emit(AppMessage::DevelopNumEditChanged).await?);
+            assert!(
+                win.emit(AppMessage::DevelopPanelKeyDown(key(KeyCode::Enter)))
+                    .await?
+            );
+            assert_eq!(win.develop_state.draft_recipe.contrast, Some(25.0));
+            assert_eq!(
+                win.recipes
+                    .as_ref()
+                    .and_then(|m| m.get(&p1))
+                    .and_then(|e| e.recipe.contrast),
+                Some(25.0)
+            );
+
+            // Crop tool toggle with C and cancel with Esc
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Char('C'))))
+                    .await?
+            );
+            assert_eq!(win.develop_state.tool, DevelopTool::Crop);
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Esc)))
+                    .await?
+            );
+            assert_eq!(win.develop_state.tool, DevelopTool::Adjust);
+
+            // Esc in Adjust exits Develop back to Grid
+            assert!(
+                win.emit(AppMessage::CanvasKeyDown(key(KeyCode::Esc)))
+                    .await?
+            );
+            assert_eq!(win.directory_view_mode, DirectoryViewMode::Grid);
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn startup_migrates_existing_v9_catalog_and_loads_lightroom_recipes() {
+        use super::*;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let photo = root.path().join("album/edited.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        let img = image::RgbImage::from_pixel(32, 24, image::Rgb([90, 100, 110]));
+        img.save(&photo).unwrap();
+
+        // Seed a v10 catalog with a recipe, then downgrade its schema to v9 shape
+        let recipe = catalog::DevelopRecipe {
+            exposure_ev: Some(0.75),
+            contrast: Some(15.0),
+            ..Default::default()
+        };
+        let (_, _) =
+            catalog::develop_history::record_develop_step(root.path(), &photo, "Seed", &recipe)
+                .unwrap();
+        let db_path = root
+            .path()
+            .join(catalog::CATALOG_DIR)
+            .join("catalog.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let (asset_id, json, digest): (i64, String, Vec<u8>) = conn
+                .query_row(
+                    "SELECT asset_id, recipe_json, recipe_digest FROM develop_recipes LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE develop_history;
+                 DROP TABLE develop_recipes;
+                 CREATE TABLE develop_recipes(
+                     asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                     recipe_json TEXT NOT NULL,
+                     recipe_digest BLOB NOT NULL,
+                     imported_at TEXT NOT NULL
+                 );
+                 UPDATE catalog_meta SET schema_version=9 WHERE id=1;
+                 PRAGMA user_version=9;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO develop_recipes(asset_id, recipe_json, recipe_digest, imported_at) \
+                 VALUES (?1, ?2, ?3, datetime('now'))",
+                rusqlite::params![asset_id, json, digest],
+            )
+            .unwrap();
+        }
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-v9-migration-startup-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let _win = Child::<AppWindow>::init(config).await?;
+            // Startup must have migrated the catalog to v10 so load_recipes succeeds
+            let loaded = catalog::load_recipes(root.path())?;
+            assert_eq!(loaded.get(&photo).map(|e| &e.recipe), Some(&recipe));
             Ok::<(), anyhow::Error>(())
         })
         .unwrap();

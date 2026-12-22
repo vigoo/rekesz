@@ -26,6 +26,7 @@ pub enum TrackedTaskKind {
     MapClustering,
     StoryBuild,
     EnsureThumbnails,
+    Develop,
 }
 
 impl TrackedTaskKind {
@@ -40,6 +41,7 @@ impl TrackedTaskKind {
             Self::MapClustering => "Map",
             Self::StoryBuild => "Story build",
             Self::EnsureThumbnails => "Thumbnails",
+            Self::Develop => "Develop",
         }
     }
 }

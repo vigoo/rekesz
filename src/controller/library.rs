@@ -78,6 +78,7 @@ pub enum DirectoryViewMode {
     Map,
     People,
     Stories,
+    Develop,
     Import,
 }
 

@@ -10,7 +10,7 @@
 mod cache;
 mod decode;
 mod decoded;
-mod develop;
+pub mod develop;
 mod filters;
 pub mod photographic;
 
