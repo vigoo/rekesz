@@ -774,6 +774,36 @@ fn relocating_cancels_in_flight_metadata_load_and_deduplicates_zombie_destinatio
 }
 
 #[test]
+fn apply_created_in_loaded_parent_inserts_sorted_empty_folder() {
+    let (mut model, trips, _italy, prefix_sibling) = loaded_library();
+    let pictures = PathBuf::from("/pictures");
+    let root = model.root();
+    let archive = model.node_id(&pictures.join("archive")).unwrap();
+
+    // Unloaded parent returns None without mutating it.
+    assert_eq!(
+        model.apply_created_in_loaded_parent(&pictures.join("archive/new_group")),
+        None
+    );
+
+    // Loaded parent inserts the new node in sorted order and marks it loaded & empty.
+    let created = model
+        .apply_created_in_loaded_parent(&pictures.join("middle"))
+        .expect("root is loaded");
+    assert_eq!(
+        model.loaded(root).unwrap().children,
+        vec![archive, created, trips, prefix_sibling]
+    );
+    let loaded_created = model.loaded(created).expect("new folder marked loaded");
+    assert!(loaded_created.children.is_empty());
+    assert!(loaded_created.images.is_empty());
+    assert_eq!(
+        loaded_created.metadata_status,
+        DirectoryMetadataStatus::Complete
+    );
+}
+
+#[test]
 fn concurrent_scans_of_same_directory_do_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("photo.jpg"), b"jpg").unwrap();

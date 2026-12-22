@@ -2,6 +2,7 @@
 //! catalog-bounded destination picking (`winio` M5).
 
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -11,6 +12,7 @@ use winio::prelude::*;
 
 use rekesz::{
     album_move::{self, MoveDestination, MoveProblem},
+    catalog,
     controller::{path_display_name, read_subfolders},
     ui,
 };
@@ -204,6 +206,197 @@ impl Component for AlbumRenameDialog {
 }
 
 // ---------------------------------------------------------------------------
+// NewFolderDialog
+// ---------------------------------------------------------------------------
+
+pub struct NewFolderInit<'a> {
+    pub owner: BorrowedWindow<'a>,
+    pub root: PathBuf,
+    pub parent: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NewFolderResult {
+    Created(PathBuf),
+    Cancelled,
+}
+
+pub struct NewFolderDialog {
+    root: PathBuf,
+    parent: PathBuf,
+    prompt_label: Child<Label>,
+    name_edit: Child<Edit>,
+    error_label: Child<Label>,
+    create_btn: Child<Button>,
+    cancel_btn: Child<Button>,
+    dialog: Child<Dialog>,
+}
+
+#[derive(Debug)]
+pub enum NewFolderMessage {
+    Redraw,
+    NameChanged,
+    Accept,
+    Cancel,
+}
+
+fn format_new_folder_problem(
+    root: &Path,
+    folder_name: &str,
+    parent: &Path,
+    problem: &MoveProblem,
+) -> String {
+    if let MoveProblem::Io(error) = problem {
+        return format!("“{folder_name}” could not be created: {error}.");
+    }
+    format_move_problem(root, folder_name, parent, problem)
+}
+
+impl Component for NewFolderDialog {
+    type Error = anyhow::Error;
+    type Event = NewFolderResult;
+    type Init<'a> = NewFolderInit<'a>;
+    type Message = NewFolderMessage;
+
+    async fn init(init: Self::Init<'_>, _sender: &ComponentSender<Self>) -> Result<Self> {
+        let prompt = if init.parent == init.root {
+            format!("New folder in {}:", album_move::LIBRARY_ROOT_LABEL)
+        } else {
+            format!("New folder in “{}”:", path_display_name(&init.parent))
+        };
+        let dialog_init = DialogInit::new(init.owner).modal(true).resizable(false);
+        init! {
+            dialog: Dialog = (dialog_init) => {
+                text: "New Folder",
+                size: Size::new(420.0, 170.0),
+            },
+            prompt_label: Label = (&dialog) => {
+                text: prompt,
+            },
+            name_edit: Edit = (&dialog) => {
+                text: "",
+                hint: "Folder name…",
+            },
+            error_label: Label = (&dialog) => {
+                text: "",
+                word_wrap: true,
+            },
+            create_btn: Button = (&dialog) => {
+                text: "Create",
+            },
+            cancel_btn: Button = (&dialog) => {
+                text: "Cancel",
+            },
+        }
+        error_label.set_text_color(Some(ui::ThemePalette::current().error_text()))?;
+        dialog.set_default_button(Some(&create_btn))?;
+        dialog.center_on_owner()?;
+        dialog.show()?;
+
+        Ok(Self {
+            root: init.root,
+            parent: init.parent,
+            prompt_label,
+            name_edit,
+            error_label,
+            create_btn,
+            cancel_btn,
+            dialog,
+        })
+    }
+
+    async fn start(&mut self, sender: &ComponentSender<Self>) -> ! {
+        start! {
+            sender,
+            self.dialog => {
+                DialogEvent::Resize => NewFolderMessage::Redraw,
+                DialogEvent::Accept => NewFolderMessage::Accept,
+                DialogEvent::Cancel | DialogEvent::Close => NewFolderMessage::Cancel,
+            },
+            self.prompt_label => {},
+            self.name_edit => {
+                EditEvent::Change => NewFolderMessage::NameChanged,
+            },
+            self.error_label => {},
+            self.create_btn => {
+                ButtonEvent::Click => NewFolderMessage::Accept,
+            },
+            self.cancel_btn => {
+                ButtonEvent::Click => NewFolderMessage::Cancel,
+            },
+        }
+    }
+
+    async fn update_children(&mut self) -> Result<bool> {
+        update_children!(
+            self.dialog,
+            self.prompt_label,
+            self.name_edit,
+            self.error_label,
+            self.create_btn,
+            self.cancel_btn
+        )
+    }
+
+    async fn update(
+        &mut self,
+        message: Self::Message,
+        sender: &ComponentSender<Self>,
+    ) -> Result<bool> {
+        match message {
+            NewFolderMessage::Redraw => Ok(true),
+            NewFolderMessage::NameChanged => {
+                self.error_label.set_text("")?;
+                Ok(true)
+            }
+            NewFolderMessage::Accept => {
+                let candidate = self.name_edit.text()?.trim().to_owned();
+                match album_move::create_folder(&self.root, &self.parent, &candidate) {
+                    Ok(created_path) => {
+                        self.dialog.hide()?;
+                        sender.output(NewFolderResult::Created(created_path));
+                        Ok(false)
+                    }
+                    Err(problem) => {
+                        let msg = format_new_folder_problem(
+                            &self.root,
+                            &candidate,
+                            &self.parent,
+                            &problem,
+                        );
+                        self.error_label.set_text(msg)?;
+                        Ok(true)
+                    }
+                }
+            }
+            NewFolderMessage::Cancel => {
+                self.dialog.hide()?;
+                sender.output(NewFolderResult::Cancelled);
+                Ok(false)
+            }
+        }
+    }
+
+    fn render(&mut self, _sender: &ComponentSender<Self>) -> Result<()> {
+        let csize = self.dialog.client_size()?;
+        let mut buttons = layout! {
+            Grid::from_str("1*,auto,auto", "auto").unwrap(),
+            self.cancel_btn => { column: 1, row: 0, width: 88.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 8.0, 0.0) },
+            self.create_btn => { column: 2, row: 0, width: 88.0, valign: VAlign::Center },
+        };
+        let mut root = layout! {
+            Grid::from_str("1*", "auto,auto,1*,auto").unwrap(),
+            self.prompt_label => { column: 0, row: 0, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 14.0, 14.0, 6.0) },
+            self.name_edit => { column: 0, row: 1, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 6.0) },
+            self.error_label => { column: 0, row: 2, halign: HAlign::Stretch, valign: VAlign::Top, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 4.0) },
+            buttons => { column: 0, row: 3, margin: ui::margin_ltrb(14.0, 4.0, 14.0, 14.0) },
+        };
+        root.set_size(csize)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AlbumMoveConfirmDialog & AlbumMoveRefusedDialog
 // ---------------------------------------------------------------------------
 
@@ -353,6 +546,7 @@ pub struct AlbumMovePickerInit<'a> {
     pub owner: BorrowedWindow<'a>,
     pub root: PathBuf,
     pub album: PathBuf,
+    pub initial_target: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -364,12 +558,13 @@ pub enum AlbumMovePickerResult {
 pub struct AlbumMovePickerDialog {
     root: PathBuf,
     album: PathBuf,
-    current_dir: PathBuf,
-    entries: Vec<String>,
+    selected_dir: PathBuf,
+    expanded_paths: HashSet<PathBuf>,
+    node_paths: HashMap<TreeNodeId, PathBuf>,
+    path_nodes: HashMap<PathBuf, TreeNodeId>,
+    loaded_nodes: HashSet<TreeNodeId>,
     header_label: Child<Label>,
-    up_btn: Child<Button>,
-    open_btn: Child<Button>,
-    list: Child<ListBox>,
+    tree: Child<TreeView>,
     new_folder_edit: Child<Edit>,
     create_folder_btn: Child<Button>,
     hint_label: Child<Label>,
@@ -381,51 +576,123 @@ pub struct AlbumMovePickerDialog {
 #[derive(Debug)]
 pub enum AlbumMovePickerMessage {
     Redraw,
-    GoUp,
-    OpenSelected,
-    SelectionChanged,
+    TreeSelect(Option<TreeNodeId>),
+    TreeExpand(TreeNodeId),
+    TreeCollapse(TreeNodeId),
     CreateFolder,
     Accept,
     Cancel,
 }
 
+fn has_subfolders(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with('.') && name_str != catalog::CATALOG_DIR {
+            return true;
+        }
+    }
+    false
+}
+
 impl AlbumMovePickerDialog {
-    fn selected_entry_index(&self) -> Result<Option<usize>> {
-        for idx in 0..self.entries.len() {
-            if self.list.is_selected(idx)? {
-                return Ok(Some(idx));
+    fn insert_branch(
+        &mut self,
+        parent: Option<TreeNodeId>,
+        index: usize,
+        path: PathBuf,
+    ) -> Result<TreeNodeId> {
+        let label = path_display_name(&path);
+        let is_expanded = self.expanded_paths.contains(&path);
+        let subfolders = if is_expanded {
+            read_subfolders(&path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let expandable = if is_expanded {
+            !subfolders.is_empty()
+        } else {
+            has_subfolders(&path)
+        };
+        let node_id = self.tree.insert_node(parent, index, label, expandable)?;
+        self.node_paths.insert(node_id, path.clone());
+        self.path_nodes.insert(path.clone(), node_id);
+        if is_expanded {
+            self.loaded_nodes.insert(node_id);
+            for (child_idx, name) in subfolders.into_iter().enumerate() {
+                let child_path = path.join(name);
+                let _ = self.insert_branch(Some(node_id), child_idx, child_path)?;
+            }
+            if expandable {
+                self.tree.expand(node_id)?;
             }
         }
-        Ok(None)
+        Ok(node_id)
     }
 
-    fn refresh_directory(&mut self) -> Result<()> {
+    fn populate_children(&mut self, node_id: TreeNodeId) -> Result<()> {
+        if self.loaded_nodes.contains(&node_id) {
+            return Ok(());
+        }
+        let Some(path) = self.node_paths.get(&node_id).cloned() else {
+            return Ok(());
+        };
+        self.loaded_nodes.insert(node_id);
+        let subfolders = read_subfolders(&path).unwrap_or_default();
+        for (child_idx, name) in subfolders.into_iter().enumerate() {
+            let child_path = path.join(name);
+            let _ = self.insert_branch(Some(node_id), child_idx, child_path)?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_tree(&mut self) -> Result<()> {
+        self.tree.clear()?;
+        self.node_paths.clear();
+        self.path_nodes.clear();
+        self.loaded_nodes.clear();
+        let root = self.root.clone();
+        let _ = self.insert_branch(None, 0, root)?;
+        if let Some(&tid) = self.path_nodes.get(&self.selected_dir) {
+            self.tree.select(Some(tid))?;
+            self.tree.scroll_to(tid)?;
+        }
+        self.update_selection_state()?;
+        Ok(())
+    }
+
+    fn update_selection_state(&mut self) -> Result<()> {
         let rel = self
-            .current_dir
+            .selected_dir
             .strip_prefix(&self.root)
             .ok()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| album_move::LIBRARY_ROOT_LABEL.to_owned());
         self.header_label.set_text(format!("Destination: {rel}"))?;
-        self.up_btn.set_enabled(self.current_dir != self.root)?;
 
-        self.list.clear()?;
-        self.entries = read_subfolders(&self.current_dir).unwrap_or_default();
-        for name in &self.entries {
-            self.list.push(name)?;
-        }
-        self.open_btn.set_enabled(false)?;
+        let inside_album = self.selected_dir.starts_with(&self.album);
+        self.create_folder_btn.set_enabled(!inside_album)?;
 
         let album_name = path_display_name(&self.album);
-        match album_move::check(&self.root, &self.album, &self.current_dir) {
+        match album_move::check(&self.root, &self.album, &self.selected_dir) {
             Ok(()) => {
                 self.move_btn.set_enabled(true)?;
                 self.hint_label.set_text("")?;
             }
             Err(problem) => {
                 self.move_btn.set_enabled(false)?;
-                let msg = format_move_problem(&self.root, &album_name, &self.current_dir, &problem);
+                let msg =
+                    format_move_problem(&self.root, &album_name, &self.selected_dir, &problem);
                 self.hint_label.set_text(msg)?;
             }
         }
@@ -471,19 +738,12 @@ impl Component for AlbumMovePickerDialog {
         init! {
             dialog: Dialog = (dialog_init) => {
                 text: format!("Move “{album_name}” to…"),
-                size: Size::new(500.0, 420.0),
+                size: Size::new(500.0, 440.0),
             },
             header_label: Label = (&dialog) => {
                 text: "",
             },
-            up_btn: Button = (&dialog) => {
-                text: "Up",
-            },
-            open_btn: Button = (&dialog) => {
-                text: "Open",
-                enabled: false,
-            },
-            list: ListBox = (&dialog),
+            tree: TreeView = (&dialog),
             new_folder_edit: Edit = (&dialog) => {
                 text: "",
                 hint: "New folder name…",
@@ -507,15 +767,33 @@ impl Component for AlbumMovePickerDialog {
         dialog.set_default_button(Some(&move_btn))?;
         dialog.center_on_owner()?;
 
+        let mut expanded_paths = HashSet::new();
+        expanded_paths.insert(init.root.clone());
+
+        let selected_dir = init
+            .initial_target
+            .filter(|target| target.starts_with(&init.root) && target.is_dir())
+            .unwrap_or_else(|| init.root.clone());
+        if let Some(parent) = selected_dir.parent()
+            && let Ok(rel) = parent.strip_prefix(&init.root)
+        {
+            let mut cur = init.root.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                expanded_paths.insert(cur.clone());
+            }
+        }
+
         let mut picker = Self {
-            root: init.root.clone(),
+            root: init.root,
             album: init.album,
-            current_dir: init.root,
-            entries: Vec::new(),
+            selected_dir,
+            expanded_paths,
+            node_paths: HashMap::new(),
+            path_nodes: HashMap::new(),
+            loaded_nodes: HashSet::new(),
             header_label,
-            up_btn,
-            open_btn,
-            list,
+            tree,
             new_folder_edit,
             create_folder_btn,
             hint_label,
@@ -523,7 +801,7 @@ impl Component for AlbumMovePickerDialog {
             cancel_btn,
             dialog,
         };
-        picker.refresh_directory()?;
+        picker.rebuild_tree()?;
         picker.dialog.show()?;
         Ok(picker)
     }
@@ -537,14 +815,10 @@ impl Component for AlbumMovePickerDialog {
                 DialogEvent::Cancel | DialogEvent::Close => AlbumMovePickerMessage::Cancel,
             },
             self.header_label => {},
-            self.up_btn => {
-                ButtonEvent::Click => AlbumMovePickerMessage::GoUp,
-            },
-            self.open_btn => {
-                ButtonEvent::Click => AlbumMovePickerMessage::OpenSelected,
-            },
-            self.list => {
-                ListBoxEvent::Select => AlbumMovePickerMessage::SelectionChanged,
+            self.tree => {
+                TreeViewEvent::Select(id) => AlbumMovePickerMessage::TreeSelect(id),
+                TreeViewEvent::Expand(id) => AlbumMovePickerMessage::TreeExpand(id),
+                TreeViewEvent::Collapse(id) => AlbumMovePickerMessage::TreeCollapse(id),
             },
             self.new_folder_edit => {},
             self.create_folder_btn => {
@@ -564,9 +838,7 @@ impl Component for AlbumMovePickerDialog {
         update_children!(
             self.dialog,
             self.header_label,
-            self.up_btn,
-            self.open_btn,
-            self.list,
+            self.tree,
             self.new_folder_edit,
             self.create_folder_btn,
             self.hint_label,
@@ -582,65 +854,56 @@ impl Component for AlbumMovePickerDialog {
     ) -> Result<bool> {
         match message {
             AlbumMovePickerMessage::Redraw => Ok(true),
-            AlbumMovePickerMessage::GoUp => {
-                if self.current_dir != self.root
-                    && let Some(parent) = self.current_dir.parent()
-                    && parent.starts_with(&self.root)
+            AlbumMovePickerMessage::TreeSelect(maybe_id) => {
+                if let Some(id) = maybe_id
+                    && let Some(path) = self.node_paths.get(&id).cloned()
                 {
-                    self.current_dir = parent.to_path_buf();
-                    self.refresh_directory()?;
+                    self.selected_dir = path;
+                    self.update_selection_state()?;
                 }
                 Ok(true)
             }
-            AlbumMovePickerMessage::SelectionChanged => {
-                let can_enter = self
-                    .selected_entry_index()?
-                    .and_then(|idx| self.entries.get(idx))
-                    .is_some_and(|name| self.current_dir.join(name) != self.album);
-                self.open_btn.set_enabled(can_enter)?;
+            AlbumMovePickerMessage::TreeExpand(id) => {
+                if let Some(path) = self.node_paths.get(&id).cloned() {
+                    self.expanded_paths.insert(path);
+                }
+                self.populate_children(id)?;
                 Ok(true)
             }
-            AlbumMovePickerMessage::OpenSelected => {
-                if let Some(idx) = self.selected_entry_index()?
-                    && let Some(name) = self.entries.get(idx)
-                {
-                    let next = self.current_dir.join(name);
-                    if next != self.album && next.is_dir() {
-                        self.current_dir = next;
-                        self.refresh_directory()?;
-                    }
+            AlbumMovePickerMessage::TreeCollapse(id) => {
+                if let Some(path) = self.node_paths.get(&id).cloned() {
+                    self.expanded_paths.remove(&path);
                 }
                 Ok(true)
             }
             AlbumMovePickerMessage::CreateFolder => {
-                let name = self.new_folder_edit.text()?.trim().to_owned();
-                if name.is_empty()
-                    || name.contains('/')
-                    || name.contains('\\')
-                    || name.starts_with('.')
-                {
-                    self.hint_label
-                        .set_text("Enter a valid folder name (no slashes or leading dot).")?;
+                if self.selected_dir.starts_with(&self.album) {
                     return Ok(true);
                 }
-                let created = self.current_dir.join(&name);
-                match fs::create_dir(&created) {
-                    Ok(()) => {
+                let candidate = self.new_folder_edit.text()?.trim().to_owned();
+                match album_move::create_folder(&self.root, &self.selected_dir, &candidate) {
+                    Ok(created) => {
                         self.new_folder_edit.set_text("")?;
-                        self.current_dir = created;
-                        self.refresh_directory()?;
+                        self.expanded_paths.insert(self.selected_dir.clone());
+                        self.selected_dir = created;
+                        self.rebuild_tree()?;
                     }
-                    Err(error) => {
-                        self.hint_label
-                            .set_text(format!("Could not create folder: {error}"))?;
+                    Err(problem) => {
+                        let msg = format_new_folder_problem(
+                            &self.root,
+                            &candidate,
+                            &self.selected_dir,
+                            &problem,
+                        );
+                        self.hint_label.set_text(msg)?;
                     }
                 }
                 Ok(true)
             }
             AlbumMovePickerMessage::Accept => {
-                if album_move::check(&self.root, &self.album, &self.current_dir).is_ok() {
+                if album_move::check(&self.root, &self.album, &self.selected_dir).is_ok() {
                     self.dialog.hide()?;
-                    sender.output(AlbumMovePickerResult::Selected(self.current_dir.clone()));
+                    sender.output(AlbumMovePickerResult::Selected(self.selected_dir.clone()));
                     Ok(false)
                 } else {
                     Ok(true)
@@ -656,12 +919,6 @@ impl Component for AlbumMovePickerDialog {
 
     fn render(&mut self, _sender: &ComponentSender<Self>) -> Result<()> {
         let csize = self.dialog.client_size()?;
-        let mut nav = layout! {
-            Grid::from_str("1*,auto,auto", "auto").unwrap(),
-            self.header_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 8.0, 0.0) },
-            self.up_btn => { column: 1, row: 0, width: 64.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 6.0, 0.0) },
-            self.open_btn => { column: 2, row: 0, width: 68.0, valign: VAlign::Center },
-        };
         let mut new_row = layout! {
             Grid::from_str("1*,auto", "auto").unwrap(),
             self.new_folder_edit => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 0.0, 8.0, 0.0) },
@@ -674,8 +931,8 @@ impl Component for AlbumMovePickerDialog {
         };
         let mut root = layout! {
             Grid::from_str("1*", "auto,1*,auto,auto,auto").unwrap(),
-            nav => { column: 0, row: 0, margin: ui::margin_ltrb(14.0, 14.0, 14.0, 8.0) },
-            self.list => { column: 0, row: 1, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 8.0) },
+            self.header_label => { column: 0, row: 0, halign: HAlign::Stretch, valign: VAlign::Center, margin: ui::margin_ltrb(14.0, 14.0, 14.0, 8.0) },
+            self.tree => { column: 0, row: 1, halign: HAlign::Stretch, valign: VAlign::Stretch, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 8.0) },
             new_row => { column: 0, row: 2, margin: ui::margin_ltrb(14.0, 0.0, 14.0, 6.0) },
             self.hint_label => { column: 0, row: 3, halign: HAlign::Stretch, margin: ui::margin_ltrb(14.0, 2.0, 14.0, 4.0) },
             buttons => { column: 0, row: 4, margin: ui::margin_ltrb(14.0, 6.0, 14.0, 14.0) },

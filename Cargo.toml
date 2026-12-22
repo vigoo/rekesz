@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["native-ui", "mtp", "ptp"]
+default = ["native-ui", "mtp", "ptp", "afc"]
 # Selects the OS-native winio backend (Qt 6 on Linux, AppKit on macOS,
 # Win32 + dark mode on Windows). Compiling with `--no-default-features`
 # leaves winio without a native backend feature so it automatically selects
@@ -16,6 +16,10 @@ mtp = ["dep:libmtp-rs"]
 # PTP camera access via libgphoto2 (Linux/macOS; Windows cameras go through
 # the WPD backend). Requires the libgphoto2 development files.
 ptp = ["dep:gphoto2"]
+# Apple File Conduit (iPhone/iPad) access via libimobiledevice (Linux/macOS;
+# Windows reaches iOS devices through WPD). Requires the libimobiledevice
+# development files.
+afc = []
 # In-app screenshot tour harness for visual regression captures (scripts/screenshot-tour.sh).
 screenshot-tour = []
 

@@ -62,6 +62,12 @@ pub fn staged_path(cache_root: &Path, file: &ScannedFile) -> Option<PathBuf> {
                     sanitize_component(&file.name)
                 )),
         ),
+        SourceBacking::Afc(reference) => Some(
+            cache_root
+                .join("import-staging")
+                .join(sanitize_component(&reference.device_id))
+                .join(sanitize_component(reference.path.trim_start_matches('/'))),
+        ),
         SourceBacking::Path(_) => None,
     }
 }

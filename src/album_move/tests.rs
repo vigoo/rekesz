@@ -444,3 +444,48 @@ fn messages_name_the_place_each_refusal_is_about() {
     );
     assert!(pending.contains("could not be put back"), "{pending}");
 }
+
+#[test]
+fn create_folder_creates_inside_root_and_subfolder_and_validates_names() {
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path();
+    let y2026 = folder(root, "2026");
+
+    // Creating under a subfolder trims whitespace and supports Unicode.
+    let created = create_folder(root, &y2026, "  Lengyel túra  ").unwrap();
+    assert_eq!(created, y2026.join("Lengyel túra"));
+    assert!(created.is_dir());
+
+    // Creating directly under the library root is allowed.
+    let top = create_folder(root, root, "Archive").unwrap();
+    assert_eq!(top, root.join("Archive"));
+    assert!(top.is_dir());
+
+    // Duplicate name is refused.
+    assert_eq!(
+        create_folder(root, &y2026, "Lengyel túra"),
+        Err(MoveProblem::NameTaken)
+    );
+    assert_eq!(
+        check_new_folder_name(root, &y2026, "Lengyel túra"),
+        Err(MoveProblem::NameTaken)
+    );
+
+    // Invalid names are refused.
+    for bad in ["", "   ", ".hidden", "foo.", "a/b", "a\\b", "CON", "a:b"] {
+        assert!(
+            matches!(
+                create_folder(root, &y2026, bad),
+                Err(MoveProblem::InvalidName(_))
+            ),
+            "expected InvalidName for {bad:?}"
+        );
+    }
+
+    // Parent outside the library is refused.
+    let outside = tempfile::tempdir().unwrap();
+    assert_eq!(
+        create_folder(root, outside.path(), "Trips"),
+        Err(MoveProblem::DestinationNotAFolder)
+    );
+}

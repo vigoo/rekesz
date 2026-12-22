@@ -87,7 +87,8 @@ use super::{
         album_move::{
             AlbumMoveConfirmDialog, AlbumMoveConfirmInit, AlbumMovePickerDialog,
             AlbumMovePickerInit, AlbumMovePickerResult, AlbumRenameDialog, AlbumRenameInit,
-            AlbumRenameResult, ConfirmResult, format_move_problem,
+            AlbumRenameResult, ConfirmResult, NewFolderDialog, NewFolderInit, NewFolderResult,
+            format_move_problem,
         },
         cache_stats::{CacheStatsDialog, CacheStatsInit},
         export::{ExportDialog, ExportDialogInit, ExportDialogResult},
@@ -112,7 +113,9 @@ use super::{
         },
     },
     image_viewer::{ViewerPaintParams, paint_image_viewer},
-    import_view::{ImportSourceItem, ImportViewState, paint_import_canvas},
+    import_view::{
+        ImportDateFilter, ImportSortOrder, ImportSourceItem, ImportViewState, paint_import_canvas,
+    },
     map_view::{
         MapOverlayButton, MapViewState, OnlineMapConsentDialog, OnlineMapConsentInit,
         OnlineMapConsentResult, paint_map_card_gallery, paint_map_view,
@@ -380,6 +383,15 @@ impl TreeLookup {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PostMoveFocus {
+    /// Expand destination parent and scroll to the moved/renamed album.
+    FollowMoved,
+    /// Stay in the moved album's original parent and select the next sibling
+    /// if any (used by "Move to…" for rapid batch sorting).
+    SelectNextInSourceParent,
+}
+
 #[derive(Clone, Debug)]
 struct PendingTreeTarget {
     path: PathBuf,
@@ -471,6 +483,8 @@ pub struct AppWindow {
     work: WorkProgress,
     tree_lookup: Rc<RefCell<TreeLookup>>,
     context_target_node: Option<NodeId>,
+    cut_album_path: Option<PathBuf>,
+    last_move_target: Option<PathBuf>,
     album_move_in_flight: bool,
     pending_expand_paths: HashSet<PathBuf>,
     pending_target: Option<PendingTreeTarget>,
@@ -609,7 +623,10 @@ pub struct AppWindow {
     ctx_copy_path: Child<MenuItem>,
     #[allow(dead_code)]
     ctx_sep_1: Child<SeparatorMenuItem>,
+    ctx_new_folder: Child<MenuItem>,
     ctx_rename: Child<MenuItem>,
+    ctx_cut: Child<MenuItem>,
+    ctx_paste: Child<MenuItem>,
     ctx_move_to: Child<MenuItem>,
     ctx_toggle_hide: Child<MenuItem>,
     #[allow(dead_code)]
@@ -683,6 +700,9 @@ pub struct AppWindow {
     import_sel_all_btn: Child<Button>,
     import_sel_new_btn: Child<Button>,
     import_sel_none_btn: Child<Button>,
+    import_date_filter_combo: Child<ComboBox>,
+    import_since_edit: Child<Edit>,
+    import_sort_combo: Child<ComboBox>,
     import_dest_heading: Child<Label>,
     import_dest_status: Child<Label>,
     import_dest_btn: Child<Button>,
@@ -858,7 +878,10 @@ pub enum AppMessage {
 
     // Tree context menu actions
     CtxCopyPath,
+    CtxNewFolder,
     CtxRename,
+    CtxCut,
+    CtxPaste,
     CtxMoveTo,
     CtxToggleHide,
     CtxEnsureThumbnails,
@@ -1008,11 +1031,26 @@ pub enum AppMessage {
     ImportSelectAll,
     ImportSelectNew,
     ImportSelectNone,
+    ImportDateFilterChanged,
+    ImportSinceDateChanged,
+    ImportSortOrderChanged,
+    ImportStagingDebounceTick,
     ImportPickDestination,
     ImportPresetChanged,
     ImportDupsToggled,
     ImportRunOrCancel,
-    ImportScanFinished(Result<Vec<ScannedPhoto>, String>),
+    ImportScanFinished {
+        generation: u64,
+        result: Result<Vec<ScannedPhoto>, String>,
+    },
+    ImportPhotoStaged {
+        generation: u64,
+        key: String,
+        path: PathBuf,
+    },
+    ImportStagingBatchFinished {
+        generation: u64,
+    },
     ImportRunFinished {
         report: ImportReport,
         cancelled: bool,
@@ -1039,6 +1077,7 @@ pub enum AppMessage {
         work_id: u64,
         album_name: String,
         new_parent: PathBuf,
+        post_focus: PostMoveFocus,
         recovered: Vec<(PathBuf, PathBuf)>,
         result: Result<MoveOutcome, MoveProblem>,
     },
@@ -3028,7 +3067,8 @@ impl AppWindow {
     fn apply_album_moves(
         &mut self,
         moved: &[(PathBuf, PathBuf)],
-        primary_dest: Option<PathBuf>,
+        primary_move: Option<(PathBuf, PathBuf)>,
+        post_focus: PostMoveFocus,
     ) -> Result<()> {
         if moved.is_empty() {
             return Ok(());
@@ -3038,6 +3078,49 @@ impl AppWindow {
         let selected_inside = moved
             .iter()
             .any(|(from, _)| selected_path_before.starts_with(from));
+
+        // When "Move to…" moves a folder, stay in the source parent and pick
+        // the next visible sibling (computed before mutating `self.model`).
+        let next_source_selection = if post_focus == PostMoveFocus::SelectNextInSourceParent
+            && let Some((ref primary_from, _)) = primary_move
+            && let Some(source_parent_path) = primary_from.parent()
+            && let Some(source_parent_node) = self.model.node_id(source_parent_path)
+            && let Some(moved_node) = self.model.node_id(primary_from)
+            && let Some(loaded) = self.model.loaded(source_parent_node)
+        {
+            let skip_hidden = !self
+                .hidden_subtrees
+                .iter()
+                .any(|hidden| source_parent_path.starts_with(hidden));
+            let visible_siblings: Vec<NodeId> = loaded
+                .children
+                .iter()
+                .copied()
+                .filter(|child| {
+                    !skip_hidden
+                        || !self
+                            .hidden_subtrees
+                            .iter()
+                            .any(|hidden| self.model.node(*child).path.starts_with(hidden))
+                })
+                .collect();
+            visible_siblings
+                .iter()
+                .position(|&c| c == moved_node)
+                .and_then(|pos| {
+                    visible_siblings.get(pos + 1).copied().or_else(|| {
+                        if selected_inside {
+                            pos.checked_sub(1)
+                                .and_then(|prev| visible_siblings.get(prev).copied())
+                                .or(Some(source_parent_node))
+                        } else {
+                            None
+                        }
+                    })
+                })
+        } else {
+            None
+        };
         let recursive_active_or_loading =
             self.recursive_images.is_some() || self.recursive_in_flight;
         let recursive_affected = recursive_active_or_loading
@@ -3127,6 +3210,12 @@ impl AppWindow {
         if let Some(target) = &mut self.grid_context_target {
             *target = controller::relocated_by(target, moved);
         }
+        if let Some(cut) = &mut self.cut_album_path {
+            *cut = controller::relocated_by(cut, moved);
+        }
+        if let Some(last_target) = &mut self.last_move_target {
+            *last_target = controller::relocated_by(last_target, moved);
+        }
         self.pending_expand_paths = controller::relocate_set(&self.pending_expand_paths, moved);
         if let Some(target) = &mut self.pending_target {
             target.path = controller::relocated_by(&target.path, moved);
@@ -3149,6 +3238,21 @@ impl AppWindow {
                     }
                 }
             }
+            // If any ancestor of `to_abs` was newly created (for example via
+            // "New Folder" inside the Move to… dialog) under an already-loaded
+            // parent, register it so `apply_moved_in_loaded_parents` attaches
+            // the moved album right underneath it.
+            if let Some(dest_parent) = to_abs.parent()
+                && let Ok(rel) = dest_parent.strip_prefix(&self.settings.root)
+            {
+                let mut cur = self.settings.root.clone();
+                for comp in rel.components() {
+                    cur.push(comp);
+                    if self.model.node_id(&cur).is_none() {
+                        self.model.apply_created_in_loaded_parent(&cur);
+                    }
+                }
+            }
             self.model.apply_moved_in_loaded_parents(from_abs, to_abs);
 
             // If either parent had an in-flight scan started before the move,
@@ -3168,10 +3272,13 @@ impl AppWindow {
             }
         }
 
-        // Preserve all currently expanded branches and ensure the primary
-        // destination parent (and its ancestors) are expanded so the moved
-        // album is immediately visible where it was dropped.
-        if let Some(ref dest) = primary_dest
+        let primary_dest = primary_move.map(|(_, to)| to);
+
+        // Preserve all currently expanded branches. When following the moved
+        // album (drag-and-drop, rename, cut/paste), also expand the destination
+        // parent so the moved album is visible at its new location.
+        if post_focus == PostMoveFocus::FollowMoved
+            && let Some(ref dest) = primary_dest
             && let Some(dest_parent) = dest.parent()
         {
             self.queue_expand_ancestors(dest_parent, &mut to_reload);
@@ -3182,7 +3289,37 @@ impl AppWindow {
             self.request_tree_dir_index();
         }
         self.rebuild_tree()?;
-        if let Some(dest) = primary_dest {
+
+        let mut switched_selection = false;
+        if let Some(next_node) = next_source_selection {
+            switched_selection = true;
+            self.pending_target = None;
+            self.selected = next_node;
+            let next_path = self.model.node(next_node).path.to_path_buf();
+            self.cancel_grid_hold_preview();
+            self.selection_mode = GridSelectionMode::Default;
+            self.clear_recursive_grid();
+            self.clear_selection_members_state();
+            self.grid_scroll_y = 0.0;
+            self.hovered_tile_index = None;
+            let _ = self.tooltip_popover.hide();
+            self.main_view = MainView::Dir(next_path, ImageSelection::default());
+            if let Some(next_tid) = self
+                .tree_lookup
+                .borrow()
+                .node_to_tree
+                .get(&next_node)
+                .copied()
+            {
+                self.album_tree.select(Some(next_tid))?;
+                self.album_tree.scroll_to(next_tid)?;
+            }
+            if self.model.loaded(next_node).is_none() && !to_reload.contains(&next_node) {
+                to_reload.push(next_node);
+            }
+        } else if post_focus == PostMoveFocus::FollowMoved
+            && let Some(dest) = primary_dest
+        {
             if let Some(moved_node) = self.model.node_id(&dest)
                 && let Some(moved_tree_id) = self
                     .tree_lookup
@@ -3208,13 +3345,15 @@ impl AppWindow {
         }
         // If `relocate_subtree` cancelled an in-flight metadata load on the
         // selected album, restart enrichment against its relocated paths.
-        if selected_inside {
-            self.request_metadata_load(self.selected);
-        }
-        if recursive_needs_restart {
-            self.start_recursive_grid();
-        } else {
-            self.maybe_request_selection_members();
+        if !switched_selection {
+            if selected_inside {
+                self.request_metadata_load(self.selected);
+            }
+            if recursive_needs_restart {
+                self.start_recursive_grid();
+            } else {
+                self.maybe_request_selection_members();
+            }
         }
         self.map_state.active_card = None;
         let _ = self.map_popover.hide();
@@ -3292,15 +3431,20 @@ impl AppWindow {
         Ok(())
     }
 
-    fn apply_album_move_outcome(&mut self, outcome: MoveOutcome) -> Result<()> {
+    fn apply_album_move_outcome(
+        &mut self,
+        outcome: MoveOutcome,
+        post_focus: PostMoveFocus,
+    ) -> Result<()> {
         let mut moved: Vec<(PathBuf, PathBuf)> = outcome
             .also_moved
             .into_iter()
             .map(|(from, to)| (self.settings.root.join(from), self.settings.root.join(to)))
             .collect();
+        let from_abs = self.settings.root.join(&outcome.from);
         let to_abs = self.settings.root.join(&outcome.to);
-        moved.push((self.settings.root.join(&outcome.from), to_abs.clone()));
-        self.apply_album_moves(&moved, Some(to_abs))
+        moved.push((from_abs.clone(), to_abs.clone()));
+        self.apply_album_moves(&moved, Some((from_abs, to_abs)), post_focus)
     }
 
     fn reload_library_tree(&mut self, select_path: Option<PathBuf>) -> Result<()> {
@@ -3309,6 +3453,8 @@ impl AppWindow {
         let root = self.model.root();
         self.selected = root;
         self.expanded = HashSet::from([root]);
+        self.cut_album_path = None;
+        self.last_move_target = None;
         self.pending_expand_paths.clear();
         self.pending_target = select_path.as_ref().and_then(|target| {
             (*target != root_path).then(|| PendingTreeTarget {
@@ -3374,7 +3520,7 @@ impl AppWindow {
                 };
                 if AlbumMoveConfirmDialog::run_until_event(init).await? == ConfirmResult::Confirmed
                 {
-                    self.start_album_move(album, new_parent)?;
+                    self.start_album_move(album, new_parent, PostMoveFocus::FollowMoved)?;
                 }
             }
             Err(problem) => {
@@ -3392,8 +3538,16 @@ impl AppWindow {
         Ok(true)
     }
 
-    fn start_album_move(&mut self, album: PathBuf, new_parent: PathBuf) -> Result<()> {
+    fn start_album_move(
+        &mut self,
+        album: PathBuf,
+        new_parent: PathBuf,
+        post_focus: PostMoveFocus,
+    ) -> Result<()> {
         self.cancel_ensure_thumbnails();
+        if self.cut_album_path.as_deref() == Some(album.as_path()) {
+            self.cut_album_path = None;
+        }
         let album_name = path_display_name(&album);
         self.album_move_in_flight = true;
         self.tree_lookup.borrow_mut().move_in_flight = true;
@@ -3411,6 +3565,7 @@ impl AppWindow {
                 work_id,
                 album_name,
                 new_parent: target_parent,
+                post_focus,
                 recovered,
                 result,
             }
@@ -3465,13 +3620,89 @@ impl AppWindow {
             owner: self.window.as_window(),
             root: self.settings.root.clone(),
             album: album.clone(),
+            initial_target: self.last_move_target.clone(),
         };
         if let AlbumMovePickerResult::Selected(dest_parent) =
             AlbumMovePickerDialog::run_until_event(init).await?
         {
-            self.start_album_move(album, dest_parent)?;
+            self.last_move_target = Some(dest_parent.clone());
+            self.start_album_move(album, dest_parent, PostMoveFocus::SelectNextInSourceParent)?;
         }
         Ok(true)
+    }
+
+    async fn prompt_and_create_folder(&mut self, parent: PathBuf) -> Result<bool> {
+        if self.album_move_in_flight
+            || self
+                .hidden_subtrees
+                .iter()
+                .any(|hidden| parent.starts_with(hidden))
+        {
+            return Ok(false);
+        }
+        let init = NewFolderInit {
+            owner: self.window.as_window(),
+            root: self.settings.root.clone(),
+            parent: parent.clone(),
+        };
+        if let NewFolderResult::Created(created_path) =
+            NewFolderDialog::run_until_event(init).await?
+        {
+            self.apply_created_folder(&parent, created_path)?;
+        }
+        Ok(true)
+    }
+
+    fn apply_created_folder(&mut self, parent: &Path, created_path: PathBuf) -> Result<()> {
+        let mut to_reload = Vec::new();
+        self.model.apply_created_in_loaded_parent(&created_path);
+        if let Some(parent_node) = self.model.node_id(parent)
+            && matches!(
+                self.model.node(parent_node).contents,
+                DirectoryContents::Loading(_) | DirectoryContents::Error(_)
+            )
+        {
+            self.model.invalidate(parent_node);
+            to_reload.push(parent_node);
+        }
+
+        // Preserve all currently expanded branches and expand the parent
+        // (and its ancestors) so the new folder is immediately visible.
+        self.queue_expand_ancestors(parent, &mut to_reload);
+
+        self.invalidate_tree_dir_index();
+        if !self.tree_filter_query.trim().is_empty() {
+            self.request_tree_dir_index();
+        }
+        self.rebuild_tree()?;
+
+        if let Some(created_node) = self.model.node_id(&created_path)
+            && let Some(created_tree_id) = self
+                .tree_lookup
+                .borrow()
+                .node_to_tree
+                .get(&created_node)
+                .copied()
+            && self.ancestors_expanded(&created_path)
+        {
+            self.album_tree.scroll_to(created_tree_id)?;
+            self.pending_target = None;
+        } else {
+            self.pending_target = Some(PendingTreeTarget {
+                path: created_path.clone(),
+                select: false,
+                open_dir: false,
+            });
+        }
+
+        for node in to_reload {
+            self.request_directory_load(node);
+        }
+
+        let name = path_display_name(&created_path);
+        self.status_label
+            .set_text(format!("Created folder “{name}”."))?;
+        Ok(())
     }
 
     fn toggle_selection_member(&mut self, selection_name: &str, path: &Path) {
@@ -5069,6 +5300,12 @@ impl AppWindow {
         if let Some(flag) = self.import_state.cancel_flag.take() {
             flag.store(true, Ordering::Release);
         }
+        if let Some(flag) = self.import_state.staging_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.import_state.staging_keys.clear();
+        self.import_state.staging_debounce_scheduled = false;
+        self.import_state.scan_generation = self.import_state.scan_generation.wrapping_add(1);
         if let Some(flag) = self.import_state.platen.job_cancel.take() {
             flag.store(true, Ordering::Release);
         }
@@ -5096,6 +5333,13 @@ impl AppWindow {
             .iter()
             .enumerate()
             .filter_map(|(i, s)| matches!(s, ImportSourceItem::Volume { .. }).then_some(i))
+            .collect();
+        let devices: Vec<usize> = self
+            .import_state
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s, ImportSourceItem::Device { .. }).then_some(i))
             .collect();
         let scanners: Vec<usize> = self
             .import_state
@@ -5132,6 +5376,7 @@ impl AppWindow {
             Ok(())
         };
 
+        push_group("Devices", &devices)?;
         push_group("Volumes", &volumes)?;
         push_group("Scanners", &scanners)?;
         push_group("Folders", &folders)?;
@@ -5442,6 +5687,10 @@ impl AppWindow {
         self.import_sel_all_btn.set_visible(photo_src)?;
         self.import_sel_new_btn.set_visible(photo_src)?;
         self.import_sel_none_btn.set_visible(photo_src)?;
+        self.import_date_filter_combo.set_visible(photo_src)?;
+        self.import_since_edit
+            .set_visible(photo_src && self.import_state.date_filter == ImportDateFilter::Custom)?;
+        self.import_sort_combo.set_visible(photo_src)?;
 
         // Scanner right-hand control column
         self.scan_status_label.set_visible(scanner)?;
@@ -5565,10 +5814,20 @@ impl AppWindow {
         let Some(idx) = self.import_state.active_source else {
             return;
         };
+        if let Some(flag) = self.import_state.staging_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.import_state.staging_keys.clear();
+        self.import_state.staging_debounce_scheduled = false;
+        self.import_state.scan_generation = self.import_state.scan_generation.wrapping_add(1);
+        let generation = self.import_state.scan_generation;
+
         if let Some(ImportSourceItem::Scanner { key, .. }) =
             self.import_state.sources.get(idx).cloned()
         {
             self.import_state.photos.clear();
+            self.import_state.day_groups.clear();
+            self.import_state.day_hit_regions.clear();
             self.import_state.selected_keys.clear();
             self.import_state.listing = ImportListing::Loaded;
             if let Some(device_key) = key {
@@ -5588,27 +5847,35 @@ impl AppWindow {
             return;
         }
         self.disarm_push_engine();
-        let Some(folder) = self
+        let Some(backing) = self
             .import_state
             .sources
             .get(idx)
-            .and_then(ImportSourceItem::folder_path)
-            .cloned()
+            .and_then(ImportSourceItem::source_backing)
         else {
             self.import_state.photos.clear();
+            self.import_state.day_groups.clear();
+            self.import_state.day_hit_regions.clear();
             self.import_state.listing = ImportListing::Loaded;
             return;
         };
         self.import_state.listing = ImportListing::Loading;
         self.import_state.photos.clear();
+        self.import_state.day_groups.clear();
+        self.import_state.day_hit_regions.clear();
         self.import_state.selected_keys.clear();
         let pref = self.settings.pair_preference.into();
         let broker = self.broker.clone();
         spawn_blocking_msg(self.async_bridge.sender(), move || {
             let cancel = AtomicBool::new(false);
-            let backing = SourceBacking::Path(folder);
+            let Some(access) = SourceRegistry::new().access_for(&backing) else {
+                return AppMessage::ImportScanFinished {
+                    generation,
+                    result: Err("Import source is not available".to_owned()),
+                };
+            };
             let res = import::scan_source_with_broker(
-                &PathSource,
+                access.as_ref(),
                 &backing,
                 pref,
                 Some(&broker),
@@ -5617,8 +5884,135 @@ impl AppWindow {
             )
             .map(|out| out.photos)
             .map_err(|err| format!("{err:?}"));
-            AppMessage::ImportScanFinished(res)
+            AppMessage::ImportScanFinished {
+                generation,
+                result: res,
+            }
         });
+    }
+
+    fn schedule_import_device_staging(&mut self) {
+        if self.directory_view_mode != DirectoryViewMode::Import || self.import_state.importing {
+            return;
+        }
+        const IMPORT_OVERSCAN_PX: f64 = 240.0;
+        let desired_keys: Vec<String> = self
+            .import_state
+            .visible_photo_indices(self.grid_last_viewport, IMPORT_OVERSCAN_PX)
+            .into_iter()
+            .filter_map(|idx| {
+                let photo = self.import_state.photos.get(idx)?;
+                (!matches!(photo.primary.backing, SourceBacking::Path(_))).then(|| photo.key())
+            })
+            .collect();
+        if desired_keys == self.import_state.staging_keys {
+            return;
+        }
+        if let Some(flag) = self.import_state.staging_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.import_state.staging_keys.clear();
+        if desired_keys.is_empty() || self.import_state.staging_debounce_scheduled {
+            return;
+        }
+        self.import_state.staging_debounce_scheduled = true;
+        let tx = self.async_bridge.sender();
+        compio::runtime::spawn(async move {
+            compio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.unbounded_send(AppMessage::ImportStagingDebounceTick);
+        })
+        .detach();
+    }
+
+    fn start_import_device_staging(&mut self) {
+        if self.directory_view_mode != DirectoryViewMode::Import || self.import_state.importing {
+            if let Some(flag) = self.import_state.staging_cancel.take() {
+                flag.store(true, Ordering::Release);
+            }
+            self.import_state.staging_keys.clear();
+            return;
+        }
+        const IMPORT_OVERSCAN_PX: f64 = 240.0;
+        let work: Vec<(String, ScannedFile)> = self
+            .import_state
+            .visible_photo_indices(self.grid_last_viewport, IMPORT_OVERSCAN_PX)
+            .into_iter()
+            .filter_map(|idx| {
+                let photo = self.import_state.photos.get(idx)?;
+                (!matches!(photo.primary.backing, SourceBacking::Path(_)))
+                    .then(|| (photo.key(), photo.primary.clone()))
+            })
+            .collect();
+        let desired_keys: Vec<String> = work.iter().map(|(k, _)| k.clone()).collect();
+        if desired_keys == self.import_state.staging_keys
+            && self.import_state.staging_cancel.is_some()
+        {
+            return;
+        }
+        if let Some(flag) = self.import_state.staging_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.import_state.staging_keys = desired_keys;
+        let Some(first_backing) = work.first().map(|(_, file)| file.backing.clone()) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_state.staging_cancel = Some(cancel.clone());
+        let generation = self.import_state.scan_generation;
+        let cache_root = self.settings.cache_root.clone();
+        let broker = self.broker.clone();
+        let tx = self.async_bridge.sender();
+        compio::runtime::spawn_blocking(move || {
+            let _guard = broker.track_task(
+                TrackedTaskKind::Import,
+                "Staging device previews",
+                TaskPriority::Visible,
+                rekesz::scheduler::TrackedTaskStatus::Running,
+                Some(cancel.clone()),
+            );
+            let Some(access) = SourceRegistry::new().access_for(&first_backing) else {
+                let _ = tx.unbounded_send(AppMessage::ImportStagingBatchFinished { generation });
+                return;
+            };
+            for (key, file) in work {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(_permit) = broker.acquire(
+                    rekesz::scheduler::ResourceKind::DiskIo,
+                    TaskPriority::Visible,
+                    &cancel,
+                ) else {
+                    break;
+                };
+                if let Ok(Some(staged)) =
+                    import::staging::stage_file(access.as_ref(), &file, &cache_root, &cancel)
+                    && tx
+                        .unbounded_send(AppMessage::ImportPhotoStaged {
+                            generation,
+                            key,
+                            path: staged,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = tx.unbounded_send(AppMessage::ImportStagingBatchFinished { generation });
+        })
+        .detach();
+    }
+
+    fn update_import_filter_status(&mut self) -> Result<()> {
+        let total = self.import_state.photos.len();
+        let shown = self.import_state.filtered_photo_count();
+        let text = if shown < total {
+            format!("Showing {shown} of {total} photos")
+        } else {
+            format!("Found {total} importable photos")
+        };
+        self.status_label.set_text(text)?;
+        Ok(())
     }
 
     fn sync_import_thumbnail_demand(&mut self) {
@@ -5626,11 +6020,18 @@ impl AppWindow {
             self.scheduler.clear_scope(IMPORT_SCOPE);
             return;
         }
+        const IMPORT_OVERSCAN_PX: f64 = 240.0;
+        let visible = self
+            .import_state
+            .visible_photo_indices(self.grid_last_viewport, IMPORT_OVERSCAN_PX);
         let variant = RenderVariant::Thumbnail { width: 224 };
         let identity = RenderIdentity::default();
         let mut requests = HashMap::new();
         let mut demands = Vec::new();
-        for (rank, photo) in self.import_state.photos.iter().take(48).enumerate() {
+        for (rank, photo_idx) in visible.into_iter().enumerate() {
+            let Some(photo) = self.import_state.photos.get(photo_idx) else {
+                continue;
+            };
             let SourceBacking::Path(path) = &photo.primary.backing else {
                 continue;
             };
@@ -7877,6 +8278,7 @@ impl AppWindow {
                 owner: self.window.as_window(),
                 root: root.clone(),
                 album: sample_album.clone(),
+                initial_target: None,
             },
             &dir.join("dialog-album-move-picker.png"),
         )
@@ -8291,6 +8693,16 @@ impl Component for AppWindow {
                 text: "None",
                 visible: false,
             },
+            import_date_filter_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
+            import_since_edit: Edit = (splitter.second()) => {
+                text: "",
+                visible: false,
+            },
+            import_sort_combo: ComboBox = (splitter.second()) => {
+                visible: false,
+            },
             import_dest_heading: Label = (splitter.second()) => {
                 text: "Destination folder",
                 visible: false,
@@ -8575,8 +8987,18 @@ impl Component for AppWindow {
                 text: "Copy Absolute Path",
             },
             ctx_sep_1: SeparatorMenuItem = (&tree_context_menu),
+            ctx_new_folder: MenuItem = (&tree_context_menu) => {
+                text: "New Folder…",
+            },
             ctx_rename: MenuItem = (&tree_context_menu) => {
                 text: "Rename…",
+            },
+            ctx_cut: MenuItem = (&tree_context_menu) => {
+                text: "Cut",
+            },
+            ctx_paste: MenuItem = (&tree_context_menu) => {
+                text: "Paste",
+                enabled: false,
             },
             ctx_move_to: MenuItem = (&tree_context_menu) => {
                 text: "Move to…",
@@ -8796,6 +9218,14 @@ impl Component for AppWindow {
             .position(|(p, _)| *p == settings.import_destination_preset)
             .unwrap_or(0);
         import_preset_combo.set_selection(preset_idx)?;
+        for label in ImportDateFilter::LABELS {
+            import_date_filter_combo.push(label)?;
+        }
+        import_date_filter_combo.set_selection(ImportDateFilter::All.index())?;
+        for label in ImportSortOrder::LABELS {
+            import_sort_combo.push(label)?;
+        }
+        import_sort_combo.set_selection(ImportSortOrder::NewestFirst.index())?;
         let _ = import_sources_heading.set_font(ui::canvas_font(13.0, FontWeight::SemiBold));
         let _ = import_source_title.set_font(ui::canvas_font(13.0, FontWeight::SemiBold));
         let _ = import_source_title.set_trimming(TextTrimming::EndEllipsis);
@@ -8862,6 +9292,8 @@ impl Component for AppWindow {
             work: WorkProgress::default(),
             tree_lookup,
             context_target_node: None,
+            cut_album_path: None,
+            last_move_target: None,
             album_move_in_flight: false,
             pending_expand_paths: HashSet::new(),
             pending_target: None,
@@ -8987,7 +9419,10 @@ impl Component for AppWindow {
             developed_btn,
             ctx_copy_path,
             ctx_sep_1,
+            ctx_new_folder,
             ctx_rename,
+            ctx_cut,
+            ctx_paste,
             ctx_move_to,
             ctx_toggle_hide,
             ctx_sep_2,
@@ -9047,6 +9482,9 @@ impl Component for AppWindow {
             import_sel_all_btn,
             import_sel_new_btn,
             import_sel_none_btn,
+            import_date_filter_combo,
+            import_since_edit,
+            import_sort_combo,
             import_dest_heading,
             import_dest_status,
             import_dest_btn,
@@ -9314,6 +9752,15 @@ impl Component for AppWindow {
                 self.import_sel_none_btn => {
                     ButtonEvent::Click => AppMessage::ImportSelectNone,
                 },
+                self.import_date_filter_combo => {
+                    ComboBoxEvent::Select => AppMessage::ImportDateFilterChanged,
+                },
+                self.import_since_edit => {
+                    EditEvent::Change => AppMessage::ImportSinceDateChanged,
+                },
+                self.import_sort_combo => {
+                    ComboBoxEvent::Select => AppMessage::ImportSortOrderChanged,
+                },
                 self.import_dest_heading => {},
                 self.import_dest_status => {},
                 self.import_dest_btn => {
@@ -9506,8 +9953,17 @@ impl Component for AppWindow {
                 self.ctx_copy_path => {
                     MenuItemEvent::Click => AppMessage::CtxCopyPath,
                 },
+                self.ctx_new_folder => {
+                    MenuItemEvent::Click => AppMessage::CtxNewFolder,
+                },
                 self.ctx_rename => {
                     MenuItemEvent::Click => AppMessage::CtxRename,
+                },
+                self.ctx_cut => {
+                    MenuItemEvent::Click => AppMessage::CtxCut,
+                },
+                self.ctx_paste => {
+                    MenuItemEvent::Click => AppMessage::CtxPaste,
                 },
                 self.ctx_move_to => {
                     MenuItemEvent::Click => AppMessage::CtxMoveTo,
@@ -9645,6 +10101,7 @@ impl Component for AppWindow {
             self.people_delete_btn,
             self.tree_context_menu,
             self.ctx_copy_path,
+            self.ctx_new_folder,
             self.ctx_rename,
             self.ctx_move_to,
             self.ctx_toggle_hide,
@@ -9664,10 +10121,12 @@ impl Component for AppWindow {
             self.sel_popover_list,
             self.sel_popover_filter_btn,
             self.sel_popover_edit_btn,
-            self.sel_popover_rename_btn,
-            self.sel_popover_delete_btn
+            self.sel_popover_rename_btn
         );
         let c: Result<bool> = update_children!(
+            self.ctx_cut,
+            self.ctx_paste,
+            self.sel_popover_delete_btn,
             self.viewer_back_btn,
             self.viewer_faces_btn,
             self.viewer_zoom_btn,
@@ -9686,7 +10145,10 @@ impl Component for AppWindow {
             self.import_source_title,
             self.import_sel_all_btn,
             self.import_sel_new_btn,
-            self.import_sel_none_btn
+            self.import_sel_none_btn,
+            self.import_date_filter_combo,
+            self.import_since_edit,
+            self.import_sort_combo
         );
         let d: Result<bool> = update_children!(
             self.import_dest_heading,
@@ -10401,8 +10863,32 @@ impl Component for AppWindow {
                     let is_root = node == self.model.root();
                     let path = self.model.node(node).path.to_path_buf();
                     let is_hidden = self.hidden_subtrees.contains(&path);
+                    let inside_hidden = self
+                        .hidden_subtrees
+                        .iter()
+                        .any(|hidden| path.starts_with(hidden));
+                    self.ctx_new_folder
+                        .set_enabled(!inside_hidden && !self.album_move_in_flight)?;
                     self.ctx_rename
                         .set_enabled(!is_root && !is_hidden && !self.album_move_in_flight)?;
+                    self.ctx_cut
+                        .set_enabled(!is_root && !inside_hidden && !self.album_move_in_flight)?;
+                    if let Some(ref cut_path) = self.cut_album_path {
+                        let cut_is_hidden = self
+                            .hidden_subtrees
+                            .iter()
+                            .any(|hidden| cut_path.starts_with(hidden));
+                        let can_paste = !inside_hidden
+                            && !cut_is_hidden
+                            && !self.album_move_in_flight
+                            && album_move::check(&self.settings.root, cut_path, &path).is_ok();
+                        self.ctx_paste
+                            .set_text(format!("Paste “{}”", path_display_name(cut_path)))?;
+                        self.ctx_paste.set_enabled(can_paste)?;
+                    } else {
+                        self.ctx_paste.set_text("Paste")?;
+                        self.ctx_paste.set_enabled(false)?;
+                    }
                     self.ctx_move_to
                         .set_enabled(!is_root && !is_hidden && !self.album_move_in_flight)?;
                     self.ctx_toggle_hide.set_enabled(!is_root)?;
@@ -10454,10 +10940,48 @@ impl Component for AppWindow {
                 }
                 Ok(false)
             }
+            AppMessage::CtxNewFolder => {
+                if let Some(node) = self.context_target_node {
+                    let parent = self.model.node(node).path.to_path_buf();
+                    return self.prompt_and_create_folder(parent).await;
+                }
+                Ok(false)
+            }
             AppMessage::CtxRename => {
                 if let Some(node) = self.context_target_node {
                     let album = self.model.node(node).path.to_path_buf();
                     return self.prompt_and_rename_album(album).await;
+                }
+                Ok(false)
+            }
+            AppMessage::CtxCut => {
+                if let Some(node) = self.context_target_node
+                    && node != self.model.root()
+                    && !self.album_move_in_flight
+                {
+                    let path = self.model.node(node).path.to_path_buf();
+                    let inside_hidden = self
+                        .hidden_subtrees
+                        .iter()
+                        .any(|hidden| path.starts_with(hidden));
+                    if !inside_hidden {
+                        let name = path_display_name(&path);
+                        self.cut_album_path = Some(path);
+                        self.status_label.set_text(format!(
+                            "Cut “{name}”. Right-click a folder and choose Paste to move it."
+                        ))?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::CtxPaste => {
+                if let Some(node) = self.context_target_node
+                    && let Some(cut_path) = self.cut_album_path.clone()
+                    && !self.album_move_in_flight
+                {
+                    let dest_parent = self.model.node(node).path.to_path_buf();
+                    return self.confirm_and_move_album(cut_path, dest_parent).await;
                 }
                 Ok(false)
             }
@@ -11095,6 +11619,8 @@ impl Component for AppWindow {
                 let pos = self.grid_scrollbar.pos()? as f64;
                 if self.directory_view_mode == DirectoryViewMode::Import {
                     self.import_state.scroll_y = pos;
+                    self.sync_import_thumbnail_demand();
+                    self.schedule_import_device_staging();
                 } else {
                     self.grid_scroll_y = pos;
                 }
@@ -11329,6 +11855,11 @@ impl Component for AppWindow {
                             return Ok(true);
                         }
                         return Ok(false);
+                    }
+                    if let Some(group_idx) = self.import_state.hit_test_day_header(ev.pos) {
+                        self.import_state.toggle_day_selection(group_idx);
+                        self.sync_import_chrome()?;
+                        return Ok(true);
                     }
                     if let Some(key) = self.import_state.hit_test_photo(ev.pos) {
                         if !self.import_state.selected_keys.remove(&key) {
@@ -11809,6 +12340,8 @@ impl Component for AppWindow {
                     let next = (self.import_state.scroll_y + delta_px).clamp(0.0, max_scroll);
                     if (next - self.import_state.scroll_y).abs() > 0.5 {
                         self.import_state.scroll_y = next;
+                        self.sync_import_thumbnail_demand();
+                        self.schedule_import_device_staging();
                         return Ok(true);
                     }
                     return Ok(false);
@@ -13245,6 +13778,12 @@ impl Component for AppWindow {
                     .and_then(|idx| self.import_state.sources.get(idx))
                     .and_then(ImportSourceItem::folder_path)
                     .cloned();
+                let prev_device_id = self
+                    .import_state
+                    .active_source
+                    .and_then(|idx| self.import_state.sources.get(idx))
+                    .and_then(ImportSourceItem::device_id)
+                    .map(str::to_owned);
                 let prev_scanner_key = self
                     .import_state
                     .active_source
@@ -13311,7 +13850,17 @@ impl Component for AppWindow {
                                 key: Some(key),
                             });
                         }
-                        SourceKind::Device { .. } => {}
+                        SourceKind::Device { vendor, model } => {
+                            let subtitle = if !model.is_empty() { model } else { vendor };
+                            items.push(ImportSourceItem::Device {
+                                id: entry.id.as_str().to_owned(),
+                                label: entry.label,
+                                model: subtitle,
+                                backing: entry.backing,
+                                available: entry.capacity.map(|c| c.available),
+                                total: entry.capacity.map(|c| c.total),
+                            });
+                        }
                     }
                 }
                 for folder in prev_folders {
@@ -13347,6 +13896,7 @@ impl Component for AppWindow {
                     items.extend(scanners);
                 }
 
+                let prev_had_active = self.import_state.active_source.is_some();
                 let list_changed = items != self.import_state.sources;
                 if list_changed {
                     self.import_state.sources = items;
@@ -13365,6 +13915,11 @@ impl Component for AppWindow {
                                     .iter()
                                     .position(|s| matches!(s, ImportSourceItem::Scanner { .. }))
                             })
+                    } else if let Some(device_id) = prev_device_id {
+                        self.import_state
+                            .sources
+                            .iter()
+                            .position(|s| s.device_id() == Some(device_id.as_str()))
                     } else if let Some(path) = prev_active_path {
                         self.import_state
                             .sources
@@ -13373,6 +13928,21 @@ impl Component for AppWindow {
                     } else {
                         None
                     };
+                    if prev_had_active && self.import_state.active_source.is_none() {
+                        if let Some(flag) = self.import_state.staging_cancel.take() {
+                            flag.store(true, Ordering::Release);
+                        }
+                        self.import_state.staging_keys.clear();
+                        self.import_state.staging_debounce_scheduled = false;
+                        self.import_state.scan_generation =
+                            self.import_state.scan_generation.wrapping_add(1);
+                        self.import_state.photos.clear();
+                        self.import_state.day_groups.clear();
+                        self.import_state.day_hit_regions.clear();
+                        self.import_state.selected_keys.clear();
+                        self.import_state.listing = ImportListing::Loaded;
+                        self.scheduler.clear_scope(IMPORT_SCOPE);
+                    }
                     self.refresh_import_sources_list()?;
                 }
 
@@ -13477,6 +14047,69 @@ impl Component for AppWindow {
                 self.sync_import_chrome()?;
                 Ok(true)
             }
+            AppMessage::ImportDateFilterChanged => {
+                if let Some(idx) = self.import_date_filter_combo.selection()? {
+                    let next = ImportDateFilter::from_index(idx);
+                    if next != self.import_state.date_filter {
+                        self.import_state.date_filter = next;
+                        if next == ImportDateFilter::Custom
+                            && self.import_state.custom_since_date.trim().is_empty()
+                        {
+                            let default_since = chrono::Local::now()
+                                .date_naive()
+                                .checked_sub_days(chrono::Days::new(30))
+                                .unwrap_or_else(|| chrono::Local::now().date_naive())
+                                .format("%Y-%m-%d")
+                                .to_string();
+                            self.import_state.custom_since_date = default_since.clone();
+                            self.import_since_edit.set_text(default_since)?;
+                        }
+                        self.import_state.scroll_y = 0.0;
+                        self.import_state.rebuild_day_groups();
+                        self.update_import_filter_status()?;
+                        self.sync_import_chrome()?;
+                        self.sync_import_thumbnail_demand();
+                        self.start_import_device_staging();
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::ImportSinceDateChanged => {
+                let text = self.import_since_edit.text()?;
+                if text != self.import_state.custom_since_date {
+                    self.import_state.custom_since_date = text;
+                    if self.import_state.date_filter == ImportDateFilter::Custom {
+                        self.import_state.scroll_y = 0.0;
+                        self.import_state.rebuild_day_groups();
+                        self.update_import_filter_status()?;
+                        self.sync_import_chrome()?;
+                        self.sync_import_thumbnail_demand();
+                        self.start_import_device_staging();
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::ImportSortOrderChanged => {
+                if let Some(idx) = self.import_sort_combo.selection()? {
+                    let next = ImportSortOrder::from_index(idx);
+                    if next != self.import_state.sort_order {
+                        self.import_state.sort_order = next;
+                        self.import_state.scroll_y = 0.0;
+                        self.import_state.rebuild_day_groups();
+                        self.sync_import_thumbnail_demand();
+                        self.start_import_device_staging();
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            AppMessage::ImportStagingDebounceTick => {
+                self.import_state.staging_debounce_scheduled = false;
+                self.start_import_device_staging();
+                Ok(false)
+            }
             AppMessage::ImportPickDestination => {
                 let current = self
                     .import_state
@@ -13534,6 +14167,16 @@ impl Component for AppWindow {
                 if photos.is_empty() {
                     return Ok(false);
                 }
+                if let Some(flag) = self.import_state.staging_cancel.take() {
+                    flag.store(true, Ordering::Release);
+                }
+                self.import_state.staging_keys.clear();
+                self.import_state.staging_debounce_scheduled = false;
+                let active_backing = self
+                    .import_state
+                    .active_source
+                    .and_then(|idx| self.import_state.sources.get(idx))
+                    .and_then(ImportSourceItem::source_backing);
                 let plan = ImportPlan {
                     library_root: self.settings.root.clone(),
                     destination_base: dest_base,
@@ -13549,9 +14192,14 @@ impl Component for AppWindow {
                 self.status_label.set_text("Importing selected photos…")?;
                 let broker = self.broker.clone();
                 spawn_blocking_msg(self.async_bridge.sender(), move || {
+                    let access: Arc<dyn rekesz::sources::SourceAccess> = active_backing
+                        .as_ref()
+                        .and_then(|backing| SourceRegistry::new().access_for(backing))
+                        .map(rekesz::sources::staged_import_access)
+                        .unwrap_or_else(|| Arc::new(PathSource));
                     match import::run_import_with_broker(
                         &plan,
-                        &PathSource,
+                        access.as_ref(),
                         Some(&broker),
                         progress,
                         &cancel,
@@ -13568,26 +14216,60 @@ impl Component for AppWindow {
                 });
                 Ok(true)
             }
-            AppMessage::ImportScanFinished(res) => {
-                match res {
+            AppMessage::ImportScanFinished { generation, result } => {
+                if generation != self.import_state.scan_generation {
+                    return Ok(false);
+                }
+                match result {
                     Ok(photos) => {
                         self.import_state.photos = photos;
                         self.import_state.duplicate_keys.clear();
+                        self.import_state.rebuild_day_groups();
                         self.import_state.select_new_only();
                         self.import_state.listing = ImportListing::Loaded;
-                        let count = self.import_state.photos.len();
-                        self.status_label
-                            .set_text(format!("Found {count} importable photos"))?;
+                        self.update_import_filter_status()?;
                     }
                     Err(err) => {
                         self.import_state.photos.clear();
+                        self.import_state.day_groups.clear();
+                        self.import_state.day_hit_regions.clear();
                         self.import_state.selected_keys.clear();
                         self.import_state.listing = ImportListing::Error(err.into());
                     }
                 }
                 self.sync_import_chrome()?;
                 self.sync_import_thumbnail_demand();
+                self.start_import_device_staging();
                 Ok(true)
+            }
+            AppMessage::ImportPhotoStaged {
+                generation,
+                key,
+                path,
+            } => {
+                if generation != self.import_state.scan_generation {
+                    return Ok(false);
+                }
+                self.import_state.staging_keys.retain(|k| k != &key);
+                let mut updated = false;
+                for photo in &mut self.import_state.photos {
+                    if photo.key() == key {
+                        photo.primary.backing = SourceBacking::Path(path);
+                        updated = true;
+                        break;
+                    }
+                }
+                if updated {
+                    self.sync_import_thumbnail_demand();
+                }
+                Ok(updated)
+            }
+            AppMessage::ImportStagingBatchFinished { generation } => {
+                if generation == self.import_state.scan_generation {
+                    self.import_state.staging_cancel = None;
+                    self.import_state.staging_keys.clear();
+                }
+                Ok(false)
             }
             AppMessage::ImportRunFinished { report, cancelled } => {
                 self.import_state.importing = false;
@@ -13603,6 +14285,7 @@ impl Component for AppWindow {
                     format!("Imported {} files", report.copied_files)
                 })?;
                 self.sync_import_chrome()?;
+                self.start_import_device_staging();
                 let init = ImportReportInit {
                     owner: self.window.as_window(),
                     report,
@@ -14099,6 +14782,7 @@ impl Component for AppWindow {
                 work_id,
                 album_name,
                 new_parent,
+                post_focus,
                 recovered,
                 result,
             } => {
@@ -14107,7 +14791,7 @@ impl Component for AppWindow {
                 self.tree_lookup.borrow_mut().move_in_flight = false;
                 match result {
                     Ok(outcome) => {
-                        self.apply_album_move_outcome(outcome)?;
+                        self.apply_album_move_outcome(outcome, post_focus)?;
                     }
                     Err(problem) => {
                         if !recovered.is_empty() {
@@ -14117,7 +14801,7 @@ impl Component for AppWindow {
                                     (self.settings.root.join(from), self.settings.root.join(to))
                                 })
                                 .collect();
-                            self.apply_album_moves(&moves, None)?;
+                            self.apply_album_moves(&moves, None, PostMoveFocus::FollowMoved)?;
                         }
                         let body = format_move_problem(
                             &self.settings.root,
@@ -14152,7 +14836,7 @@ impl Component for AppWindow {
                 self.tree_lookup.borrow_mut().move_in_flight = false;
                 match result {
                     Ok(outcome) => {
-                        self.apply_album_move_outcome(outcome)?;
+                        self.apply_album_move_outcome(outcome, PostMoveFocus::FollowMoved)?;
                     }
                     Err(problem) => {
                         if !recovered.is_empty() {
@@ -14162,7 +14846,7 @@ impl Component for AppWindow {
                                     (self.settings.root.join(from), self.settings.root.join(to))
                                 })
                                 .collect();
-                            self.apply_album_moves(&moves, None)?;
+                            self.apply_album_moves(&moves, None, PostMoveFocus::FollowMoved)?;
                         }
                         let body = format_move_problem(
                             &self.settings.root,
@@ -17185,9 +17869,22 @@ impl Component for AppWindow {
                     self.import_sel_new_btn => { column: 2, row: 0, width: 78.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 2.0, 2.0) },
                     self.import_sel_none_btn => { column: 3, row: 0, width: 52.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 4.0, 12.0, 2.0) },
                 };
-                let mut action_row = layout! {
-                    Grid::from_str("auto,1*", "34").unwrap(),
-                    self.import_run_btn => { column: 0, row: 0, width: 198.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 12.0, 4.0) },
+                let custom_since = self.import_state.date_filter == ImportDateFilter::Custom;
+                let mut action_row = if custom_since {
+                    layout! {
+                        Grid::from_str("auto,1*,auto,auto,auto", "34").unwrap(),
+                        self.import_run_btn => { column: 0, row: 0, width: 198.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 8.0, 4.0) },
+                        self.import_date_filter_combo => { column: 2, row: 0, width: 118.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 2.0, 4.0, 4.0) },
+                        self.import_since_edit => { column: 3, row: 0, width: 96.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 4.0, 4.0) },
+                        self.import_sort_combo => { column: 4, row: 0, width: 114.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 12.0, 4.0) },
+                    }
+                } else {
+                    layout! {
+                        Grid::from_str("auto,1*,auto,auto", "34").unwrap(),
+                        self.import_run_btn => { column: 0, row: 0, width: 198.0, height: 26.0, valign: VAlign::Center, margin: ui::margin_ltrb(12.0, 2.0, 8.0, 4.0) },
+                        self.import_date_filter_combo => { column: 2, row: 0, width: 118.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(4.0, 2.0, 4.0, 4.0) },
+                        self.import_sort_combo => { column: 3, row: 0, width: 114.0, height: 24.0, valign: VAlign::Center, margin: ui::margin_ltrb(0.0, 2.0, 12.0, 4.0) },
+                    }
                 };
                 let mut imp_hdr = layout! {
                     Grid::from_str("1*", "34,34").unwrap(),
@@ -21580,6 +22277,828 @@ mod stub_tests {
                 .await,
                 "returning to All on 2026 must restore 0 direct photos"
             );
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_tree_context_menu_new_folder_and_drag_drop_into_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let y2026_dir = root.path().join("2026");
+        let mobil_day_dir = root.path().join("mobil").join("2026").join("05-01");
+        std::fs::create_dir_all(&y2026_dir).unwrap();
+        std::fs::create_dir_all(&mobil_day_dir).unwrap();
+        write_tiny_png(&mobil_day_dir.join("day1.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-new-folder-tree-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node_under = |parent: Option<TreeNodeId>, name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.parent == parent && n.text == name)
+            };
+
+            // Wait for root children (`2026`, `mobil`) to load.
+            let root_id = test_driver::tree_nodes(tree)[0].id;
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(root_id), "2026").is_some()
+                        && find_node_under(Some(root_id), "mobil").is_some()
+                })
+                .await
+            );
+
+            // Expand mobil -> 2026 so 05-01 is visible, leaving top-level 2026 collapsed.
+            let mobil_id = find_node_under(Some(root_id), "mobil").unwrap().id;
+            assert!(test_driver::tree_expand(tree, mobil_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(mobil_id), "2026").is_some()
+                })
+                .await
+            );
+            let mobil_2026_id = find_node_under(Some(mobil_id), "2026").unwrap().id;
+            assert!(test_driver::tree_expand(tree, mobil_2026_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(mobil_2026_id), "05-01").is_some()
+                })
+                .await
+            );
+
+            // Right-click top-level `2026` and choose "New Folder…".
+            let edits_before: std::collections::HashSet<_> =
+                test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                    .into_iter()
+                    .collect();
+            let y2026_id = find_node_under(Some(root_id), "2026").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(y2026_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            let new_folder_item = test_driver::find_menu_item_by_text("New Folder…")
+                .expect("New Folder… menu item must exist");
+            assert!(test_driver::trigger_menu_item(new_folder_item));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Create").is_some()
+                })
+                .await,
+                "New Folder dialog must open"
+            );
+
+            let name_edit = test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                .into_iter()
+                .find(|id| !edits_before.contains(id))
+                .expect("New Folder dialog must have an Edit widget");
+            let create_btn = test_driver::find_widget(WidgetKind::Button, "Create").unwrap();
+
+            // Invalid name is rejected inline and keeps the dialog open.
+            assert!(test_driver::set_edit_text(name_edit, "bad/name"));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::click_button(create_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widgets_by_kind(WidgetKind::Label)
+                        .into_iter()
+                        .any(|id| {
+                            test_driver::widget_text(id)
+                                .is_some_and(|t| t.contains("is not a usable folder name"))
+                        })
+                })
+                .await,
+                "invalid folder name must display inline error"
+            );
+
+            // Valid name creates 2026/Lengyel túra, expands 2026, and preserves mobil/2026.
+            assert!(test_driver::set_edit_text(name_edit, "Lengyel túra"));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::click_button(create_btn));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let Some(root_now) = test_driver::tree_nodes(tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(y2026_now) = find_node_under(Some(root_now.id), "2026") else {
+                        return false;
+                    };
+                    find_node_under(Some(y2026_now.id), "Lengyel túra").is_some()
+                })
+                .await,
+                "newly created folder must appear under 2026"
+            );
+            assert!(y2026_dir.join("Lengyel túra").is_dir());
+
+            // Previously expanded mobil -> 2026 -> 05-01 branch must still be expanded!
+            let root_now = test_driver::tree_nodes(tree)[0].id;
+            let mobil_now = find_node_under(Some(root_now), "mobil").unwrap();
+            assert!(mobil_now.expanded, "mobil must stay expanded");
+            let mobil_2026_now = find_node_under(Some(mobil_now.id), "2026").unwrap();
+            assert!(mobil_2026_now.expanded, "mobil/2026 must stay expanded");
+            let day_now = find_node_under(Some(mobil_2026_now.id), "05-01").unwrap();
+
+            // Drag and drop mobil/2026/05-01 into the newly created 2026/Lengyel túra!
+            let y2026_now = find_node_under(Some(root_now), "2026").unwrap();
+            let lengyel_now = find_node_under(Some(y2026_now.id), "Lengyel túra").unwrap();
+            assert!(test_driver::tree_drop(
+                tree,
+                TreeDropProposal::new(day_now.id, Some(lengyel_now.id), DropPosition::Into)
+            ));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move").is_some()
+                })
+                .await,
+                "Move confirmation dialog must open when dropping into newly created folder"
+            );
+            let move_btn = test_driver::find_widget(WidgetKind::Button, "Move").unwrap();
+            assert!(test_driver::click_button(move_btn));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(r) = test_driver::tree_nodes(tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(y) = find_node_under(Some(r.id), "2026") else {
+                        return false;
+                    };
+                    let Some(l) = find_node_under(Some(y.id), "Lengyel túra") else {
+                        return false;
+                    };
+                    find_node_under(Some(l.id), "05-01").is_some()
+                })
+                .await,
+                "05-01 must move into 2026/Lengyel túra"
+            );
+            assert!(
+                y2026_dir
+                    .join("Lengyel túra")
+                    .join("05-01")
+                    .join("day1.png")
+                    .exists()
+            );
+            assert!(!mobil_day_dir.exists());
+
+            // Right-clicking the library root also allows creating a top-level folder.
+            let edits_before_root: std::collections::HashSet<_> =
+                test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                    .into_iter()
+                    .collect();
+            let root_now = test_driver::tree_nodes(tree)[0].id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(root_now),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(new_folder_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Create").is_some()
+                })
+                .await,
+                "New Folder dialog must open for library root"
+            );
+            let root_edit = test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                .into_iter()
+                .find(|id| !edits_before_root.contains(id))
+                .expect("root New Folder dialog must have an Edit widget");
+            let create_btn = test_driver::find_widget(WidgetKind::Button, "Create").unwrap();
+            assert!(test_driver::set_edit_text(root_edit, "2027"));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::click_button(create_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let Some(r) = test_driver::tree_nodes(tree).into_iter().next() else {
+                        return false;
+                    };
+                    find_node_under(Some(r.id), "2027").is_some()
+                })
+                .await,
+                "2027 must appear under library root"
+            );
+            assert!(root.path().join("2027").is_dir());
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_move_to_dialog_navigates_nested_tree_and_creates_nested_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let lengyel_dir = root.path().join("2026").join("Lengyel túra");
+        let day1_dir = root.path().join("mobil").join("2026").join("05-01");
+        let day2_dir = root.path().join("mobil").join("2026").join("05-02");
+        std::fs::create_dir_all(&lengyel_dir).unwrap();
+        std::fs::create_dir_all(&day1_dir).unwrap();
+        std::fs::create_dir_all(&day2_dir).unwrap();
+        write_tiny_png(&day1_dir.join("a.png"));
+        write_tiny_png(&day2_dir.join("b.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-move-to-tree-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let main_tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_in = |tree_id, parent: Option<TreeNodeId>, name: &str| {
+                test_driver::tree_nodes(tree_id)
+                    .into_iter()
+                    .find(|n| n.parent == parent && n.text == name)
+            };
+
+            let root_id = test_driver::tree_nodes(main_tree)[0].id;
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_in(main_tree, Some(root_id), "2026").is_some()
+                        && find_in(main_tree, Some(root_id), "mobil").is_some()
+                })
+                .await
+            );
+
+            // Expand mobil -> 2026 so 05-01 and 05-02 are visible.
+            let mobil_id = find_in(main_tree, Some(root_id), "mobil").unwrap().id;
+            assert!(test_driver::tree_expand(main_tree, mobil_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_in(main_tree, Some(mobil_id), "2026").is_some()
+                })
+                .await
+            );
+            let mobil_2026_id = find_in(main_tree, Some(mobil_id), "2026").unwrap().id;
+            assert!(test_driver::tree_expand(main_tree, mobil_2026_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_in(main_tree, Some(mobil_2026_id), "05-01").is_some()
+                        && find_in(main_tree, Some(mobil_2026_id), "05-02").is_some()
+                })
+                .await
+            );
+
+            // 1. Move 05-01 into nested existing folder 2026/Lengyel túra via "Move to…".
+            let day1_id = find_in(main_tree, Some(mobil_2026_id), "05-01").unwrap().id;
+            assert!(test_driver::tree_select(main_tree, Some(day1_id)));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Label, "1 photo").is_some()
+                })
+                .await
+            );
+            let day1_id = find_in(main_tree, Some(mobil_2026_id), "05-01").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                main_tree,
+                Some(day1_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            let move_to_item = test_driver::find_menu_item_by_text("Move to…")
+                .expect("Move to… menu item must exist");
+            assert!(test_driver::trigger_menu_item(move_to_item));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move Here").is_some()
+                })
+                .await,
+                "Move to… picker dialog must open"
+            );
+
+            let picker_tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)
+                .into_iter()
+                .find(|&id| id != main_tree)
+                .expect("Move to… dialog must contain a TreeView");
+            let picker_root = test_driver::tree_nodes(picker_tree)[0].id;
+            let picker_2026 = find_in(picker_tree, Some(picker_root), "2026")
+                .expect("2026 must be visible under picker root")
+                .id;
+            assert!(test_driver::tree_expand(picker_tree, picker_2026));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_in(picker_tree, Some(picker_2026), "Lengyel túra").is_some()
+                })
+                .await,
+                "expanding 2026 in Move to… tree must reveal Lengyel túra"
+            );
+
+            let picker_lengyel = find_in(picker_tree, Some(picker_2026), "Lengyel túra")
+                .unwrap()
+                .id;
+            assert!(test_driver::tree_select(picker_tree, Some(picker_lengyel)));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            let move_here_btn = test_driver::find_widget(WidgetKind::Button, "Move Here").unwrap();
+            assert!(test_driver::click_button(move_here_btn));
+
+            // After moving 05-01 via "Move to…", do NOT jump to 2026/Lengyel túra;
+            // stay in mobil/2026 and select the next sibling (05-02).
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(r) = test_driver::tree_nodes(main_tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(m) = find_in(main_tree, Some(r.id), "mobil") else {
+                        return false;
+                    };
+                    let Some(m26) = find_in(main_tree, Some(m.id), "2026") else {
+                        return false;
+                    };
+                    find_in(main_tree, Some(m26.id), "05-01").is_none()
+                        && find_in(main_tree, Some(m26.id), "05-02")
+                            .is_some_and(|d2| test_driver::tree_selected(main_tree) == Some(d2.id))
+                })
+                .await,
+                "after Move to…, tree must select next sibling 05-02 instead of jumping to moved node"
+            );
+            assert!(lengyel_dir.join("05-01").join("a.png").exists());
+            assert!(!day1_dir.exists());
+            let root_now = test_driver::tree_nodes(main_tree)[0].id;
+            let y2026_now = find_in(main_tree, Some(root_now), "2026").unwrap();
+            assert!(
+                !y2026_now.expanded,
+                "2026 must stay collapsed instead of jumping to the moved node"
+            );
+
+            // 2. Open "Move to…" on 05-02: it must remember `2026/Lengyel túra` as the
+            //    initial destination, then let us create and move into `2026/Trips/Poland`.
+            let mobil_now = find_in(main_tree, Some(root_now), "mobil").unwrap().id;
+            let mobil_2026_now = find_in(main_tree, Some(mobil_now), "2026").unwrap().id;
+            let day2_id = find_in(main_tree, Some(mobil_2026_now), "05-02")
+                .unwrap()
+                .id;
+            assert_eq!(test_driver::tree_selected(main_tree), Some(day2_id));
+
+            let edits_before: std::collections::HashSet<_> =
+                test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                    .into_iter()
+                    .collect();
+            assert!(test_driver::tree_context_menu(
+                main_tree,
+                Some(day2_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(move_to_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move Here").is_some()
+                })
+                .await
+            );
+
+            let picker_tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)
+                .into_iter()
+                .find(|&id| id != main_tree)
+                .unwrap();
+            // Verify last target `2026/Lengyel túra` is pre-expanded & pre-selected.
+            let picker_root = test_driver::tree_nodes(picker_tree)[0].id;
+            let picker_2026 = find_in(picker_tree, Some(picker_root), "2026").unwrap().id;
+            let remembered_lengyel = find_in(picker_tree, Some(picker_2026), "Lengyel túra")
+                .expect("last move target 2026/Lengyel túra must be pre-expanded");
+            assert_eq!(
+                test_driver::tree_selected(picker_tree),
+                Some(remembered_lengyel.id),
+                "last move target must be pre-selected in Move to… dialog"
+            );
+            let move_here_btn = test_driver::find_widget(WidgetKind::Button, "Move Here").unwrap();
+            assert_eq!(test_driver::widget_enabled(move_here_btn), Some(true));
+
+            let picker_edit = test_driver::find_widgets_by_kind(WidgetKind::Edit)
+                .into_iter()
+                .find(|id| !edits_before.contains(id))
+                .unwrap();
+            let new_folder_btn =
+                test_driver::find_widget(WidgetKind::Button, "New Folder").unwrap();
+
+            // Select 2026, create "Trips", then create "Poland" inside "Trips".
+            assert!(test_driver::tree_select(picker_tree, Some(picker_2026)));
+            pump_briefly::<AppWindow>(&mut stream).await;
+
+            assert!(test_driver::set_edit_text(picker_edit, "Trips"));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::click_button(new_folder_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let Some(r) = test_driver::tree_nodes(picker_tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(y) = find_in(picker_tree, Some(r.id), "2026") else {
+                        return false;
+                    };
+                    find_in(picker_tree, Some(y.id), "Trips").is_some()
+                })
+                .await
+            );
+
+            assert!(test_driver::set_edit_text(picker_edit, "Poland"));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::click_button(new_folder_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    let Some(r) = test_driver::tree_nodes(picker_tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(y) = find_in(picker_tree, Some(r.id), "2026") else {
+                        return false;
+                    };
+                    let Some(t) = find_in(picker_tree, Some(y.id), "Trips") else {
+                        return false;
+                    };
+                    find_in(picker_tree, Some(t.id), "Poland").is_some()
+                })
+                .await
+            );
+
+            assert!(test_driver::click_button(move_here_btn));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(r) = test_driver::tree_nodes(main_tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(m) = find_in(main_tree, Some(r.id), "mobil") else {
+                        return false;
+                    };
+                    let Some(m26) = find_in(main_tree, Some(m.id), "2026") else {
+                        return false;
+                    };
+                    find_in(main_tree, Some(m26.id), "05-02").is_none()
+                        && test_driver::tree_selected(main_tree) == Some(m26.id)
+                })
+                .await,
+                "moving the last sibling in mobil/2026 must fall back to mobil/2026 without jumping to destination"
+            );
+            assert!(
+                root.path()
+                    .join("2026")
+                    .join("Trips")
+                    .join("Poland")
+                    .join("05-02")
+                    .join("b.png")
+                    .exists()
+            );
+            assert!(!day2_dir.exists());
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_tree_context_menu_cut_and_paste_moves_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let lengyel_dir = root.path().join("2026").join("Lengyel túra");
+        let day1_dir = root.path().join("mobil").join("2026").join("05-01");
+        std::fs::create_dir_all(&lengyel_dir).unwrap();
+        std::fs::create_dir_all(&day1_dir).unwrap();
+        write_tiny_png(&day1_dir.join("a.png"));
+
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-cut-paste-tree-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut root_comp = Root::<AppWindow>::init(config).await?;
+            let mut stream = pin!(root_comp.run());
+            let tree = test_driver::find_widgets_by_kind(WidgetKind::TreeView)[0];
+
+            let find_node_under = |parent: Option<TreeNodeId>, name: &str| {
+                test_driver::tree_nodes(tree)
+                    .into_iter()
+                    .find(|n| n.parent == parent && n.text == name)
+            };
+
+            let root_id = test_driver::tree_nodes(tree)[0].id;
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(root_id), "2026").is_some()
+                        && find_node_under(Some(root_id), "mobil").is_some()
+                })
+                .await
+            );
+
+            // Expand 2026 -> Lengyel túra and mobil -> 2026 -> 05-01.
+            let y2026_id = find_node_under(Some(root_id), "2026").unwrap().id;
+            assert!(test_driver::tree_expand(tree, y2026_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(y2026_id), "Lengyel túra").is_some()
+                })
+                .await
+            );
+            let mobil_id = find_node_under(Some(root_id), "mobil").unwrap().id;
+            assert!(test_driver::tree_expand(tree, mobil_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(mobil_id), "2026").is_some()
+                })
+                .await
+            );
+            let mobil_2026_id = find_node_under(Some(mobil_id), "2026").unwrap().id;
+            assert!(test_driver::tree_expand(tree, mobil_2026_id));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    find_node_under(Some(mobil_2026_id), "05-01").is_some()
+                })
+                .await
+            );
+
+            // Before cutting anything, Paste must exist and be disabled.
+            let lengyel_id = find_node_under(Some(y2026_id), "Lengyel túra").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(lengyel_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let paste_before =
+                test_driver::find_menu_item_by_text("Paste").expect("Paste menu item must exist");
+            assert!(!test_driver::trigger_menu_item(paste_before));
+
+            // Cut `05-01`.
+            let day1_id = find_node_under(Some(mobil_2026_id), "05-01").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(day1_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let cut_item =
+                test_driver::find_menu_item_by_text("Cut").expect("Cut menu item must exist");
+            assert!(test_driver::trigger_menu_item(cut_item));
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(2), || {
+                    test_driver::find_widget(
+                        WidgetKind::Label,
+                        "Cut “05-01”. Right-click a folder and choose Paste to move it.",
+                    )
+                    .is_some()
+                })
+                .await,
+                "status bar must confirm Cut"
+            );
+
+            // Right-clicking current parent `mobil/2026` must disable Paste.
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(mobil_2026_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let paste_named = test_driver::find_menu_item_by_text("Paste “05-01”")
+                .expect("Paste menu item should show cut folder name");
+            assert!(!test_driver::trigger_menu_item(paste_named));
+
+            // Right-clicking `2026/Lengyel túra` enables Paste “05-01” and moves it on confirm.
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(lengyel_id),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            assert!(test_driver::trigger_menu_item(paste_named));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(3), || {
+                    test_driver::find_widget(WidgetKind::Button, "Move").is_some()
+                })
+                .await,
+                "Move confirmation dialog must open on Paste"
+            );
+            let move_btn = test_driver::find_widget(WidgetKind::Button, "Move").unwrap();
+            assert!(test_driver::click_button(move_btn));
+
+            assert!(
+                pump_until::<AppWindow>(&mut stream, std::time::Duration::from_secs(5), || {
+                    let Some(r) = test_driver::tree_nodes(tree).into_iter().next() else {
+                        return false;
+                    };
+                    let Some(y) = find_node_under(Some(r.id), "2026") else {
+                        return false;
+                    };
+                    let Some(l) = find_node_under(Some(y.id), "Lengyel túra") else {
+                        return false;
+                    };
+                    find_node_under(Some(l.id), "05-01").is_some()
+                })
+                .await,
+                "05-01 must appear under 2026/Lengyel túra after Paste"
+            );
+            assert!(lengyel_dir.join("05-01").join("a.png").exists());
+            assert!(!day1_dir.exists());
+
+            // Cut buffer must be cleared after moving.
+            let r_after = test_driver::tree_nodes(tree)[0].id;
+            let y_after = find_node_under(Some(r_after), "2026").unwrap().id;
+            assert!(test_driver::tree_context_menu(
+                tree,
+                Some(y_after),
+                Point::new(10.0, 10.0),
+            ));
+            pump_briefly::<AppWindow>(&mut stream).await;
+            let paste_after = test_driver::find_menu_item_by_text("Paste")
+                .expect("Paste label must reset after move");
+            assert!(!test_driver::trigger_menu_item(paste_after));
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn winio_stub_import_shows_and_preserves_afc_device_source() {
+        use std::sync::Arc;
+
+        use super::AppMessage;
+        use crate::winio_ui::import_view::{ImportDateFilter, ImportSortOrder, ImportSourceItem};
+        use rekesz::import::{ScannedFile, ScannedPhoto};
+        use rekesz::sources::{
+            SourceBacking, SourceCapacity, SourceEntry, SourceId, SourceKind, afc::AfcObjectRef,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let config = test_config(root.path(), cache.path());
+        test_driver::reset();
+        let app = App::builder()
+            .name("rekesz-import-afc-test")
+            .build()
+            .unwrap();
+        app.block_on(async {
+            let mut win = Child::<AppWindow>::init(config).await?;
+            win.enter_import_mode()?;
+
+            let phone_entry = || SourceEntry {
+                id: SourceId::new("device:afc:00008110-001064EC3C03801E"),
+                label: "vigoophone".to_owned(),
+                kind: SourceKind::Device {
+                    vendor: "Apple".to_owned(),
+                    model: "iPhone14,2".to_owned(),
+                },
+                backing: SourceBacking::Afc(AfcObjectRef {
+                    device_id: Arc::from("afc:00008110-001064EC3C03801E"),
+                    path: Arc::from("/DCIM"),
+                }),
+                capacity: Some(SourceCapacity {
+                    total: 256 * 1024 * 1024 * 1024,
+                    available: 26 * 1024 * 1024 * 1024,
+                }),
+            };
+
+            assert!(
+                win.emit(AppMessage::ImportSourcesRefreshed(vec![phone_entry()]))
+                    .await?
+            );
+
+            let phone_src_idx = win
+                .import_state
+                .sources
+                .iter()
+                .position(|s| matches!(s, ImportSourceItem::Device { label, .. } if label == "vigoophone"))
+                .expect("Import source list must contain the connected iPhone device");
+            assert_eq!(
+                win.import_state.sources[phone_src_idx].device_id(),
+                Some("device:afc:00008110-001064EC3C03801E")
+            );
+            assert!(matches!(
+                win.import_state.sources[phone_src_idx].source_backing(),
+                Some(SourceBacking::Afc(_))
+            ));
+
+            let phone_row = win
+                .import_state
+                .row_to_source
+                .iter()
+                .position(|slot| *slot == Some(phone_src_idx))
+                .expect("iPhone must have a row in the Import source rail");
+            assert_eq!(
+                win.import_sources_list.get(0)?.as_str(),
+                "Devices",
+                "Devices section header must appear first in the source rail"
+            );
+            assert_eq!(
+                win.import_sources_list.get(phone_row)?.as_str(),
+                "vigoophone"
+            );
+
+            // Select the iPhone row and verify a subsequent refresh preserves it.
+            win.import_sources_list.set_selected(phone_row, true)?;
+            assert!(win.emit(AppMessage::ImportSourceSelected).await?);
+            assert_eq!(win.import_state.active_source, Some(phone_src_idx));
+
+            let _ = win
+                .emit(AppMessage::ImportSourcesRefreshed(vec![phone_entry()]))
+                .await?;
+            assert_eq!(win.import_state.active_source, Some(phone_src_idx));
+
+            // Feed photos across multiple days and verify date filter + sort controls.
+            use chrono::{Datelike, TimeZone};
+            let photo_at = |name: &str, year: i32, month: u32, day: u32| {
+                let dt = chrono::Local
+                    .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                    .single()
+                    .unwrap();
+                ScannedPhoto {
+                    directory: "100APPLE".to_owned(),
+                    primary: ScannedFile {
+                        backing: SourceBacking::Afc(AfcObjectRef {
+                            device_id: Arc::from("afc:00008110-001064EC3C03801E"),
+                            path: Arc::from(format!("/DCIM/100APPLE/{name}")),
+                        }),
+                        name: name.to_owned(),
+                        size: 2048,
+                        modified: Some(std::time::SystemTime::from(dt)),
+                    },
+                    companion: None,
+                }
+            };
+            let today = chrono::Local::now().date_naive();
+            let old = today
+                .checked_sub_days(chrono::Days::new(400))
+                .unwrap_or(today);
+            let generation = win.import_state.scan_generation;
+            assert!(
+                win.emit(AppMessage::ImportScanFinished {
+                    generation,
+                    result: Ok(vec![
+                        photo_at("OLD.HEIC", old.year(), old.month(), old.day()),
+                        photo_at("NEW.HEIC", today.year(), today.month(), today.day()),
+                    ]),
+                })
+                .await?
+            );
+            // A stale scan completion from an older generation must be ignored.
+            assert!(
+                !win.emit(AppMessage::ImportScanFinished {
+                    generation: generation.wrapping_sub(1),
+                    result: Ok(Vec::new()),
+                })
+                .await?
+            );
+            assert_eq!(win.import_state.day_groups.len(), 2);
+            // Default sort is newest first.
+            assert_eq!(
+                win.import_state.photos[win.import_state.day_groups[0].photo_indices[0]]
+                    .primary
+                    .name,
+                "NEW.HEIC"
+            );
+
+            // Switch date filter to Last 7 days -> old photo is filtered out.
+            win.import_date_filter_combo
+                .set_selection(ImportDateFilter::Last7Days.index())?;
+            assert!(win.emit(AppMessage::ImportDateFilterChanged).await?);
+            assert_eq!(win.import_state.filtered_photo_count(), 1);
+            assert_eq!(win.import_state.selected_photos().len(), 1);
+
+            // Switch back to All dates and Oldest first -> old photo comes first.
+            win.import_date_filter_combo
+                .set_selection(ImportDateFilter::All.index())?;
+            assert!(win.emit(AppMessage::ImportDateFilterChanged).await?);
+            win.import_sort_combo
+                .set_selection(ImportSortOrder::OldestFirst.index())?;
+            assert!(win.emit(AppMessage::ImportSortOrderChanged).await?);
+            assert_eq!(
+                win.import_state.photos[win.import_state.day_groups[0].photo_indices[0]]
+                    .primary
+                    .name,
+                "OLD.HEIC"
+            );
+
+            // Unplugging the active device clears stale photos and day groups.
+            assert!(
+                win.emit(AppMessage::ImportSourcesRefreshed(Vec::new()))
+                    .await?
+            );
+            assert!(win.import_state.active_source.is_none());
+            assert!(win.import_state.photos.is_empty());
+            assert!(win.import_state.day_groups.is_empty());
 
             Ok::<(), anyhow::Error>(())
         })

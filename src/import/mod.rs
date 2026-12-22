@@ -833,6 +833,7 @@ fn backing_label(backing: &SourceBacking) -> String {
             "ptp://{}{}/{}",
             reference.device_id, reference.folder, reference.name
         ),
+        SourceBacking::Afc(reference) => format!("afc://{}{}", reference.device_id, reference.path),
     }
 }
 

@@ -66,6 +66,36 @@ fn main() {
     }
     embed_windows_icon();
     configure_windows_stack();
+    link_libimobiledevice();
+}
+
+/// Links `libimobiledevice-1.0` on Unix when the `afc` feature is enabled,
+/// resolving library search paths through `pkg-config` so both Linux system
+/// installs and macOS Homebrew prefixes work without extra build crates.
+fn link_libimobiledevice() {
+    if std::env::var_os("CARGO_FEATURE_AFC").is_none()
+        || std::env::var_os("CARGO_CFG_UNIX").is_none()
+    {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_LIBDIR");
+    if let Ok(output) = std::process::Command::new("pkg-config")
+        .args(["--libs", "libimobiledevice-1.0"])
+        .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for token in stdout.split_whitespace() {
+            if let Some(dir) = token.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={dir}");
+            } else if let Some(lib) = token.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+        return;
+    }
+    println!("cargo:rustc-link-lib=imobiledevice-1.0");
 }
 
 /// Gives Windows MSVC executables an 8 MiB main-thread stack matching Linux

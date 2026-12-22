@@ -292,6 +292,44 @@ pub fn check_rename_name(root: &Path, album: &Path, new_name: &str) -> Result<()
     check_name(root, &album, new_name)
 }
 
+/// Validate a folder name for creating a new subfolder under `parent`, using
+/// the same cross-platform rules as [`check_rename_name`].
+pub fn check_new_folder_name(
+    root: &Path,
+    parent: &Path,
+    new_name: &str,
+) -> Result<(), MoveProblem> {
+    let parent_rel =
+        folder_inside_library(root, parent).ok_or(MoveProblem::DestinationNotAFolder)?;
+    let trimmed = validate_folder_name(new_name)?;
+    let target = root.join(parent_rel).join(trimmed);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(MoveProblem::NameTaken);
+    }
+    Ok(())
+}
+
+/// Create a new empty folder named `new_name` inside `parent`, after
+/// validating `parent` is inside `root` and `new_name` is a portable folder
+/// name that does not collide on disk. Returns the created folder's path.
+pub fn create_folder(root: &Path, parent: &Path, new_name: &str) -> Result<PathBuf, MoveProblem> {
+    let parent_rel =
+        folder_inside_library(root, parent).ok_or(MoveProblem::DestinationNotAFolder)?;
+    let trimmed = validate_folder_name(new_name)?;
+    let target = root.join(parent_rel).join(trimmed);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(MoveProblem::NameTaken);
+    }
+    std::fs::create_dir(&target).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            MoveProblem::NameTaken
+        } else {
+            MoveProblem::Io(error.to_string())
+        }
+    })?;
+    Ok(target)
+}
+
 /// Windows reserves these device names in any component, with or without
 /// an extension. A rekesz library is portable across platforms (the catalog
 /// stores portable paths), so they are refused everywhere.
@@ -304,18 +342,14 @@ const WINDOWS_RESERVED: [&str; 22] = [
 /// portability rationale as [`WINDOWS_RESERVED`].
 const WINDOWS_INVALID_CHARS: [char; 8] = ['<', '>', ':', '"', '|', '?', '*', '/'];
 
-/// Validate a folder name a rename asks for: what the listing filter, the
-/// catalog, and every supported filesystem can carry, and what does not
-/// collide on disk. The rules follow Windows Explorer — the strictest of
-/// the three platforms — so a library stays portable: no trailing dots or
-/// spaces (Windows normalizes them away at rename time, which would leave
-/// the catalog pointing at a folder that is not there), no reserved device
-/// names, no invalid characters.
-fn check_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProblem> {
+/// Validate a single folder-name component against the rules that the listing
+/// filter, the catalog, and every supported filesystem can carry. Returns the
+/// trimmed name on success.
+fn validate_folder_name(new_name: &str) -> Result<&str, MoveProblem> {
     let trimmed = new_name.trim();
     // `trim()` above already removed trailing spaces, which matches what
-    // Windows does at rename time; a trailing dot has no such normalization
-    // and is refused below.
+    // Windows does at rename/create time; a trailing dot has no such
+    // normalization and is refused below.
     if trimmed.is_empty()
         || trimmed.chars().all(|c| c == '.')
         || trimmed.starts_with('.')
@@ -333,6 +367,18 @@ fn check_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProbl
     {
         return Err(MoveProblem::InvalidName(new_name.to_owned()));
     }
+    Ok(trimmed)
+}
+
+/// Validate a folder name a rename asks for: what the listing filter, the
+/// catalog, and every supported filesystem can carry, and what does not
+/// collide on disk. The rules follow Windows Explorer — the strictest of
+/// the three platforms — so a library stays portable: no trailing dots or
+/// spaces (Windows normalizes them away at rename time, which would leave
+/// the catalog pointing at a folder that is not there), no reserved device
+/// names, no invalid characters.
+fn check_name(root: &Path, album: &Path, new_name: &str) -> Result<(), MoveProblem> {
+    let trimmed = validate_folder_name(new_name)?;
     if album
         .file_name()
         .is_some_and(|current| current.to_str() == Some(trimmed))

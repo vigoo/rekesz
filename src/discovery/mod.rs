@@ -433,6 +433,39 @@ impl DirectoryModel {
         }
     }
 
+    /// Insert a newly created empty subfolder into an already-loaded parent
+    /// listing in sorted order, without discarding loaded state or collapsing
+    /// the tree. Returns `Some(node)` when the parent was already loaded.
+    pub fn apply_created_in_loaded_parent(&mut self, created_path: &Path) -> Option<NodeId> {
+        let parent = created_path.parent().and_then(|p| self.node_id(p))?;
+        if !matches!(self.nodes[parent.0].contents, DirectoryContents::Loaded(_)) {
+            return None;
+        }
+        let child = self.insert_node(created_path.to_path_buf());
+        if matches!(self.nodes[child.0].contents, DirectoryContents::Unloaded) {
+            self.nodes[child.0].contents = DirectoryContents::Loaded(LoadedDirectory {
+                children: Vec::new(),
+                images: Vec::new(),
+                metadata_status: DirectoryMetadataStatus::Complete,
+                metadata_pending: Vec::new(),
+                ordering_metadata: HashMap::new(),
+                pending_capture_order: None,
+            });
+        }
+        if let DirectoryContents::Loaded(loaded) = &self.nodes[parent.0].contents {
+            let mut children = loaded.children.clone();
+            children.retain(|&id| id == child || self.nodes[id.0].path.as_ref() != created_path);
+            if !children.contains(&child) {
+                children.push(child);
+            }
+            children.sort_by_cached_key(|&id| sort_key(&self.nodes[id.0].path));
+            if let DirectoryContents::Loaded(loaded) = &mut self.nodes[parent.0].contents {
+                loaded.children = children;
+            }
+        }
+        Some(child)
+    }
+
     pub fn begin_load(&mut self, id: NodeId) -> Option<(RequestId, Arc<Path>)> {
         if !matches!(self.node(id).contents, DirectoryContents::Unloaded) {
             return None;

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+pub mod afc;
 pub mod mtp;
 pub mod ptp;
 pub mod scanner;
@@ -50,6 +51,8 @@ pub enum SourceBacking {
     Mtp(mtp::MtpObjectRef),
     /// A PTP camera object. `name == ""` denotes the directory at `folder`.
     Ptp(ptp::PtpObjectRef),
+    /// An Apple File Conduit (iPhone/iPad) object addressed by absolute path.
+    Afc(afc::AfcObjectRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl SourceBacking {
     pub fn root_path(&self) -> Option<PathBuf> {
         match self {
             Self::Path(path) => Some(path.clone()),
-            Self::Mtp(_) | Self::Ptp(_) => None,
+            Self::Mtp(_) | Self::Ptp(_) | Self::Afc(_) => None,
         }
     }
 }
@@ -291,6 +294,7 @@ impl SourceRegistry {
         let mut entries = volumes::VolumeProvider::entries_from(&raw_volumes);
         entries.extend(mtp::DeviceProvider.collect());
         entries.extend(ptp::DeviceProvider.collect());
+        entries.extend(afc::DeviceProvider.collect());
         let mut entries = dedup_device_entries(entries);
         entries.extend(scanner::ScannerProvider.collect(cache_root));
         merge_folder_entries(entries, folders, &raw_volumes)
@@ -303,6 +307,7 @@ impl SourceRegistry {
             SourceBacking::Path(_) => Some(Arc::new(PathSource)),
             SourceBacking::Mtp(reference) => mtp::DeviceProvider.access_for(&reference.device_id),
             SourceBacking::Ptp(reference) => ptp::DeviceProvider.access_for(&reference.device_id),
+            SourceBacking::Afc(reference) => afc::DeviceProvider.access_for(&reference.device_id),
         }
     }
 }
@@ -353,7 +358,7 @@ pub(crate) fn merge_folder_entries(
         .iter()
         .filter_map(|entry| match &entry.backing {
             SourceBacking::Path(path) => Some(path.clone()),
-            SourceBacking::Mtp(_) | SourceBacking::Ptp(_) => None,
+            SourceBacking::Mtp(_) | SourceBacking::Ptp(_) | SourceBacking::Afc(_) => None,
         })
         .collect::<Vec<_>>();
     for folder in folders {

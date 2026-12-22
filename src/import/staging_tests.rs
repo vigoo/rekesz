@@ -111,6 +111,26 @@ fn ptp_staged_paths_key_folder_and_name() {
     );
 }
 
+#[test]
+fn afc_staged_paths_key_device_and_path() {
+    let file = ScannedFile {
+        backing: SourceBacking::Afc(crate::sources::afc::AfcObjectRef {
+            device_id: Arc::from("afc:00008110-001064EC3C03801E"),
+            path: Arc::from("/DCIM/100APPLE/IMG_0001.HEIC"),
+        }),
+        name: "IMG_0001.HEIC".to_owned(),
+        size: 10,
+        modified: None,
+    };
+    let path = staged_path(Path::new("/cache"), &file).expect("device file");
+    assert_eq!(
+        path,
+        PathBuf::from(
+            "/cache/import-staging/afc_00008110-001064EC3C03801E/DCIM_100APPLE_IMG_0001.HEIC"
+        )
+    );
+}
+
 /// A source with a native to-path transfer, like the gphoto2 backend:
 /// the bytes never pass through `read_file`.
 struct DirectSource {

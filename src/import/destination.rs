@@ -66,7 +66,7 @@ impl DestinationPreset {
 pub fn capture_date(file: &ScannedFile) -> NaiveDate {
     let time = match &file.backing {
         SourceBacking::Path(path) => crate::metadata::file_capture_time(path),
-        SourceBacking::Mtp(_) | SourceBacking::Ptp(_) => None,
+        SourceBacking::Mtp(_) | SourceBacking::Ptp(_) | SourceBacking::Afc(_) => None,
     }
     .or(file.modified);
     date_from(time).unwrap_or_else(|| Local::now().date_naive())

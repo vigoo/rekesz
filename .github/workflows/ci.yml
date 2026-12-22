@@ -43,6 +43,7 @@ jobs:
             libgl1-mesa-dev \
             libmtp-dev \
             libgphoto2-dev \
+            libimobiledevice-dev \
             libde265-dev \
             libx265-dev \
             libnuma-dev \
@@ -53,7 +54,7 @@ jobs:
 
       - name: Install macOS packages
         if: runner.os == 'macOS'
-        run: brew install libmtp libgphoto2 pkg-config libde265 x265 aom dav1d ripgrep
+        run: brew install libmtp libgphoto2 libimobiledevice pkg-config libde265 x265 aom dav1d ripgrep
 
       # Homebrew installs versioned Cellar paths that end up baked into the
       # cached libheif build output; bump the cache key whenever the codec
@@ -61,7 +62,7 @@ jobs:
       - name: Stamp Homebrew codec versions
         if: runner.os == 'macOS'
         run: |
-          echo "BREW_CODEC_STAMP=$(brew list --versions libde265 x265 aom dav1d libmtp libgphoto2 | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "BREW_CODEC_STAMP=$(brew list --versions libde265 x265 aom dav1d libmtp libgphoto2 libimobiledevice | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       # libheif-sys resolves libheif through vcpkg on Windows/MSVC (its vendored
       # CMake build only covers the other platforms); the runner image ships

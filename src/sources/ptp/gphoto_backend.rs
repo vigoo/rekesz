@@ -210,6 +210,12 @@ fn detect_devices_uncached() -> Vec<DetectedDevice> {
         if !descriptor.port.starts_with("usb:") {
             continue;
         }
+        // When AFC (`libimobiledevice`) is active, iPhones/iPads are handled
+        // over `usbmuxd` instead of PTP: libgphoto2's PTP probe stalls ~24 s
+        // and times out against paired/locked iOS devices.
+        if cfg!(feature = "afc") && is_apple_ios_model(&descriptor.model) {
+            continue;
+        }
         let id: Arc<str> = Arc::from(format!("gphoto:{}", descriptor.port));
         if cache.contains_key(&id) {
             continue;
@@ -448,6 +454,13 @@ impl SourceAccess for PtpSource {
     }
 }
 
+fn is_apple_ios_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("apple iphone")
+        || lower.starts_with("apple ipad")
+        || lower.starts_with("apple ipod")
+}
+
 fn modification_time(seconds: i64) -> Option<SystemTime> {
     if seconds < 0 {
         return None;
@@ -477,6 +490,7 @@ fn directory_reference<'a>(
         }
         SourceBacking::Ptp(_) => Err(invalid("backing belongs to another camera")),
         SourceBacking::Mtp(_) => Err(invalid("camera source cannot address MTP objects")),
+        SourceBacking::Afc(_) => Err(invalid("camera source cannot address AFC objects")),
         SourceBacking::Path(_) => Err(invalid("camera source cannot address paths")),
     }
 }
@@ -495,6 +509,7 @@ fn file_reference<'a>(
         }
         SourceBacking::Ptp(_) => Err(invalid("backing belongs to another camera")),
         SourceBacking::Mtp(_) => Err(invalid("camera source cannot address MTP objects")),
+        SourceBacking::Afc(_) => Err(invalid("camera source cannot address AFC objects")),
         SourceBacking::Path(_) => Err(invalid("camera source cannot address paths")),
     }
 }

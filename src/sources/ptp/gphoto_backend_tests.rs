@@ -32,6 +32,15 @@ fn camera_paths_join_regardless_of_root_form() {
 }
 
 #[test]
+fn recognizes_apple_ios_ptp_models() {
+    assert!(super::is_apple_ios_model("Apple iPhone 5 (PTP mode)"));
+    assert!(super::is_apple_ios_model("Apple iPad (PTP mode)"));
+    assert!(super::is_apple_ios_model("Apple iPod Touch"));
+    assert!(!super::is_apple_ios_model("USB PTP Class Camera"));
+    assert!(!super::is_apple_ios_model("Canon EOS R5"));
+}
+
+#[test]
 fn ptp_source_rejects_path_and_foreign_backings() {
     let source = PtpSource::new("gphoto:usb:001,002".into());
     let error = source

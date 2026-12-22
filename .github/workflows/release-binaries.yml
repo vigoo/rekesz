@@ -52,6 +52,7 @@ jobs:
             libvulkan-dev \
             libmtp-dev \
             libgphoto2-dev \
+            libimobiledevice-dev \
             libde265-dev \
             libx265-dev \
             libnuma-dev \
@@ -61,12 +62,12 @@ jobs:
 
       - name: Install macOS packages
         if: runner.os == 'macOS'
-        run: brew install libmtp libgphoto2 pkg-config libde265 x265 aom dav1d
+        run: brew install libmtp libgphoto2 libimobiledevice pkg-config libde265 x265 aom dav1d
 
       - name: Stamp Homebrew codec versions
         if: runner.os == 'macOS'
         run: |
-          echo "BREW_CODEC_STAMP=$(brew list --versions libde265 x265 aom dav1d libmtp libgphoto2 | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "BREW_CODEC_STAMP=$(brew list --versions libde265 x265 aom dav1d libmtp libgphoto2 libimobiledevice | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Restore vcpkg libheif
         if: runner.os == 'Windows'
